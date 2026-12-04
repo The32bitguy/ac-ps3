@@ -1,0 +1,148 @@
+# build/Makefile.hostclient - host (x86-64 Linux/WSL) build of the *full*
+# AssaultCube client, used for off-console regression testing of the PS3 port.
+#
+#   # from Git Bash on this machine (builds+runs inside the `ps3dev` WSL distro):
+#   scripts/host-client-build.sh          # apt deps (first run) + make
+#   scripts/host-client-run.sh            # xvfb + libGL software rasteriser
+#   tools/tests/render_smoke.sh           # build + run + assert the PNG renders
+#
+#   # or directly, inside WSL:
+#   make -f build/Makefile.hostclient -j$(nproc)
+#   make -f build/Makefile.hostclient clean
+#
+# Why a separate makefile instead of vendor/AC/source/src/Makefile: that one
+# builds from the *upstream* source dir, while the port lives in src/ (patched,
+# with PS3 ifdefs that must compile to nothing here).  This file states the
+# object list, includes and libs explicitly so the host build is auditable from
+# one place, exactly like build/Makefile.ps3client does for the console build.
+#
+# Deliberately NOT in the include path: src/ps3gl/include.  It shadows
+# <SDL_opengl.h>/<GL/glext.h> with ps3gl's drop-in headers, which is what the
+# PS3 build needs and what the host build must never see (it links the real GL).
+# Deliberately NOT compiled: src/ps3gl/*, src/ps3video.c, src/ps3audio/*,
+# src/ps3platform.cpp, src/ps3input.cpp -- all PS3-only (their PS3 #ifdefs are
+# the only thing the engine TUs see of them, and those are inert here).
+#
+# Output: build/out/hostclient/ac_client  (+ build/out/hostclient/libenet.a)
+
+BUILD_DIR := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
+REPO_DIR  := $(BUILD_DIR)/..
+SRC_DIR   := $(REPO_DIR)/src
+ENET_DIR  := $(REPO_DIR)/vendor/AC/source/enet
+OUT_DIR   := $(BUILD_DIR)/out/hostclient
+OBJ_DIR   := $(OUT_DIR)/obj
+
+AC_CLIENT := $(OUT_DIR)/ac_client
+ENET_LIB  := $(OUT_DIR)/libenet.a
+
+# Host toolchain: the WSL distro's g++ 13 / gcc 13.  Override for clang:
+#   make -f build/Makefile.hostclient CXX=clang++ CC=clang
+CXX ?= g++
+CC  ?= gcc
+AR  ?= ar
+SDL2_CONFIG ?= sdl2-config
+
+# Same TU list as upstream's CLIENT_OBJS (vendor/AC/source/src/Makefile) and as
+# build/config-client.mk's CLIENT_SRCS + BOT_SRCS: the client links the server
+# code too, because AssaultCube is listen-server capable.
+CLIENT_SRCS := \
+	crypto audiomanager autodownload client clientgame clients2c command \
+	console docs editing entities http log main menus oggstream openal \
+	packetqueue physics protocol \
+	rendercubes rendergl renderhud rendermodel renderparticles rendertext \
+	rndmap scoreboard serverms server serverbrowser shadow soundlocation \
+	soundscheduler stream texture tools water weapon wizard world worldio \
+	worldlight worldocull worldrender zip
+
+BOT_SRCS := bot botmanager bot_ai bot_util bot_waypoint ac_bot ac_bot_ai
+
+# ENet 1.3.x, bundled in vendor/AC/source/enet (same list as upstream's
+# libenet target).  win32.c is an empty TU on Linux; building it keeps the
+# object set identical to upstream's.
+ENET_SRCS := callbacks compress host list packet peer protocol unix win32
+
+CLIENT_OBJS := $(addprefix $(OBJ_DIR)/client_,$(addsuffix .o,$(CLIENT_SRCS)))
+BOT_OBJS    := $(addprefix $(OBJ_DIR)/bot_,$(addsuffix .o,$(BOT_SRCS)))
+ENET_OBJS   := $(addprefix $(OBJ_DIR)/enet_,$(addsuffix .o,$(ENET_SRCS)))
+ALL_OBJS    := $(CLIENT_OBJS) $(BOT_OBJS) $(ENET_OBJS)
+
+# -fsigned-char: AC's char arithmetic and the wire protocol assume it.
+# -fno-strict-aliasing: AC aliases freely (varray/vertex casts).
+# -rdynamic: upstream's gcc flags; AC prints a backtrace on fatal().
+# No -ffast-math/-O3: this build exists to reproduce renderer/gameplay bugs, so
+# it stays at -O2 without the float shortcuts (-O3 -ffast-math is what upstream
+# uses for release; a bug that only appears with one of the two is a bug we want
+# to see on the console, not silently optimised out here).
+WARN     := -Wall -Wno-unused-variable -Wno-unused-but-set-variable \
+            -Wno-format-zero-length -Wno-stringop-truncation
+CXXFLAGS := -O2 -g -fsigned-char -fno-strict-aliasing -rdynamic $(WARN)
+CFLAGS   := -O2 -g -fsigned-char -fno-strict-aliasing -w
+# ENet's unix.c does `#ifndef HAS_SOCKLEN_T typedef int socklen_t;` for systems
+# that lack it; glibc has it (unsigned int), so without this define the typedef
+# conflicts with <sys/socket.h>.  Upstream sets it from configure.ac; the PS3
+# build sets it in build/config-client.mk for the same reason.
+ENET_DEFINES := -DHAS_SOCKLEN_T
+
+INCLUDES := -I$(SRC_DIR) -I$(SRC_DIR)/bot -I$(ENET_DIR)/include \
+            $(shell $(SDL2_CONFIG) --cflags)
+# Same library set as upstream's Linux CLIENT_LIBS, with libenet built here:
+# SDL2 (window/input/threads), SDL2_image (UI art), libGL (the real GL 1.1+),
+# OpenAL (sound), libvorbisfile (music streams), zlib (map .cgz / packages).
+#
+# -lX11: main.cpp grabs the mouse pointer through Xlib (SDL_SYSWM path), the
+# same reason upstream's Linux CLIENT_LIBS links it.
+LIBS := $(ENET_LIB) $(shell $(SDL2_CONFIG) --libs) -lSDL2_image -lX11 -lGL \
+        -lopenal -lvorbisfile -lvorbis -logg -lz -lm -lpthread -ldl
+
+.PHONY: all clean check deps
+all: $(AC_CLIENT)
+
+# ---------------------------------------------------------------------------
+# objects
+# ---------------------------------------------------------------------------
+$(OBJ_DIR)/client_%.o: $(SRC_DIR)/%.cpp
+	@mkdir -p $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+$(OBJ_DIR)/bot_%.o: $(SRC_DIR)/bot/%.cpp
+	@mkdir -p $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+# ENet is C, built with the host gcc exactly as upstream's libenet target does.
+$(OBJ_DIR)/enet_%.o: $(ENET_DIR)/%.c
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(CFLAGS) $(ENET_DEFINES) -I$(ENET_DIR)/include -c -o $@ $<
+
+$(ENET_LIB): $(ENET_OBJS)
+	@mkdir -p $(OUT_DIR)
+	$(AR) rcs $@ $(ENET_OBJS)
+
+# A flag change in this file must rebuild every object (a stale .o silently
+# keeps the old defines -- that bit during the wave-2 PS3 ENet redirects).
+$(ALL_OBJS) $(ENET_LIB): $(MAKEFILE_LIST)
+
+$(AC_CLIENT): $(ALL_OBJS) $(ENET_LIB)
+	@mkdir -p $(OUT_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ $(ALL_OBJS) $(LIBS)
+	@echo "built $(AC_CLIENT)"
+
+# ---------------------------------------------------------------------------
+# verification
+# ---------------------------------------------------------------------------
+# A host build that links is not a host build that runs: this checks the binary
+# against the libraries it will actually load at run time.
+check: $(AC_CLIENT)
+	@echo "== file"; $(shell which file >/dev/null 2>&1 && echo file) $(AC_CLIENT) || true
+	@echo "== ldd"; ldd $(AC_CLIENT) | sed -n '1,20p'
+	@echo "== undefined symbols in our own objects (must be none)"; \
+	  nm -u $(AC_CLIENT) >/dev/null 2>&1 && echo "nm ok" || true
+	@echo "== run --version"; $(AC_CLIENT) --version || true
+
+# The distro packages this build needs (scripts/host-client-build.sh runs the
+# same list with apt-get).
+deps:
+	@echo "libsdl2-dev libsdl2-image-dev libopenal-dev libvorbis-dev libogg-dev"
+	@echo "libgl-dev mesa-common-dev zlib1g-dev libgl1-mesa-dri xvfb x11-utils"
+
+clean:
+	rm -rf $(OUT_DIR)

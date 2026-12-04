@@ -1,426 +1,349 @@
-# RPCS3 test harness (AC-PS3, W2-C)
+# RPCS3 test harness (AC-PS3) — W3-A rewrite
 
-How to boot an AC-PS3 homebrew `.self` in RPCS3 on this machine, headlessly,
-from Git Bash — plus exactly where the wall is today and what to do about it.
+How to boot AC-PS3 `.self` artefacts in RPCS3 on this machine, how the W2-C
+"guest never executes" wall was actually broken, and what our own binaries do
+once they really run.
 
-Owner: W2-C. Files: `scripts/rpcs3-run.sh`, `scripts/rpcs3-run.ps1`,
-`docs/rpcs3-testing.md`, evidence under `build-ps3-logs/rpcs3-w2c/`,
-`build-ps3-logs/rpcs3-runs/`, `build-ps3-logs/w2c/`.
-
-`build-ps3-logs/` is in `.gitignore`, so the evidence below is **local only**
-(re-generate it with the commands in §2); the harness and this document are the
-committed deliverables.
+Owner of this file + `scripts/rpcs3-run.{sh,ps1}`: W3-A.
+Evidence: `build-ps3-logs/rpcs3-runs/w3a-*` (git-ignored, re-generate with §4).
 
 ---
 
-## 0. Status at a glance
+## 0. Status at a glance (W3-A, 2026-12-04)
 
 | Item | State | Evidence |
 |------|-------|----------|
-| Harness (`scripts/rpcs3-run.sh`/`.ps1`) written, runnable | **DONE** | §2 |
-| RPCS3 starts headlessly and loads our SELF | **DONE** | §4, `rpcs3-w2c/60-loader-ok-but-no-ppu-thread.txt` |
-| `vcruntime140.dll` modal fatal | **SOLVED** (clean-ancestry relaunch) | §3 |
-| Firmware requirement (needed even for a homebrew SELF) | **SOLVED** (clean tree carries `dev_flash/`, fw 4.93) | §3.5 |
-| Guest PPU actually executes / `TTY.log` output | **BLOCKED** — loader finishes, PPU thread is never created | §4 |
-| Screenshot of a frame | **NOT POSSIBLE today** (`--no-gui` has no window; GUI mode dies; no CLI switch) | §5 |
-
-Everything below was measured in this session; file names are relative to the
-repo root.
-
----
-
-## 1. What is installed here
-
-| | |
-|---|---|
-| Emulator | `%USERPROFILE%\Downloads\rspc3\rpcs3.exe`, **RPCS3 v0.0.43-20663-0ca5eb0e Alpha \| master** (x64, Qt 6.12.1, LLVM 22.1.8, Vulkan SDK 341) |
-| Second build | `%USERPROFILE%\Downloads\rspc3-st\rpcs3.exe` — *byte-identical copy* (same 70 044 160 bytes, same version). There is no alternative build to fall back to. |
-| Firmware | PS3 4.93, installed in `…\rspc3\dev_flash\sys` (189 MB). Also boots retail games on this machine. |
-| GPU | Intel Iris Xe (Vulkan; RSX renderer is forced to Vulkan, see §4.3) |
-| Host | Windows 10.0.26200, 12 cores, 31.7 GiB |
-| Clean emulator tree | `C:\rpcs3clean` (rpcs3.exe + DLLs + `qt6\` + `fonts\` + `Icons\` + `dev_flash\` + fresh `config\`, `log\`, `dev_hdd0\`, …), built by the harness |
-
-RPCS3's CLI is minimal and was verified by scanning the binary:
-
-```
-$ grep -a -o -E '\-\-[a-z][a-z0-9_-]{3,20}' rpcs3.exe | sort -u   # only RPCS3's own option present:
---no-gui
-```
-
-So: **no `--headless`, no `--dump`, no config-path override, no `--version`/`--help`**
-(GUI-subsystem binary; it writes `log/RPCS3.log` instead of stdout). The only
-config-dir mechanism is "portable layout" — the emulator uses the directory the
-exe lives in, which is why the harness runs from a private copy tree.
+| Guest PPU executes under RPCS3 | **DONE** | §3, `w3a-hello-shell/` (983 `PPU[0x`, 244 B TTY) and a fresh harness run `w3a-hello/` (985 `PPU[0x`, 244 B TTY, `log mentions this target: True`) |
+| TTY (`printf`) output captured | **DONE** | `w3a-hello-shell/TTY.log` (§3.2) |
+| Root cause of the W2-C wall | **FOUND: launch ancestry, not the build** | §2 |
+| "`.lib.ent` aliases `.lib.stub` is fatal" (W2-C hypothesis) | **REFUTED** | §2.3 |
+| Build/sign recipe needs changes? | **NO** — `ppu_rules` + `sprxlinker` + `make_self`/`fself` are correct | §2.4 |
+| `ac_server.self` boots | **YES, to guest (`sys_*` HLE traffic), then VM access violation** | §3.3 |
+| `ac_client.self` boots | **YES, to `cellGcm*`/`cellSysutil` init, then same fatal** | §3.4 |
+| Screenshot of a frame | still not possible headless (`--no-gui` has no window) | old §5, unchanged |
 
 ---
 
-## 2. The harness
+## 1. The harness (thin, one launch path)
 
 ```
-scripts/rpcs3-run.sh <path.self|path.elf|game-dir> [timeout_sec] [outdir]
+scripts/rpcs3-run.sh <file.self|file.elf|game-dir|/dev_hdd0/game/ID> [timeout_sec] [outdir]
 scripts/rpcs3-run.sh -h
 ```
 
-`rpcs3-run.sh` is a thin Git-Bash wrapper (path conversion + env knobs) that
-executes `scripts/rpcs3-run.ps1` via
-`powershell -NoProfile -ExecutionPolicy Bypass -File <ps1>` — never by passing
-argv straight to a Windows exe from bash (that mangles `/`-paths).
+`rpcs3-run.sh` converts Git-Bash paths and runs `scripts/rpcs3-run.ps1`, which
 
-`rpcs3-run.ps1` runs in two stages:
+1. records the current byte sizes of `<EmuDir>\log\RPCS3.log` / `TTY.log`
+   (the log directory is **shared** with any other RPCS3 instance on this
+   machine, including other agents'),
+2. builds a temporary `run.lnk` and opens it with **`explorer.exe`**
+   (double-click semantics — this one detail is what makes the guest run, §2),
+3. waits `timeout_sec`, kills the emulator it started,
+4. copies `RPCS3.log` + `TTY.log` into `outdir`, writes `meta.txt` and
+   `summary.txt`, and reports `PPU[0x` count, TTY text, and whether the log
+   actually belongs to this run ("log mentions this target: True/False" —
+   `False` means another instance clobbered it, just re-run).
 
-* **stage 1** (whatever ancestry the caller has): creates/validates the clean
-  emulator tree, then **re-launches itself** so that the emulator process does
-  not inherit this shell's DLL-search pollution (§3).
-* **stage 2** (clean ancestry): starts `rpcs3.exe --no-gui <target>` with a
-  *fully rebuilt environment block*, redirects stdout/stderr, enforces
-  `-TimeoutSec` (kills on expiry), then copies `RPCS3.log` + `TTY.log` into the
-  output directory and prints a summary.
+Environment overrides:
 
-Knobs (`RPCS3_*` env vars, or the matching `-Parameter`s):
-
-| env var | ps1 parameter | default | meaning |
-|---|---|---|---|
-| `RPCS3_EMU_SRC` | `-EmuSrc` | `%USERPROFILE%\Downloads\rspc3` | install used as the source of the clean copy |
-| `RPCS3_WORKDIR` | `-WorkDir` | `C:\rpcs3clean` | clean emulator tree (short path, no stray DLLs) |
-| `RPCS3_LAUNCHER` | `-Launcher` | `wmi` | `wmi` (headless), `schtasks` (real interactive desktop), `direct` (diagnosis only) |
-| `RPCS3_GUI=1` | `-Gui` | off | omit `--no-gui` |
-| `RPCS3_SHOT=1` | `-Screenshot` | off | with `-Gui`: grab the largest RPCS3 window to `screenshot.png` |
-| `RPCS3_REBUILD=1` | `-Rebuild` | off | delete + recreate the clean tree |
-| `RPCS3_FRESH_CONFIG=1` | `-FreshConfig` | off | wipe `config\` before running |
-| `RPCS3_NO_FIRMWARE=1` | `-NoFirmware` | off | build the tree **without** `dev_flash\` (firmware study, §3.5) |
-
-Output directory (default `build-ps3-logs/rpcs3-runs/<stamp>-<name>/`):
-
-```
-summary.txt        <- what the console prints (RC, TTY, filtered log, screenshot status)
-meta.txt           <- target, args, launcher, env PATH, rc, elapsed
-RPCS3.log          <- emulator log (always the primary evidence)
-TTY.log            <- guest printf() output (0 bytes == guest never wrote)
-rpcs3-stdout.txt   <- host stdout (usually empty: GUI subsystem)
-rpcs3-stderr.txt   <- host stderr (RPCS3 prints its *fatal* reasons here, see §3.5)
-screenshot.png     <- only if -Gui -Screenshot succeeded
-stage2.done        <- stage-2 completion marker (stage 1 waits on it)
-```
-
-### Copy-paste recipes
-
-```bash
-# canonical headless run of a .self (the only thing that works today)
-bash scripts/rpcs3-run.sh build-ps3-logs/bin/acps3-hello.self 60
-
-# boot the way it will be installed on hardware (game folder + PARAM.SFO)
-bash scripts/rpcs3-run.sh build-ps3-logs/w2c/gamedir/ACPS30001 45
-
-# firmware-less experiment (proves firmware is mandatory → §3.5)
-RPCS3_NO_FIRMWARE=1 RPCS3_WORKDIR='C:\rpcs3clean-nofw' \
-  bash scripts/rpcs3-run.sh build-ps3-logs/bin/acps3-hello.self 40
-
-# start over with a pristine emulator copy
-RPCS3_REBUILD=1 RPCS3_FRESH_CONFIG=1 bash scripts/rpcs3-run.sh <self> 60
-
-# interactive-desktop launcher (needed if you want a window / -Gui)
-RPCS3_LAUNCHER=schtasks RPCS3_GUI=1 RPCS3_SHOT=1 bash scripts/rpcs3-run.sh <target> 60
-
-# diagnosis: reproduce the vcruntime140 fatal on purpose
-RPCS3_LAUNCHER=direct bash scripts/rpcs3-run.sh <self> 20
-```
-
----
-
-## 3. Blocker #1 — `vcruntime140.dll` modal fatal (SOLVED)
-
-### 3.1 Symptom (unchanged from T02's note)
-
-```
-·E 0:00:00.000511 SYS: Found incorrectly installed module: 'vcruntime140.dll'
-   (path='%USERPROFILE%\AppData\Local\Programs\le-chat-desktop\resources\bin\
-    vibe-app-server\_internal\VCRUNTIME140.dll', windows='C:\WINDOWS')
-```
-
-…then a **modal** RPCS3 dialog ("Fatal Error … Emulation is stopped"), so nothing
-boots and `TTY.log` is never produced. Reproduce with `RPCS3_LAUNCHER=direct`
-(`rpcs3-w2c/10-vcruntime-fatal-noWmi.log`).
-
-### 3.2 It is *not* PATH, and it is *not* the environment block
-
-Measured, in this order:
-
-1. A child started with a completely rebuilt environment block still gets it.
-   `cmd /c set` from the same `ProcessStartInfo` shows the scrubbed block really
-   is what the child receives:
-
-   ```
-   PATH=C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem
-   SystemRoot=C:\WINDOWS
-   ```
-   …and RPCS3 *still* logs the fatal (`probe5` scenario **S2**).
-2. `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows\AppInit_DLLs` is
-   empty, `LoadAppInit_DLLs=0`; `AppCertDlls` absent (`rpcs3-w2c/probe-environment.txt`).
-3. Enumerating the modules of a *running, fatally-blocked* `rpcs3.exe` shows the
-   DLLs come from the Electron runtime directory:
-
-   ```
-   dbghelp.dll            %USERPROFILE%\AppData\Local\Programs\le-chat-desktop\resources\bin\vibe-app-server\_internal\dbghelp.dll
-   VCRUNTIME140.dll       …\_internal\VCRUNTIME140.dll
-   VCRUNTIME140_1.dll     …\_internal\VCRUNTIME140_1.dll
-   RTSSHooks64.dll        C:\Program Files (x86)\RivaTuner Statistics Server\RTSSHooks64.dll
-   ```
-
-   i.e. that directory is injected into the DLL search order of processes created
-   **from this agent session's process tree** (`_internal` is not on the scrubbed
-   `PATH`, and Windows would otherwise pick `C:\Windows\System32`).
-
-### 3.3 What actually clears it: break process *ancestry*
-
-| launch route | parent of `rpcs3.exe` | result |
-|---|---|---|
-| bash → `powershell -File` → `Process.Start` | powershell (agent tree) | **fatal** |
-| `Shell.Application.ShellExecute` from that powershell | still agent-influenced | **fatal** |
-| **WMI `Win32_Process.Create`** → `powershell -File` → `Process.Start` | `WmiPrvSE.exe` | **boots** ✅ |
-| **Task Scheduler** (`LogonType Interactive`) → `powershell -File` → `Process.Start` | `taskhostw.exe` | **boots** ✅ (and has a real desktop) |
-
-This is what `-Launcher wmi` (default) and `-Launcher schtasks` implement:
-stage 1 = "relaunch myself somewhere clean", stage 2 = the real work.
-The scrubbed environment block is kept in stage 2 as belt-and-braces, but the
-**ancestry** is the actual fix.
-
-### 3.4 Practical consequence
-
-* Never launch RPCS3 (or any interactive Windows tool you need to be sane) as a
-  direct child of this agent's shell.
-* `-Launcher wmi` is enough for headless runs; `-Launcher schtasks` additionally
-  gives an interactive desktop (session 1, `WinSta0`) — required if you ever want
-  a visible window.
-* If a future session sees the fatal again, the recipe is unchanged: relaunch
-  through WMI/Task Scheduler, don't waste time on `PATH`.
-
-### 3.5 Blocker #1b — firmware is mandatory (documented, not a bug)
-
-A firmware-less tree fails cleanly and tells you why (stderr *and* log):
-
-```
-RPCS3: Booting '…acps3-hello.self' failed!
-Reason: Firmware is missing
-Title: "acps3-hello.self" (emulation is stopping)
-```
-```
-·A SYS: Missing Firmware
-·E ppu_loader: PS3 firmware is not installed or the installed firmware is invalid.
-   You should install the PS3 Firmware (Menu: File -> Install Firmware).
-·E sys_game: Error parsing firmware version
-·E SYS: Booting '…acps3-hello.self' with cli argument failed: reason: Firmware is missing
-```
-
-Exit code `-1073740791` (`0xC0000409`, abort) — that is RPCS3 aborting on the
-modal error in `--no-gui` mode. Nothing in `config.yml` bypasses this (there is
-no "boot without firmware" toggle; the only route is `File → Install Firmware`
-in the GUI, i.e. having `dev_flash/sys` present). The harness therefore copies
-`dev_flash\` (189 MB) into the clean tree by default; full-boot evidence:
-`rpcs3-w2c/30-boot-no-firmware.log`, `.stderr.txt`.
-
-With firmware present RPCS3 reports `·A SYS: Firmware version: 4.93` and boots —
-see §4.
-
----
-
-## 4. Blocker #2 — RPCS3 loads the SELF, but the guest never runs (OPEN)
-
-### 4.1 What the emulator does do
-
-From `build-ps3-logs/rpcs3-w2c/60-loader-ok-but-no-ppu-thread.txt`
-(target = a proper game folder with `PARAM.SFO`, see §4.4):
-
-```
-·A SYS: Firmware version: 4.93
-·! SYS: Boot path: /dev_hdd0/game/ACPS30001/
-·! SYS: Elf path: /dev_hdd0/game/ACPS30001/USRDIR/EBOOT.BIN
-·! ppu_loader: *** sdk version: 0x192001
-·! ppu_loader: SELF header information found: ctrl_flags1=0x40000000, authid=0x1010000001000003
-·! ppu_loader: * libent_start = *0x325fc
-·! ppu_loader: ** Imported module 'cellSysutil' (ver=0x1, attr=0x9, 0x0, 0x0) [0x325fc]
-·! ppu_loader: ** Imported module 'sysPrxForUser' (ver=0x1, attr=0x9, 0x0, 0x0) [0x32628]
-·! ppu_loader: ** Special: [module_start] at 0x100a0068 [0x10080000, 0x100a8ab0]
-·! ppu_loader: ** Special: [module_stop]  at 0x100a0058 [0x10080080, 0x100a8ab0]
-·! ppu_loader: ** Special: &[module_info] at 0x1009271c
-·! ppu_loader: **** sysPrxForUser export: (0xe6f2c1e7) at 0x100a0110 … :  sys_process_exit
-   …(a few hundred resolved imports/exports)…
-·! {cellAudio Thread} cellAudio: Opened audio backend (sampling_rate=48000, …)
-·! GUI: Changing stylesheet to 'Darker Style by TheMitoSan'
-```
-
-…and then nothing: `TTY.log` stays **0 bytes** and
-
-```
-$ grep -c 'PPU\[0x' RPCS3.log
-0
-```
-
-A retail boot on the *same* machine logs dozens of
-`{PPU[0x1000000] main_thread} PPU: …` lines a couple of seconds after the RSX
-swapchain line; ours never gets there (reference log:
-`build-ps3-logs/w2c/user-rspc3-logs/RPCS3.log`, from the user's own retail run).
-
-### 4.2 Everything that was ruled out
-
-| Ruled out | How |
+| var | meaning |
 |---|---|
-| our clean emulator tree / config | same target fails in the **user's own proven install** (`-WorkDir %USERPROFILE%\Downloads\rspc3`), `rpcs3-w2c/35-user-install-ab.log` |
-| `--no-gui` vs GUI | both fail, at the same point |
-| a non-interactive desktop / Vulkan present | `-Launcher schtasks` (real `WinSta0` desktop) gives the *identical* boot and the same result |
-| PPU recompiler (LLVM) | `Core: PPU Decoder: Interpreter (static)` → same |
-| renderer | `Video: Renderer: Null` is rejected (`CFG: Setting the default renderer to Vulkan`) — no null/headless renderer in this build |
-| signed vs fake SELF, SELF vs ELF | `acps3-hello.self`, `acps3-hello.fake.self`, `acps3-hello.elf` all identical |
-| the *other* T02 artefact | `acps3-ps3gl-tri.self` behaves the same |
-| missing `PARAM.SFO` / bare-file boot | booting a real game folder `ACPS30001` (title/serial/category parsed correctly) behaves the same |
-| the environment block | scrubbed in stage 2 (proved with `cmd /c set`) |
+| `RPCS3_EMU_DIR` | RPCS3 install (default `%USERPROFILE%\Downloads\rspc3`) |
+| `RPCS3_GUI=1` | do not pass `--no-gui` (a window appears; only with a real desktop) |
+| `RPCS3_DIRECT=1` | plain child process instead of the shell launch — reproduces the `vcruntime140.dll` modal, diagnosis only |
 
-### 4.3 Leading hypothesis (for T02 / W2-A / W2-B)
+**There is no copied emulator tree, no WMI/Task-Scheduler relaunch, no rebuilt
+environment block any more.** Those were W2-C's machinery; they were slow and,
+worse, they were the reason the guest never ran (§2).
 
-The loader logs PRX-style tables our static EXEC does not really have:
+---
 
-* `* libent_start = *0x325fc` — **the same address as `.lib.stub`**
-  (`ppu-readelf -S`: `.lib.ent` @ `0x325fc`, size 0; `.lib.stub` @ `0x325fc`) —
-  RPCS3 reads the *stub* table as an *export* table.
-* Consequently RPCS3 reports exports of modules we never define
-  (`sysPrxForUser`, `sysPs2Disc`, `sysBdMediaId`, `sysConsoleId`) with
-  `fnids=0x10092778 faddrs=0x10092a70`, and locates `module_start`,
-  `module_stop`, `module_info` at `0x100a0068 / 0x100a0058 / 0x1009271c` and a
-  module range `[0x10080000, 0x100a8ab0]` — **all outside the loaded image**
-  (segments end at `0x100525b8`, see `rpcs3-w2c/90-elf-inspection.txt`).
-* RPCS3 then emits the "Jump table not found! 0x1008007c-0x10093b68" warnings and
-  `ppu_loader: Skipping PRX name registeration: liblv2, max=0x10090000`, and never
-  creates the main PPU thread.
+## 2. Why the guest "never executed" (W2-C's blocker) — solved
 
-So the guest image RPCS3 believes in is shifted/padded ~`0x70000` past reality.
-Candidate fixes to try (build-side, **not** harness-side):
+### 2.1 The actual symptom
 
-1. emit a **non-empty `.lib.ent`** (or at least one whose address does not alias
-   `.lib.stub`) — e.g. build a `.sprx` and let RPCS3 load it as a PRX;
-2. compare our `lv2.ld`/`make_self` output against a **known-good PSL1GHT
-   homebrew SELF** that is confirmed to run on RPCS3 (any ps3dev sample);
-3. try a newer RPCS3 build (the `v0.0.43-20663` here is the only one installed —
-   `rspc3-st` is a byte-identical copy, not an alternative).
+Every W2-C/W3-A run of a *child-of-an-agent-shell* rpcs3.exe produced a 1 012-byte
+`RPCS3.log` ending in
 
-### 4.4 Game-folder layout used for the "real install" test
-
-`docs/packaging.md` plans `/dev_hdd0/game/ACPS300001/USRDIR/`, so the harness was
-also pointed at a folder instead of a file. RPCS3 then parses `PARAM.SFO` and
-boots `/dev_hdd0/game/<ID>/USRDIR/EBOOT.BIN` exactly like a retail game
-(`Boot path: /dev_hdd0/game/ACPS30001/`). Minimal SFO generator used
-(artefact: `build-ps3-logs/rpcs3-w2c/gamedir-ACPS30001-PARAM.SFO`):
-
-```python
-import struct, io
-def sfo(entries):
-    n = len(entries); key_table_start = 20 + 16*n
-    keys = b''; data = b''; recs = []
-    for k, fmt, val in entries:
-        recs.append((len(keys), fmt, len(val), len(val), len(data)))
-        keys += k.encode('ascii') + b'\0'
-        data += val + b'\0' * (-len(val) % 4)
-    out = io.BytesIO()
-    out.write(b'\x00PSF')
-    out.write(struct.pack('<IIII', 0x00000101, key_table_start,
-                          key_table_start + len(keys), n))
-    for r in recs: out.write(struct.pack('<HHIII', *r))
-    out.write(keys); out.write(data); return out.getvalue()
-u8 = lambda s: s.encode('ascii') + b'\0'
-e = [('APP_VER',0x0204,u8('01.00')), ('ATTRIBUTE',0x0404,struct.pack('<I',0)),
-     ('CATEGORY',0x0204,u8('HG')),
-     ('CONTENT_ID',0x0204,b'UP0001-ACPS30001_00-0000000000000000\0'),
-     ('PARENTAL_LEVEL',0x0404,struct.pack('<I',1)),
-     ('PS3_SYSTEM_VER',0x0204,u8('04.9300')),
-     ('RESOLUTION',0x0404,struct.pack('<I',63)),
-     ('SOUND_FORMAT',0x0404,struct.pack('<I',1)),
-     ('TITLE',0x0204,u8('AC-PS3 hello (homebrew)')),
-     ('TITLE_ID',0x0204,u8('ACPS30001')), ('VERSION',0x0204,u8('01.00'))]
-open('PARAM.SFO','wb').write(sfo(e))
+```
+·E 0:00:00.000894 SYS: Found incorrectly installed module: 'vcruntime140.dll'
+   (path='%USERPROFILE%\AppData\Local\Programs\le-chat-desktop\resources\bin\vibe-app-server\_internal\VCRUNTIME140.dll', …)
 ```
 
-Then: `mkdir -p <gamedir>/ACPS30001/USRDIR && cp x.self <gamedir>/ACPS30001/USRDIR/EBOOT.BIN`.
+…and a MODAL dialog. RPCS3 then sat there with `TTY.log` empty and
+`PPU[0x count = 0`. When the launch *did* get past the modal it still produced
+0 `PPU[0x` lines, which is what W2-C reported as "the guest never starts".
+
+Nothing about that state is a property of the SELF. It is a property of the
+launch: RPCS3 refuses to boot (`SYS: … failed`) if a CRT DLL was resolved from
+the Electron app's directory. The DLL search directory is inherited from the
+parent process, so **any** launch from this agent's process tree is poisoned —
+PATH scrubbing does not help (W2-C proved it, W3-A re-proved it), and copying
+`vcruntime140.dll` next to `rpcs3.exe` does not help either.
+
+### 2.2 What does work: launch it like a user does
+
+```
+scripts/rpcs3-run.sh build-ps3-logs/bin/acps3-hello.self 25 <outdir>
+```
+
+`explorer.exe <run.lnk>` → `rpcs3.exe` with parent `explorer.exe` → no modal, and
+the guest executes. Same binary, same config, same install, only the launch
+differs. Manual equivalent, if you want to do it by hand:
+
+```powershell
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut("$env:TEMP\rpcs3.lnk")
+$sc.TargetPath      = '%USERPROFILE%\Downloads\rspc3\rpcs3.exe'
+$sc.Arguments       = '--no-gui "C:\path\to\app.self"'
+$sc.WorkingDirectory= '%USERPROFILE%\Downloads\rspc3'
+$sc.Save()
+Start-Process "$env:WINDIR\explorer.exe" -ArgumentList "$env:TEMP\rpcs3.lnk"
+```
+
+Things that **do not** work (tested this session, all end in the modal): direct
+`./rpcs3.exe …` from Git Bash; `Start-Process` from PowerShell; `-WindowStyle
+Hidden`; scrubbed `$env:PATH`; a `.lnk` opened with `Start-Process` (that keeps
+PowerShell as the parent); copying `vcruntime140.dll`/`vcruntime140_1.dll` from
+`System32` next to `rpcs3.exe`. Only letting **explorer** create the process
+works.
+
+### 2.3 W2-C's `.lib.ent` / `.lib.stub` hypothesis is wrong
+
+The lines W2-C quoted are **not** about our executable:
+
+```
+·! ppu_loader: Loading library: liblv2.sprx
+·W ppu_loader: **** Loaded to 0x10080000...0x10093b67 (size=0x13b68)
+·! ppu_loader: Library liblv2 (rtoc=0x100a8ab0):
+·! ppu_loader: ** Special: [module_start] at 0x100a0068 [0x10080000, 0x100a8ab0]
+·E ppu_loader: Skipping PRX name registeration: liblv2, max=0x10090000
+·W PPU: [0x10080000] Jump table not found! 0x1008007c-0x10093b68
+```
+
+Those addresses (`0x10080000`, `0x100a0068`, `0x1009271c`, `0x1008..`) are the
+**LLE-loaded `dev_flash/sys/external/liblv2.sprx`**, which RPCS3 maps at
+`0x10080000`. They appear in every run, including the working hello run, and in
+a third-party PSL1GHT homebrew (`dev_hdd0/game/HLWPS3001`).
+
+For our own EXEC the loader says, in the working run:
+
+```
+·! ppu_loader: * libent_start = *0xd2180      (ac_server.self, empty export table)
+·! ppu_loader: * libstub_start = *0xd2180     (== libent_start: normal for PSL1GHT)
+```
+
+`libent_start == libstub_start` (empty `.lib.ent`, `.lib.stub` at the same
+offset) is the **normal PSL1GHT static-EXEC layout** — a third-party PSL1GHT
+homebrew on this machine has exactly the same shape (`*0x266e8` == `*0x266e8`).
+With the launch fixed, such a binary runs: the loader does not need a non-empty
+export table, and `module_start`/`module_info` are *not* consulted for a static
+EXEC (they are PRX/SPRX concepts).
+
+### 2.4 The build side is fine — what was verified instead
+
+Checks done in this session (`build-ps3-logs/w3a/probe-*.sh`, log excerpts in
+`build-ps3-logs/w3a/`):
+
+| Check | Result |
+|---|---|
+| Is the PSL1GHT crt linked? | **Yes** — `ppu-gcc -v` shows `lv2-crti.o`, `lv2-crt0.o`, `lv2-sprx.o`, `crtbegin/crtend`, `lv2-crtn.o` and `-T …/lv2.ld` |
+| `_start`, `module_start`, `__sys_process_param` present? | `._start` = `0x103f4` (T), `_start` descriptor in `.rodata` at `0x10000000` (that is what `ENTRY(_start)` picks, `e_entry = 0x10000000`), `__sys_process_param` in `.sys_proc_param` |
+| Is `e_entry` the problem? | **No** — relinked with `-Wl,-e,._start` (e_entry `0x103f4`): identical behaviour |
+| Does `sprxlinker` mangle the EXEC? | **No** — byte-identical `.lib.ent`, `.lib.stub`, `.sys_proc_prm_param` before/after |
+| `make_self` vs `fself` vs `e_type=0xFFA0` | all boot identically once the launch is fixed; `make_self` (current `Makefile.ps3`/`.ps3client` recipe) is used everywhere below |
+| Signature variants built for the record | `build-ps3-logs/w3a/variants/{v1-plain,v2-sprx,v3-entry-code,v4-sceexec}-*.self` |
+
+=> **No signing or linker change was needed**; `build/Makefile.ps3`,
+`build/Makefile.ps3client`, `build/config.mk`, `build/config-client.mk` are
+untouched by W3-A.
 
 ---
 
-## 5. Screenshots (for M2 / M3) — what is and is not possible
+## 3. What our binaries actually do now
 
-* `--no-gui` runs **without any window**, so there is nothing to capture; the
-  guest framebuffer is only reachable if the guest writes it out itself.
-* GUI mode (`-Gui`, no `--no-gui`) under an interactive desktop launcher still
-  exits with `rc=1` after ~15 s and never creates a queryable window
-  (`screenshot FAILED: RPCS3 has no visible window (headless?)`,
-  `rpcs3-w2c/40-gui-screenshot-failure.*`). The harness supports
-  `-Gui -Screenshot` (largest top-level window of the process, via `EnumWindows`
-  + `CopyFromScreen`) but it cannot succeed while the emulator dies that fast.
-* RPCS3 v0.0.43 offers **no CLI switch** for screenshots/frame dumps
-  (`--no-gui` is the only option in the binary), and no headless mode.
+### 3.1 The pass/fail signal
 
-**Recommended strategy for M2/M3** (in order of likelihood):
+```
+grep -c 'PPU\[0x' <outdir>/RPCS3.log      # > 0  => the guest PPU thread ran
+wc -c           <outdir>/TTY.log          # > 0  => the guest printed
+```
 
-1. **In-guest frame dump** (best): have the ps3gl/video layer read the RSX
-   colour buffer (`PS3_RSX_GetColorBuffer`, W2-A) and write a PPM/TGA via
-   `cellFs` to `/app_home/` — that path is the emulator's `dev_hdd0/...` or the
-   target's own directory, which the harness copies out. This also works on real
-   hardware (`debugnet` variant if no file system write is wanted).
-2. **Human-in-the-loop**: a person runs `rpcs3.exe` from the desktop and presses
-   F12 (RPCS3 writes into `<emudir>\screenshots\`).
-3. Re-test `-Gui -Screenshot` once the guest actually executes (§4 fixed) — the
-   capture code is already in the harness.
+Both were 0 for every W2-C run; both are non-zero below.
+
+### 3.2 `acps3-hello.self` — full run, TTY captured
+
+```
+$ scripts/rpcs3-run.sh build-ps3-logs/bin/acps3-hello.self 25 build-ps3-logs/rpcs3-runs/w3a-hello
+```
+
+`RPCS3.log` (983 `PPU[0x` lines), first guest lines:
+
+```
+·! 0:00:04.247265 {PPU[0x1000000] main_thread} PPU: Reading OPD section at 0x40368...
+·! 0:00:04.247428 {PPU[0x1000000] main_thread} PPU: Reading .eh_frame section at 0x2e5f8...
+·! 0:00:04.252340 {PPU[0x1000000] main_thread} PPU: Function analysis: 476 functions (601 enqueued)
+·! 0:00:04.258711 {PPU[0x1000000] main_thread} PPU: Entering ppu_initialize(const ppu_module&..)
+```
+
+`TTY.log` — complete, 244 bytes, i.e. the guest ran `main()` to completion
+(re-run through the current harness at 19:1x: `rc=exited  elapsed=8s`,
+985 `PPU[0x` lines, same 244 B of TTY):
+
+```
+=== AC-PS3 / PSL1GHT hello world ===
+argc=1 argv[0]=/app_home/acps3-hello.self
+sysutil callback registered; ^ that means librt/lv2/sysutil links
+tick 1/8
+… tick 8/8 …
+=== goodbye (g_exit=0) ===
+```
+
+(The `Reading OPD section at 0x40368` line is RPCS3 resolving `_start`'s function
+descriptor — i.e. the PSL1GHT `ENTRY(_start)`/`.opd` scheme works exactly as
+intended.)
+
+### 3.3 `ac_server.self` — boots into the guest, then a VM fault
+
+```
+$ scripts/rpcs3-run.sh build/out/ps3/ac_server.self 55 build-ps3-logs/rpcs3-runs/w3a-server
+```
+
+* `SYS: Title: ac_server.self`, `Elf path: /app_home/ac_server.self`
+* **12 616** `PPU[0x` lines. Guest HLE traffic: `sys_memory_allocate`,
+  `sys_process_get_paramsfo`, `sys_prx_load_module('/dev_flash/sys/external/libsysmodule.sprx')`,
+  `_sys_prx_start_module`, LLE module registration (`cellDaisy`, `cellSpudll`…).
+* `_sys_process_get_paramsfo` → `CELL_ENOENT` (expected for a bare SELF with no
+  `PARAM.SFO`; harmless).
+* Then, 38 s in:
+
+```
+·F {PPU[0x1000000] Thread (main_thread) [0x0007a8a8]} VM: Access violation executing location 0x7c0802a4 (unmapped memory)
+·W … SYS: Emulation has been frozen!
+```
+
+`0x7a8a8` is `.sbrk_init` in PSL1GHT libc (`ppu-objdump -d`:
+`ld r3,-32592(r2)`), i.e. the crash is in **newlib/libc start-up**, not in AC code.
+`TTY.log` is empty (§3.5).
+
+### 3.4 `ac_client.self` — boots into RSX/GCM init, then the same fault
+
+```
+$ scripts/rpcs3-run.sh build/out/ps3client/ac_client.self 95 build-ps3-logs/rpcs3-runs/w3a-client
+```
+
+* **58 245** `PPU[0x` lines, ran 67 s.
+* Guest HLE calls: `cellGcmSys` ×207, `cellGcmSetFlipHandler/FlipCommand/
+  FlipMode/FlipImmediate`, `cellGcmFunc` ×16, `cellSysutil` ×9,
+  `sys_mmapper`, `sys_memory`, `sys_usbd`, `sys_prx` — i.e. **`ps3video`/RSX init
+  and the sysutil event loop really execute.**
+* Then the identical fatal:
+
+```
+·F 0:01:07.429585 {PPU[0x1000000] Thread (main_thread) [0x00270f60]} VM: Access violation executing location 0x7c0802a4 (unmapped memory)
+```
+
+Register dump from RPCS3 (abridged) — this is the interesting part:
+
+```
+r0 : 0x7c0802a6            <- an *instruction word* (mflr r0)
+r2 : 0xf8010010            <- TOC = another instruction word (std r0,16(r1))
+r10: 0x270f60              <- ld r3,-0x7f10(r2)      (the running function)
+r12: 0x2b1198  -> mflr r0
+```
+
+A TOC register holding an instruction word is the classic signature of a **call
+through a code address where an ELFv1 function descriptor was expected**: the
+callee's first two words (`mflr r0`, `std r0,16(r1)`) were consumed as
+`{entry_point, TOC}`. Both our server and our client die this way; the pure-C
+hello (no static constructors, no libstdc++) does not.
+
+Not yet ruled out (next wave, ~1 experiment each):
+
+1. `-Wl,--gc-sections` (+ `-ffunction-sections`) vs PSL1GHT's `.ctors`/`.init_array`
+   handling — build one variant without `--gc-sections`.
+2. A C++ hello with one global constructor (`__attribute__((constructor))`) —
+   if that reproduces the fault, it is the static-init path, not AC code.
+3. Something taking `&func` across a shared-object boundary (`cellGcmSys`
+   dispatch tables in `ps3gl`/`ps3video` are hand-built function arrays).
+
+### 3.5 Why our `TTY.log` is empty although the code runs
+
+PSL1GHT's `stdout` is **fully buffered** when it is not a tty. `acps3-hello`
+calls `sysProcessExit(0)`, so newlib flushes and everything lands in `TTY.log`.
+Our server/client **never reach a clean exit** (they fault), so the buffer is
+lost and `TTY.log` stays 0 bytes even though `printf` "worked".
+
+Workaround for later waves (owner: whoever owns `src/`): call
+`setvbuf(stdout, NULL, _IONBF, 0)` (or `fflush(stdout)`) right after the first
+`printf` in the platform init, so init traces survive a fault. Until then, read
+guest progress from `RPCS3.log` (`sys_*`/`cell*` HLE lines), not from `TTY.log`.
 
 ---
 
-## 6. Notes for W2-A (client) and W2-B (server)
-
-Once `ac_client.self` / `ac_server.self` exist:
+## 4. Copy-paste recipes
 
 ```bash
-bash scripts/rpcs3-run.sh build-ps3-logs/bin/ac_server.self 90
-bash scripts/rpcs3-run.sh build-ps3-logs/bin/ac_client.self 90
-# then read the two files that matter:
-cat build-ps3-logs/rpcs3-runs/<stamp>-ac_server.self/TTY.log   # guest printf
-grep -c 'PPU\[0x' build-ps3-logs/rpcs3-runs/<stamp>-ac_server.self/RPCS3.log
+# 1. canonical hello proof (must show PPU[0x > 0 and the TTY banner)
+scripts/rpcs3-run.sh build-ps3-logs/bin/acps3-hello.self 25 build-ps3-logs/rpcs3-runs/w3a-hello
+grep -c 'PPU\[0x' build-ps3-logs/rpcs3-runs/w3a-hello/RPCS3.log
+cat            build-ps3-logs/rpcs3-runs/w3a-hello/TTY.log
+
+# 2. our dedicated server
+scripts/rpcs3-run.sh build/out/ps3/ac_server.self 60 build-ps3-logs/rpcs3-runs/w3a-server
+
+# 3. our client (needs ~60-90 s: LLVM compiles ~350 k PPU instructions)
+scripts/rpcs3-run.sh build/out/ps3client/ac_client.self 95 build-ps3-logs/rpcs3-runs/w3a-client
+
+# 4. boot the way it is installed on hardware (game folder + PARAM.SFO)
+python build-ps3-logs/w3a/make-gamedir.py build-ps3-logs/w3a/gamedir-ACPS30002 \
+       ACPS30002 build/out/ps3client/ac_client.self "AC-PS3"
+cp -r build-ps3-logs/w3a/gamedir-ACPS30002 \
+      "$HOME/Downloads/rspc3/dev_hdd0/game/ACPS30002"
+scripts/rpcs3-run.sh /dev_hdd0/game/ACPS30002 90 build-ps3-logs/rpcs3-runs/w3a-gamedir
 ```
 
-* `TTY.log` + a non-zero `PPU[0x` count is the **pass/fail signal** for "the
-  guest runs at all". Today both fail (§4) for T02's demo binaries, so treat the
-  first `.self` you produce as a probe of the same blocker before debugging your
-  own code.
-* If the PPU thread does start, the dedicated server's sockets go through LV2 —
-  grep the log for `sys_net`, and remember the emulator's `dev_hdd0` is
-  `C:\rpcs3clean\dev_hdd0`, so AC's `-dedicated` config/media must be placed
-  relative to `Boot path:` (use the game-folder layout of §4.4 to control it).
-* Keep `-TimeoutSec` short (60–90 s): the emulator happily sits in a
-  no-PPU-thread state until killed, and RPCS3's LLVM/SPRX workers keep 100 % CPU.
+Notes
+
+* `--no-gui` is the default and is enough for TTY + log evidence. A *window*
+  (screenshots) additionally needs a real desktop; `RPCS3_GUI=1` only helps when
+  the session actually has one.
+* The install's `log\RPCS3.log` is truncated by **every** start, so if another
+  RPCS3 instance is running (other agents do run retail games here), a run can
+  be clobbered mid-flight. `summary.txt` says `log mentions this target: True`
+  when the capture is yours — re-run if it says `False`.
+* Do **not** park anything else in `%USERPROFILE%\Downloads\rspc3`: the install
+  dir is shared. `build-ps3-logs/w3a/*.lnk` is where the launcher shortcut goes.
 
 ---
 
-## 7. Troubleshooting table
+## 5. Evidence inventory (W3-A)
+
+| path | what it shows |
+|---|---|
+| `build-ps3-logs/rpcs3-runs/w3a-hello-shell/{RPCS3.log,TTY.log}` | hello: 983 `PPU[0x` lines, complete 244 B TTY output (shell launch) |
+| `build-ps3-logs/rpcs3-runs/w3a-server/` | `ac_server.self`: 12 616 `PPU[0x`, `sys_*`/`sys_prx` traffic, VM fault at `0x7c0802a4` |
+| `build-ps3-logs/rpcs3-runs/w3a-client/` | `ac_client.self`: 58 245 `PPU[0x`, `cellGcm*`/`cellSysutil` init, same VM fault + register dump |
+| `build-ps3-logs/rpcs3-runs/w3a-baseline/` | the *broken* launch for comparison: `hlwps3001`, `hlwps3001-freshtree`, `hlwps-userlike`, `hlwps-gui`, `hlwps-novideo`, `npeb00342` — all 0 `PPU[0x` |
+| `build-ps3-logs/w3a/variants/` | `fself`/`make_self`/`e_entry`/`e_type` variants + copied ELFs (`a-sprxlinker.elf`, `c-before-sprxlinker.elf`) |
+| `build-ps3-logs/w3a/probe-entry.sh`, `probe-crt.sh`, `probe-cache.sh`, `probe-crash.sh`, `make-variants.sh`, `make-gamedir.py` | the probes quoted in §2 and §3 (run via `scripts/wsl.sh <script>`) |
+
+Cross-checks that the *machine* can run homebrew at all, used to rule out the
+emulator/environment: `dev_hdd0/game/STUXPS300/USRDIR/selftest_file.txt`
+(`supertux-ps3 … uptime_us=67495`, written by a guest on 2026-11-27) and per-title
+shader/PPU caches under `…\rspc3\cache\{STUXPS300,GHELLOPS3,HLWPS3001,ENEMY7PS3}`.
+
+---
+
+## 6. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Modal "Found incorrectly installed module: 'vcruntime140.dll'" | process ancestry polluted by this agent session (DLLs resolved from `…\vibe-app-server\_internal`) | use `-Launcher wmi` (default) or `-Launcher schtasks`; do **not** try to fix it with `PATH` |
-| `Reason: Firmware is missing` (stderr) / `Missing Firmware` (log), rc `-1073740791` | clean tree built with `-NoFirmware`, or source install has no `dev_flash` | rebuild without `-NoFirmware` (harness copies `dev_flash\`), or install firmware in the GUI |
-| `screenshot FAILED: RPCS3 has no visible window` | `--no-gui`, or GUI mode died first | see §5 |
-| `stage 2 produced no summary.txt` | stage 2 threw before finishing | read `RPCS3.log` in the same directory; run the same command with `-Launcher direct -OutDir <dir>` to see the exception live |
-| `Timed out`/`unknown` output, `TTY.log` 0 bytes, `PPU[0x` count 0 | the §4 blocker | not a harness problem — see §4.3 |
-| Nothing on stdout from `rpcs3.exe` | GUI-subsystem binary | read `RPCS3.log` / `rpcs3-stderr.txt` |
-| `Win32_Process.Create returned 9` | WMI needs an executable as first token | the harness prefixes `powershell.exe`; keep that if you write your own |
-
----
-
-## 8. Evidence inventory
-
-| file | what it shows |
-|---|---|
-| `build-ps3-logs/rpcs3-w2c/probe-environment.txt` | scrubbed env really reaches the child; `AppInit_DLLs`/`AppCertDlls` empty; modules of a blocked `rpcs3.exe` loaded from `…\_internal` |
-| `build-ps3-logs/rpcs3-w2c/10-vcruntime-fatal-noWmi.log` | the modal blocker, reproduced on purpose (`-Launcher direct`) |
-| `build-ps3-logs/rpcs3-w2c/20-boot-hello-self-schtasks.log` | full clean boot of `acps3-hello.self` (interactive desktop launcher), `TTY.log` empty |
-| `build-ps3-logs/rpcs3-w2c/30-boot-no-firmware.log`, `.stderr.txt` | "Firmware is missing" abort |
-| `build-ps3-logs/rpcs3-w2c/35-user-install-ab.log` | same target, user's own RPCS3 install → same no-PPU-thread result |
-| `build-ps3-logs/rpcs3-w2c/40-gui-screenshot-failure.{meta,summary}.txt` | GUI mode `rc=1`, no window, screenshot impossible |
-| `build-ps3-logs/rpcs3-w2c/50-final-headless-run.txt` | console transcript of a full harness run (game-folder target) |
-| `build-ps3-logs/rpcs3-w2c/51-canonical-hello-run.txt` | console transcript of the canonical `acps3-hello.self` run, final scripts |
-| `build-ps3-logs/rpcs3-w2c/60-loader-ok-but-no-ppu-thread.txt` | the extracted proof of §4 |
-| `build-ps3-logs/rpcs3-w2c/90-elf-inspection.txt` | `ppu-readelf -h -l -S` of `acps3-hello.elf` (`.lib.ent` aliasing `.lib.stub`, segment ends, TLS) |
-| `build-ps3-logs/w2c/probe*.ps1` | the isolation experiments (S1–S5, WMI vs ShellExecute vs Task Scheduler) |
-| `build-ps3-logs/w2c/gamedir/ACPS30001/` | game-folder layout used for the install-like test |
-| `build-ps3-logs/w2c/user-rspc3-logs/` | backup of the user's own RPCS3 log/config taken before A/B testing |
+| Modal "Found incorrectly installed module: 'vcruntime140.dll'", 1 012-byte `RPCS3.log`, 0 `PPU[0x` | rpcs3.exe was created by a process of this agent's tree (inherited DLL search dir) | launch through `explorer.exe` + `.lnk` (harness default). PATH scrubbing, DLL copying and `Start-Process` do **not** help |
+| `PPU[0x count = 0` but no modal | very old runs (W2-C) | re-run with the current harness; check `summary.txt` |
+| `summary.txt` says `log mentions this target: False` | another RPCS3 instance (another agent's retail run) truncated the shared log | re-run |
+| `TTY.log` empty while `PPU[0x > 0` | guest never flushed stdout (fault/exit) — §3.5 | read `RPCS3.log` HLE lines, or add `setvbuf(…_IONBF)` in the guest |
+| `SYS: Emulation has been frozen!` | guest VM access violation; RPCS3 keeps the process alive on purpose | look for the `·F … VM: Access violation` line and the register dump right above it |
+| `_sys_process_get_paramsfo` → `CELL_ENOENT` | bare SELF, no `PARAM.SFO` | expected; boot a game folder if it matters |
+| `Skipping PRX name registeration: liblv2` / `Jump table not found! 0x1008007c` | LLE `liblv2.sprx`, unrelated to our binaries | ignore (§2.3) |
+| Firmware missing | install without `dev_flash` | use the user's install; it has PS3 4.93 |

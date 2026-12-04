@@ -29,6 +29,12 @@
 #include <io/pad.h>
 #include <io/kb.h>
 #include <io/mouse.h>
+// On-screen keyboard (wave 3): the same sysutil/osk API
+// vendor/samples/xash3d-platform-ps3/ps3_osk.c uses.  sys/memory.h is the 4 MB
+// container the firmware loads the panel into.
+#include <sysutil/sysutil.h>
+#include <sysutil/osk.h>
+#include <sys/memory.h>
 #endif
 
 // IO_* error codes from io/kb.h + io/mouse.h: 0 = OK.  Named here so the PS3
@@ -259,8 +265,8 @@ const int ps3input_padmap_count = (int)(sizeof(ps3input_padmap) / sizeof(ps3inpu
 
 // The distinct AC keys the pad can hold down (R1 and R2 share MOUSE1, so an
 // aggregate press count per key is needed: releasing one of two holders must not
-// release the key).  Bounded by the pad table size.
-#define PS3INPUT_PADKEYS 16
+// release the key).  Bounded by the pad table size; PS3INPUT_PADKEYS lives in
+// ps3input.h because the core struct sizes an array with it.
 
 struct ps3input_padkey
 {
@@ -308,6 +314,9 @@ void ps3input_config_defaults(ps3input_config *cfg)
     cfg->mouse_scale = 1;
     cfg->text_mode = 1;
     cfg->kbm_enabled = 1;
+    cfg->key_repeat_delay = 400;
+    cfg->key_repeat_interval = 50;
+    cfg->osk = 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -326,7 +335,7 @@ static void copytext(char *dst, const char *src)
     dst[i] = '\0';
 }
 
-static void emit_key(ps3input_core *core, ps3input_sink *sink, int type, int key, int scancode, int mods)
+static void emit_keyex(ps3input_core *core, ps3input_sink *sink, int type, int key, int scancode, int mods, int repeat)
 {
     ps3input_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -335,8 +344,14 @@ static void emit_key(ps3input_core *core, ps3input_sink *sink, int type, int key
     ev.scancode = scancode;
     ev.mods = mods;
     ev.down = type == PS3INPUT_EV_KEYDOWN;
+    ev.repeat = repeat;
     ev.timestamp = core->now;
     emit(sink, &ev);
+}
+
+static void emit_key(ps3input_core *core, ps3input_sink *sink, int type, int key, int scancode, int mods)
+{
+    emit_keyex(core, sink, type, key, scancode, mods, 0);
 }
 
 static void emit_text(ps3input_core *core, ps3input_sink *sink, int ch)
@@ -409,6 +424,7 @@ void ps3input_core_reset(ps3input_core *core, ps3input_sink *sink)
     for(hid = 1; hid < PS3INPUT_HID_MAX; hid++)
     {
         int key;
+        core->kbnextrepeat[hid] = 0;
         if(!core->kbheld[hid]) continue;
         core->kbheld[hid] = 0;
         key = ps3input_hid_to_key(hid);
@@ -416,6 +432,7 @@ void ps3input_core_reset(ps3input_core *core, ps3input_sink *sink)
     }
     for(i = 0; i < PS3INPUT_PADKEYS; i++)
     {
+        core->padnextrepeat[i] = 0;
         if(!core->padkeyheld[i]) continue;
         core->padkeyheld[i] = 0;
         emit_key(core, sink, PS3INPUT_EV_KEYUP, s_padkeys[i].key, 0, 0);
@@ -480,6 +497,9 @@ void ps3input_core_kb(ps3input_core *core, const ps3input_kbreport *report, ps3i
         if(!key) continue;
         if(cur[hid])
         {
+            // Arm the auto-repeat: core_repeat() re-emits this key once it has
+            // been held for key_repeat_delay ms (0 disables it).
+            core->kbnextrepeat[hid] = core->cfg.key_repeat_delay > 0 ? core->now + core->cfg.key_repeat_delay : 0;
             emit_key(core, sink, PS3INPUT_EV_KEYDOWN, key, ps3input_hid_to_scancode(hid), mods);
             if(core->cfg.text_mode)
             {
@@ -487,7 +507,11 @@ void ps3input_core_kb(ps3input_core *core, const ps3input_kbreport *report, ps3i
                 if(ch) emit_text(core, sink, ch);
             }
         }
-        else emit_key(core, sink, PS3INPUT_EV_KEYUP, key, ps3input_hid_to_scancode(hid), mods);
+        else
+        {
+            core->kbnextrepeat[hid] = 0;
+            emit_key(core, sink, PS3INPUT_EV_KEYUP, key, ps3input_hid_to_scancode(hid), mods);
+        }
     }
 }
 
@@ -602,8 +626,16 @@ void ps3input_core_pad(ps3input_core *core, const ps3input_padreport *report, ps
     }
     for(i = 0; i < s_padkeycount; i++)
     {
-        if(count[i] && !core->padkeyheld[i]) emit_key(core, sink, PS3INPUT_EV_KEYDOWN, s_padkeys[i].key, 0, mods);
-        else if(!count[i] && core->padkeyheld[i]) emit_key(core, sink, PS3INPUT_EV_KEYUP, s_padkeys[i].key, 0, mods);
+        if(count[i] && !core->padkeyheld[i])
+        {
+            core->padnextrepeat[i] = core->cfg.key_repeat_delay > 0 ? core->now + core->cfg.key_repeat_delay : 0;
+            emit_key(core, sink, PS3INPUT_EV_KEYDOWN, s_padkeys[i].key, 0, mods);
+        }
+        else if(!count[i] && core->padkeyheld[i])
+        {
+            core->padnextrepeat[i] = 0;
+            emit_key(core, sink, PS3INPUT_EV_KEYUP, s_padkeys[i].key, 0, mods);
+        }
         core->padkeyheld[i] = count[i];
     }
 
@@ -639,6 +671,43 @@ void ps3input_core_quit(ps3input_core *core, ps3input_sink *sink)
     ev.type = PS3INPUT_EV_QUIT;
     ev.timestamp = core->now;
     emit(sink, &ev);
+}
+
+// Key auto-repeat (wave 3): SDL semantics, i.e. the event says repeat = 1 and AC
+// decides.  src/main.cpp:926 only forwards a repeat while keyrepeatmask is set,
+// and console.cpp/menus.cpp set that mask exactly for the console and the menus
+// (console.cpp:331 keyrepeat(KR_CONSOLE), menus.cpp:17 keyrepeat(KR_MENU)), so a
+// held arrow walks the console history and the menu lists while the game keeps
+// seeing one press per physical press.  Keys that a menu wants and the game does
+// not (ESC, START) are covered by the same mask.
+void ps3input_core_repeat(ps3input_core *core, ps3input_sink *sink)
+{
+    int interval = core->cfg.key_repeat_interval > 0 ? core->cfg.key_repeat_interval : 1;
+    int i, hid;
+
+    if(core->cfg.key_repeat_delay <= 0) return;     // disabled: never synthesise
+
+    for(hid = 1; hid < PS3INPUT_HID_MAX; hid++)
+    {
+        int key;
+        if(!core->kbheld[hid] || !core->kbnextrepeat[hid]) continue;
+        if(core->now < core->kbnextrepeat[hid]) continue;
+        key = ps3input_hid_to_key(hid);
+        if(!key) continue;
+        // Reschedule from the due time, not from "now", so a slow frame cannot
+        // stretch the interval; if the frame was longer than one interval, keep
+        // exactly one repeat pending instead of emitting a burst.
+        core->kbnextrepeat[hid] = (core->kbnextrepeat[hid] + interval > core->now ? core->kbnextrepeat[hid] + interval : core->now + interval);
+        emit_keyex(core, sink, PS3INPUT_EV_KEYDOWN, key, ps3input_hid_to_scancode(hid), core_mods(core), 1);
+    }
+
+    for(i = 0; i < s_padkeycount; i++)
+    {
+        if(!core->padkeyheld[i] || !core->padnextrepeat[i]) continue;
+        if(core->now < core->padnextrepeat[i]) continue;
+        core->padnextrepeat[i] = (core->padnextrepeat[i] + interval > core->now ? core->padnextrepeat[i] + interval : core->now + interval);
+        emit_keyex(core, sink, PS3INPUT_EV_KEYDOWN, s_padkeys[i].key, 0, core_mods(core), 1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -705,6 +774,292 @@ unsigned int ps3input_dropped(void)
 const ps3input_core *ps3input_state(void)
 {
     return &s_core;
+}
+
+// ---------------------------------------------------------------------------
+// System on-screen keyboard (PS3 only)
+//
+// A DS3-only player has no keyboard, so the firmware panel stands in for one.
+// The flow is the xash3d PS3 sample's
+// (vendor/samples/xash3d-platform-ps3/ps3_osk.c), reduced to what AC needs:
+//
+//   AC textinput(on, TI_CONSOLE)  -> ps3input_osk_textinput()
+//       idle -> OPEN     oskLoadAsync()          (4 MB container, full key panel)
+//       OPEN -> RUNNING  SYSUTIL_OSK_LOADED      (panel is up, pad navigates it)
+//       RUNNING -> DONE  SYSUTIL_OSK_DONE / _INPUT_CANCELED
+//       DONE -> CLOSING  oskUnloadAsync()        (returns the text)
+//       CLOSING -> IDLE  SYSUTIL_OSK_UNLOADED    (text -> PS3INPUT_EV_TEXT)
+//
+// The text then travels the exact same path a USB keyboard's text takes
+// (PS3INPUT_EV_TEXT -> AC's textinputmask/textinputtime gate ->
+// processtextinput()), so no AC file needs an OSK special case.
+//
+// Two console-specific notes:
+//
+//  * sysutil delivery.  The xash3d port registers its OSK statuses on the same
+//    slot as the XMB exit handler (sys_ps3.c:244 "Native OSK shares
+//    SYSUTIL_EVENT_SLOT0").  Slot 0 belongs to src/ps3platform.cpp here, so this
+//    module claims the free SYSUTIL_EVENT_SLOT1 and ALSO accepts explicit
+//    forwarding through ps3input_osk_sysutil() - whichever path the platform
+//    provides (see docs/input.md, "Wave 3").
+//  * The panel must never be able to wedge the game: the sysutil queue is
+//    pumped from ps3input_poll() while a panel is up, and a panel that has seen
+//    no status for PS3INPUT_OSK_TIMEOUT ms is aborted.
+// ---------------------------------------------------------------------------
+#define PS3INPUT_OSK_CONTAINER (4 * 1024 * 1024)    // firmware recommends 4 MB
+#define PS3INPUT_OSK_TIMEOUT   120000               // ms; gives up on a stuck panel
+
+// Panel lifecycle, in the order the sysutil statuses arrive.
+enum
+{
+    PS3OSK_IDLE = 0,        // nothing loaded
+    PS3OSK_OPEN,            // oskLoadAsync() issued, waiting for _LOADED
+    PS3OSK_RUNNING,         // panel up, the pad (and any keyboard) drives it
+    PS3OSK_DONE,            // user confirmed/cancelled, text available
+    PS3OSK_CLOSING          // oskUnloadAsync() issued, waiting for _UNLOADED
+};
+
+#ifdef PS3
+static int s_osk_state = PS3OSK_IDLE;
+static int s_osk_container_ok = 0;
+static int s_osk_registered = 0;
+static int s_osk_opened = 0;
+static sys_mem_container_t s_osk_container;
+static u16 s_osk_prompt[PS3INPUT_OSK_TEXT];
+static u16 s_osk_start[PS3INPUT_OSK_TEXT];
+static u16 s_osk_result[PS3INPUT_OSK_TEXT];
+static oskCallbackReturnParam s_osk_return;
+
+// Same small state machine the sample uses: only a status that matches the
+// current state moves it, so a duplicate or unexpected event cannot unload a
+// panel twice.
+static void ps3_osk_advance(u64 status)
+{
+    switch(status)
+    {
+        case SYSUTIL_OSK_LOADED:
+            if(s_osk_state == PS3OSK_OPEN) s_osk_state = PS3OSK_RUNNING;
+            break;
+
+        case SYSUTIL_OSK_DONE:
+        case SYSUTIL_OSK_INPUT_CANCELED:
+            if(s_osk_state == PS3OSK_RUNNING) s_osk_state = PS3OSK_DONE;
+            break;
+
+        case SYSUTIL_OSK_INPUT_ENTERED:
+            break;
+
+        case SYSUTIL_OSK_UNLOADED:
+            if(s_osk_state == PS3OSK_CLOSING) s_osk_state = PS3OSK_IDLE;
+            break;
+
+        default:
+            break;
+    }
+}
+
+// UCS-2 result -> AC TEXT events.  US-ASCII only (the mapping core and AC's
+// console are byte-oriented); anything outside 32..126 is dropped rather than
+// mangled, see docs/input.md.
+static int ps3_osk_queue_text(const u16 *str, int len)   // returns characters queued
+{
+    ps3input_event ev;
+    int i, n = 0, total = 0;
+
+    if(!str || len <= 0) return 0;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = PS3INPUT_EV_TEXT;
+    ev.timestamp = s_core.now;
+    for(i = 0; i < len; i++)
+    {
+        int ch = (int)str[i];
+        if(!ch) break;
+        if(ch < 32 || ch > 126) continue;
+        ev.text[n++] = (char)ch;
+        if(n >= PS3INPUT_TEXT_MAX - 1)          // AC takes SDL_TEXTINPUT-sized chunks
+        {
+            ev.text[n] = '\0';
+            queue_emit(NULL, &ev);
+            total += n;
+            memset(ev.text, 0, sizeof(ev.text));
+            n = 0;
+        }
+    }
+    if(n)
+    {
+        ev.text[n] = '\0';
+        queue_emit(NULL, &ev);
+        total += n;
+    }
+    return total;
+}
+
+static void ps3_osk_callback(u64 status, u64 param, void *userdata)
+{
+    (void)userdata;
+    ps3input_osk_sysutil((unsigned long long)status, (unsigned long long)param);
+}
+
+// Called from ps3input_poll() while a panel is up: drain the sysutil queue (this
+// is what delivers the _LOADED/_DONE/_UNLOADED statuses to the callback above)
+// and give up on a panel that has stopped talking to us.
+static void ps3_osk_pump(int now)
+{
+    sysUtilCheckCallback();
+    if(s_osk_state != PS3OSK_IDLE && s_osk_opened && now - s_osk_opened > PS3INPUT_OSK_TIMEOUT)
+    {
+        oskAbort();                     // never let a stuck panel wedge the game
+        s_osk_state = PS3OSK_IDLE;
+    }
+}
+#endif // PS3
+
+int ps3input_osk_init(void)
+{
+#ifdef PS3
+    s32 ret;
+
+    if(s_osk_container_ok) return 0;
+    s_osk_state = PS3OSK_IDLE;
+    ret = sysMemContainerCreate(&s_osk_container, PS3INPUT_OSK_CONTAINER);
+    if(ret != 0) return -1;
+    s_osk_container_ok = 1;
+    // Best effort: if the platform layer ever occupies SLOT1 too, forwarding
+    // through ps3input_osk_sysutil() still works (docs/input.md).
+    if(sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT1, ps3_osk_callback, NULL) == 0) s_osk_registered = 1;
+    return 0;
+#else
+    return -1;      // no OSK off the console; callers treat this as "unavailable"
+#endif
+}
+
+void ps3input_osk_shutdown(void)
+{
+#ifdef PS3
+    if(s_osk_state != PS3OSK_IDLE)
+    {
+        oskAbort();
+        s_osk_state = PS3OSK_IDLE;
+    }
+    if(s_osk_registered)
+    {
+        sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT1);
+        s_osk_registered = 0;
+    }
+    if(s_osk_container_ok)
+    {
+        sysMemContainerDestroy(s_osk_container);
+        s_osk_container_ok = 0;
+    }
+#endif
+}
+
+int ps3input_osk_open(const char *prompt, const char *starttext)
+{
+#ifdef PS3
+    oskParam param;
+    oskInputFieldInfo input;
+    int i;
+
+    if(s_osk_state != PS3OSK_IDLE) return 0;            // already up
+    if(!s_osk_container_ok && ps3input_osk_init() != 0) return -1;
+
+    memset(s_osk_prompt, 0, sizeof(s_osk_prompt));
+    memset(s_osk_start, 0, sizeof(s_osk_start));
+    memset(s_osk_result, 0, sizeof(s_osk_result));
+    if(!prompt) prompt = "Enter text";
+    for(i = 0; i < PS3INPUT_OSK_TEXT - 1 && prompt[i]; i++) s_osk_prompt[i] = (u16)(unsigned char)prompt[i];
+    for(i = 0; i < PS3INPUT_OSK_TEXT - 1 && starttext && starttext[i]; i++) s_osk_start[i] = (u16)(unsigned char)starttext[i];
+
+    memset(&input, 0, sizeof(input));
+    input.message = s_osk_prompt;
+    input.startText = s_osk_start;
+    input.maxLength = PS3INPUT_OSK_TEXT - 1;
+
+    memset(&param, 0, sizeof(param));
+    param.allowedPanels = OSK_PANEL_TYPE_ALPHABET | OSK_PANEL_TYPE_NUMERAL | OSK_PANEL_TYPE_URL;
+    param.firstViewPanel = OSK_PANEL_TYPE_ALPHABET;
+    param.controlPoint.x = 0.0f;
+    param.controlPoint.y = 0.0f;
+    param.prohibitFlags = 0;
+
+    oskSetKeyLayoutOption(OSK_FULLKEY_PANEL);
+    oskSetInitialInputDevice(OSK_DEVICE_PAD);   // pad-driven; a USB keyboard works in the panel too
+    oskDisableDimmer();                         // the game keeps rendering behind it
+
+    if(oskLoadAsync(s_osk_container, &param, &input) != 0) return -1;
+    s_osk_state = PS3OSK_OPEN;                  // waiting for SYSUTIL_OSK_LOADED
+    s_osk_opened = s_core.now;
+    return 0;
+#else
+    (void)prompt;
+    (void)starttext;
+    return -1;
+#endif
+}
+
+void ps3input_osk_close(void)
+{
+#ifdef PS3
+    if(s_osk_state == PS3OSK_IDLE) return;
+    oskAbort();
+    s_osk_state = PS3OSK_IDLE;
+#endif
+}
+
+int ps3input_osk_active(void)
+{
+#ifdef PS3
+    return s_osk_state != PS3OSK_IDLE ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+void ps3input_osk_textinput(int on, const char *prompt)
+{
+    if(!on)
+    {
+        ps3input_osk_close();
+        return;
+    }
+    if(!s_core.cfg.osk) return;                                             // 0 = never
+    if(s_core.cfg.osk == 1 && (s_devices & PS3INPUT_DEV_KEYBOARD)) return;  // 1 = auto: a keyboard is better
+    ps3input_osk_open(prompt, NULL);
+}
+
+void ps3input_osk_sysutil(unsigned long long status, unsigned long long param)
+{
+#ifdef PS3
+    (void)param;
+    ps3_osk_advance((u64)status);
+    if(s_osk_state == PS3OSK_DONE)      // confirmed or cancelled: fetch the text, unload
+    {
+        memset(&s_osk_return, 0, sizeof(s_osk_return));
+        s_osk_return.str = s_osk_result;
+        s_osk_return.len = PS3INPUT_OSK_TEXT;
+        oskUnloadAsync(&s_osk_return);
+        s_osk_state = PS3OSK_CLOSING;
+        return;
+    }
+    if((u64)status == SYSUTIL_OSK_UNLOADED && s_osk_state == PS3OSK_IDLE)
+    {
+        int typed = 0;
+        if(s_osk_return.res == OSK_OK && s_osk_return.len > 0) typed = ps3_osk_queue_text(s_osk_return.str, (int)s_osk_return.len);
+        if(typed)
+        {
+            // Commit as well: the pad map has no RETURN, so a player who typed
+            // with the panel could otherwise never execute the command line or
+            // confirm a text field.  A real keyboard's RETURN does the same.
+            emit_keyex(&s_core, &s_sink, PS3INPUT_EV_KEYDOWN, PS3K_RETURN, 0, 0, 0);
+            emit_keyex(&s_core, &s_sink, PS3INPUT_EV_KEYUP, PS3K_RETURN, 0, 0, 0);
+        }
+        memset(&s_osk_return, 0, sizeof(s_osk_return));
+    }
+#else
+    (void)status;
+    (void)param;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -898,6 +1253,11 @@ int ps3input_init(const ps3input_config *cfg)
 #ifdef PS3
     s_kb_port = s_mouse_port = s_pad_port = -1;
     memset(&s_pad_data, 0, sizeof(s_pad_data));
+    // The OSK container is allocated on first use (ps3input_osk_init(), called
+    // by the first text-input request), not here: a keyboard player never pays
+    // for its 4 MB.
+    s_osk_state = PS3OSK_IDLE;
+    s_osk_opened = 0;
 
     if(s_core.cfg.pad_enabled)
     {
@@ -918,6 +1278,7 @@ int ps3input_init(const ps3input_config *cfg)
 void ps3input_shutdown(void)
 {
 #ifdef PS3
+    ps3input_osk_shutdown();        // abort a panel still up, free the container
     ioPadEnd();
     ioKbEnd();
     ioMouseEnd();
@@ -939,7 +1300,12 @@ int ps3input_poll(int now)
         ps3_poll_mouse();
     }
     if(s_core.cfg.pad_enabled) ps3_poll_pad();
+    // The OSK owns the sysutil callback queue while its panel is up (wave 3).
+    if(s_osk_state != PS3OSK_IDLE) ps3_osk_pump(now);
 #endif
+    // Held keys repeat SDL-style; AC forwards the repeats only where it wants
+    // them (keyrepeatmask: console + menus), see ps3input_core_repeat().
+    if(s_core.cfg.key_repeat_delay > 0) ps3input_core_repeat(&s_core, &s_sink);
     (void)now;
     return 0;
 }

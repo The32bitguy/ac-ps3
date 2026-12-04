@@ -50,6 +50,8 @@
 #define PS3INPUT_TEXT_MAX       32      // same size as SDL_TEXTINPUTEVENT_TEXT_SIZE
 #define PS3INPUT_KBCODES_MAX    16      // held usages in one report (kb.h allows 62)
 #define PS3INPUT_MOUSE_MAX      8       // mouseDataList holds MOUSE_MAX_DATA_LIST
+#define PS3INPUT_PADKEYS        16      // distinct AC keys the pad map can hold
+#define PS3INPUT_OSK_TEXT       256     // OSK result buffer, UCS-2, incl. terminator
 
 // ---------------------------------------------------------------------------
 // AC keycode space
@@ -359,6 +361,19 @@ struct ps3input_config
     int mouse_scale;            // default 1; multiplies USB mouse deltas
     int text_mode;              // default 1; emit PS3INPUT_EV_TEXT for printables
     int kbm_enabled;            // default 1; USB keyboard + mouse readers
+
+    // Key auto-repeat (wave 3).  The module synthesises SDL-style repeats for
+    // keys that stay held, marked repeat = 1; AC's own filter
+    // ("if(!repeat || keyrepeatmask) keypress()", src/main.cpp:926) decides
+    // whether they reach the game, so the console and the menus get held-arrow
+    // scrolling while the game keeps seeing one press per physical press.
+    // delay 0 disables the whole thing (SDL's defaults are 500 / 32).
+    int key_repeat_delay;       // default 400 ms before the first repeat
+    int key_repeat_interval;    // default 50 ms between repeats
+
+    // System on-screen keyboard (wave 3, PS3 only - see ps3input_osk_*()).
+    // 0 = never, 1 = only when no USB keyboard is present (default), 2 = always.
+    int osk;
 };
 
 void ps3input_config_defaults(ps3input_config *cfg);
@@ -417,7 +432,11 @@ struct ps3input_core
     int movedir;                                // PS3MOVE_* currently pressed
     int lookaccx, lookaccy;                     // sub-unit delta remainders
     int lookactivex, lookactivey;                // per-axis look dead zone hysteresis
-    unsigned char padkeyheld[16];               // press count per pad-mapped AC key
+    unsigned char padkeyheld[PS3INPUT_PADKEYS]; // press count per pad-mapped AC key
+
+    // auto-repeat bookkeeping (see ps3input_core_repeat())
+    int kbnextrepeat[PS3INPUT_HID_MAX];         // absolute ms the next repeat is due, 0 = none
+    int padnextrepeat[PS3INPUT_PADKEYS];        // same, for pad-mapped AC keys
 
     int now;                                    // timestamp handed to events
 };
@@ -431,6 +450,40 @@ void ps3input_core_kb(ps3input_core *core, const ps3input_kbreport *report, ps3i
 void ps3input_core_mouse(ps3input_core *core, const ps3input_mousereport *report, ps3input_sink *sink);
 void ps3input_core_pad(ps3input_core *core, const ps3input_padreport *report, ps3input_sink *sink);
 void ps3input_core_quit(ps3input_core *core, ps3input_sink *sink);
+
+// Synthesise key auto-repeat for everything still held (wave 3).  Call once per
+// frame after the device readers, i.e. from ps3input_poll(): a key held for
+// cfg.key_repeat_delay ms then re-emits KEYDOWN with repeat = 1 every
+// cfg.key_repeat_interval ms until it is released.  Pure - the host test drives
+// it by setting core->now.
+void ps3input_core_repeat(ps3input_core *core, ps3input_sink *sink);
+
+// ---------------------------------------------------------------------------
+// System on-screen keyboard (PS3 only)
+//
+// AC asks for text through textinput(on, mask) (src/main.cpp:806), used by the
+// console/chat (TI_CONSOLE) and the menu text fields (TI_MENU).  A DS3-only
+// player has no keyboard, so wave 3 mirrors the xash3d PS3 sample
+// (vendor/samples/xash3d-platform-ps3/ps3_osk.c): when AC turns text input on
+// the firmware OSK panel is opened, and whatever it returns is queued as
+// PS3INPUT_EV_TEXT - the exact same path a USB keyboard's text takes, so AC's
+// 5 ms mute rule and processtextinput() need no special case.
+//
+// Everything is a no-op off PS3 (ps3input_osk_open() returns -1), so the client
+// calls the hook unconditionally.
+// ---------------------------------------------------------------------------
+int  ps3input_osk_init(void);           // allocate the OSK memory container; 0 = usable
+void ps3input_osk_shutdown(void);       // abort a panel still up, free the container
+int  ps3input_osk_open(const char *prompt, const char *starttext);  // 0 = panel opened
+void ps3input_osk_close(void);          // cancel a panel still up
+int  ps3input_osk_active(void);         // 1 while the panel is open (input must not double up)
+// AC's text-input state changed (textinputmask went 0 -> non-zero or back).
+// Opens/closes the panel according to cfg.osk and the attached devices.
+void ps3input_osk_textinput(int on, const char *prompt);
+// Forward one sysutil status/param pair from the platform layer's sysutil
+// callback (SYSUTIL_OSK_LOADED / _DONE / _UNLOADED / ...); any other status is
+// ignored, so the caller can forward everything.
+void ps3input_osk_sysutil(unsigned long long status, unsigned long long param);
 
 // ---------------------------------------------------------------------------
 // SDL2 (SDL_PSL1GHT) event path

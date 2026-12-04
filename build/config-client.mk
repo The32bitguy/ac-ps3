@@ -54,7 +54,7 @@ PORTLIBS_LIB := $(PORTLIBS)/lib
 CLIENT_SRCS := \
 	crypto audiomanager autodownload client clientgame clients2c command \
 	console docs editing entities http log main menus oggstream openal \
-	packetqueue physics protocol \
+	packetqueue physics ps3input protocol \
 	rendercubes rendergl renderhud rendermodel renderparticles rendertext \
 	rndmap scoreboard serverms server serverbrowser shadow soundlocation \
 	soundscheduler stream texture tools water weapon wizard world worldio \

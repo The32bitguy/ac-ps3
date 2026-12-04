@@ -13,6 +13,16 @@
 // ---------------------------------------------------------------------------
 #include "ps3video.h"
 #include "ps3gl/ps3gl.h"
+// PS3 input (wave 3): the USB keyboard, the USB mouse and the DS3 pad arrive
+// through PSL1GHT's io/* rather than SDL, so src/ps3input.cpp turns them into
+// the AC events this file already handles.  The module produces nothing unless
+// PS3 is defined, which is why the include sits inside this block.
+#include "ps3input.h"
+// Declared by src/console.cpp / src/menus.cpp; the PS3 input policy (below) needs
+// to know whether text entry or a menu currently owns the keyboard and the right
+// stick.  protos.h has no declarations for these two globals.
+extern bool saycommandon;
+extern gmenu *curmenu;
 #endif
 
 void cleanup(char *msg)         // single program exit point;
@@ -39,6 +49,12 @@ void cleanup(char *msg)         // single program exit point;
             dumpexecutionstack(clientlogfile);
         }
     }
+    #ifdef PS3
+    // Close the pad/keyboard/mouse ports - and the OSK memory container, if a
+    // text-input panel ever allocated one - before SDL goes away
+    // (src/ps3input.cpp: ioPadEnd()/ioKbEnd()/ioMouseEnd()).
+    ps3input_shutdown();
+    #endif
     SDL_Quit();
 }
 
@@ -811,13 +827,27 @@ void textinput(bool on, int mask)
         {
             SDL_StartTextInput();
             textinputtime = SDL_GetTicks();
+            #ifdef PS3
+            // No SDL text source on the console: if nothing is typing (no USB
+            // keyboard) the firmware's on-screen keyboard stands in for one.
+            // Console/chat only - TI_MENU is asked for by every menu text field
+            // that merely gains focus (menus.cpp:444 focus()), which would pop a
+            // panel on every cursor move (docs/input.md, wave 3).
+            if(mask & TI_CONSOLE) ps3input_osk_textinput(1, "Enter text");
+            #endif
         }
         textinputmask |= mask;
     }
     else
     {
         textinputmask &= ~mask;
-        if(!textinputmask) SDL_StopTextInput();
+        if(!textinputmask)
+        {
+            SDL_StopTextInput();
+            #ifdef PS3
+            ps3input_osk_textinput(0, NULL);   // console closed: drop a stale panel
+            #endif
+        }
     }
 }
 
@@ -895,6 +925,10 @@ int ignoremouse = 5, bootstrapentropy = 2;
 #define EVENTDEBUG(x) x
 //#define EVENTDEBUG(x)
 EVENTDEBUG(VAR(debugevents, 0, 0, 2));
+
+#ifdef PS3
+static void checkps3input();    // PS3 pad/kb/mouse injector, defined after checkinput()
+#endif
 
 void checkinput()
 {
@@ -1068,6 +1102,13 @@ void checkinput()
         }
         EVENTDEBUG(if(debugevents >= thres) conoutf("%s", eb));
     }
+#ifdef PS3
+    // Inject what src/ps3input.cpp collected this frame (pad, USB keyboard, USB
+    // mouse) through the same calls the SDL cases above use.  It goes here, just
+    // before the accumulated SDL deltas, so both sources reach mousemove() in one
+    // batch per frame.
+    checkps3input();
+#endif
     if(tdx || tdy)
     {
         entropy_add_byte(tdy + 5 * tdx);
@@ -1075,6 +1116,83 @@ void checkinput()
     }
     if (focused) { if (grabinput != (focused > 0)) inputgrab(grabinput = focused > 0, shouldgrab); focused = 0; }
 }
+
+#ifdef PS3
+// ---------------------------------------------------------------------------
+// PS3 pad / USB keyboard / USB mouse -> AC
+//
+// A mirror of the SDL cases above (SDL_QUIT, SDL_KEYDOWN/UP, SDL_TEXTINPUT,
+// SDL_MOUSEMOTION, SDL_MOUSEBUTTON*, SDL_MOUSEWHEEL) so the two can be diffed
+// line by line, plus the three console-only policies this port needs
+// (docs/input.md, "Wave 3"):
+//
+//  1. Look suppression.  AC's mouse-grab machinery (inputgrab(),
+//     resetmousemotion(), skipmousemotion(), the click-to-grab gate at
+//     SDL_MOUSEBUTTONDOWN) exists to fight a window manager and is inert on the
+//     console, so injecting without checking grabinput is correct - but a stick
+//     nudged while a menu or the console is up would still spin the camera.  The
+//     policy is therefore: pad/mouse look is live only in the game itself
+//     (ps3looksuppressed()).
+//  2. While the on-screen keyboard panel is up it drives the same pad, so its
+//     keys must not reach the game; only its resulting TEXT does.
+//  3. Keys, including auto-repeat ones, go through keypress() unchanged.  The
+//     repeat filter is AC's own ("!repeat || keyrepeatmask", line 926), which is
+//     why held arrows scroll the console and the menus but not the game.
+//
+// Text: the mute rule is AC's, but measured on SDL_GetTicks() rather than on the
+// event timestamp, because ps3input_poll() is fed totalmillis (main loop clock,
+// offset from SDL's by clockrealbase/clockvirtbase) while textinputtime is
+// SDL_GetTicks().  Comparing the two clocks directly would mute every text event
+// forever - see docs/input.md, wave 3 deviations.
+// ---------------------------------------------------------------------------
+static bool ps3looksuppressed()
+{
+    return curmenu != NULL || saycommandon || ps3input_osk_active();
+}
+
+static void checkps3input()
+{
+    ps3input_event e;
+    bool lookok = !ps3looksuppressed();
+
+    while(ps3input_next(&e)) switch(e.type)
+    {
+        case PS3INPUT_EV_QUIT:
+            quit();
+            break;
+
+        case PS3INPUT_EV_KEYDOWN:
+        case PS3INPUT_EV_KEYUP:
+            if(ps3input_osk_active()) break;    // the panel owns the pad
+            if(!e.repeat || keyrepeatmask) keypress(e.key, e.scancode, e.down != 0, (SDL_Keymod)e.mods);
+            break;
+
+        case PS3INPUT_EV_TEXT:
+            if(textinputmask && int(SDL_GetTicks() - textinputtime) >= 5) processtextinput(e.text);
+            break;
+
+        case PS3INPUT_EV_MOUSEMOTION:
+            if(!lookok) break;
+            if(e.dx || e.dy) mousemove(e.dx, e.dy);
+            break;
+
+        case PS3INPUT_EV_MOUSEBUTTONDOWN:
+        case PS3INPUT_EV_MOUSEBUTTONUP:
+            // e.key already carries AC's negative button code (PS3INPUT_MOUSE_*),
+            // i.e. what -(button > 3 ? button + 4 : button) produces above.
+            keypress(e.key, 0, e.down != 0);
+            break;
+
+        case PS3INPUT_EV_MOUSEWHEEL:
+        {
+            int key = e.wheel > 0 ? SDL_AC_BUTTON_WHEELUP : SDL_AC_BUTTON_WHEELDOWN;
+            keypress(key, 0, true);             // AC emulates the SDL1 release itself
+            keypress(key, 0, false);
+            break;
+        }
+    }
+}
+#endif // PS3
 
 VARF(gamespeed, 10, 100, 1000, if(multiplayer()) gamespeed = 100);
 VARF(paused, 0, 0, 1, if(multiplayer()) paused = 0);
@@ -1401,6 +1519,13 @@ int main(int argc, char **argv)
     par = SDL_INIT_NOPARACHUTE;
 #endif
     if(SDL_Init(SDL_INIT_TIMER|SDL_INIT_VIDEO|par)<0) fatal("Unable to initialize SDL");
+#ifdef PS3
+    // Right after the SDL bring-up: PSL1GHT's pad/keyboard/mouse ports
+    // (ioPadInit/ioKbInit/ioMouseInit).  Device-less builds just produce no
+    // events, so no failure path is needed here (src/ps3input.cpp).
+    ps3input_init(NULL);
+    initlog("input (ps3 pad/kb/mouse via io/pad.h, io/kb.h, io/mouse.h)");
+#endif
     SDL_version sdlver;
     SDL_GetVersion(&sdlver);
     if(SDL_COMPILEDVERSION != SDL_VERSIONNUM(sdlver.major, sdlver.minor, sdlver.patch))
@@ -1611,6 +1736,20 @@ int main(int argc, char **argv)
         }
         lastmillis += curtime;
         totalmillis = millis;
+
+#ifdef PS3
+#ifndef PS3INPUT_WITH_SDL
+        // Read the pad/USB devices once per frame and queue the AC events;
+        // checkinput() below injects them (checkps3input()).
+        ps3input_poll(totalmillis);
+#else
+        // PS3INPUT_WITH_SDL build: SDL_PSL1GHT's own event stream is the input
+        // source, so checkinput()'s SDL cases above already do all the work and
+        // the raw readers stay idle.  The two sources must never run together
+        // (docs/input.md section 5): AC drains SDL itself, so
+        // ps3input_sdl_pump() would deliver every key and motion twice.
+#endif
+#endif
 
         checkinput();
 

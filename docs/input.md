@@ -1,14 +1,16 @@
 # Input: PSL1GHT pad/keyboard/mouse (and SDL2) -> AssaultCube
 
-Wave-2 module **W2-E**.  Status: **module complete and verified off-console**
-(host unit tests 251 checks / 0 failures, plus a `ppu-g++` cross-compile of both
-the raw-PSL1GHT and the SDL2 build of the module).  Wave 3 only has to add the
-four call sites in section 6 - this module edits nothing else.
+Wave-2 module **W2-E**, integrated by **W3-B**.  Status: **module complete and
+verified off-console** (host unit tests 251 checks / 0 failures, plus a `ppu-g++`
+cross-compile of both the raw-PSL1GHT and the SDL2 build of the module) and
+**wired into the client** - section 6 lists the call sites as planned, section 10
+records what actually landed in the tree (policies, deviations, verification).
 
 | File | What it is |
 |------|------------|
-| `src/ps3input.h` | public API: AC keycode subset, event struct, raw report structs, mapping tables, queue + device layer |
-| `src/ps3input.cpp` | mapping core (pure), PSL1GHT readers (`#ifdef PS3`), SDL2 event translator (`PS3INPUT_WITH_SDL`) |
+| `src/ps3input.h` | public API: AC keycode subset, event struct, raw report structs, mapping tables, queue + device layer, OSK API |
+| `src/ps3input.cpp` | mapping core (pure), key auto-repeat, PSL1GHT readers (`#ifdef PS3`), on-screen keyboard (`#ifdef PS3`), SDL2 event translator (`PS3INPUT_WITH_SDL`) |
+| `src/main.cpp` | the four wave-3 call sites: `ps3input_init()`, `ps3input_poll()`, `checkps3input()`, `ps3input_shutdown()`, plus the `textinput()` OSK hook |
 | `tools/tests/input_test.cpp`, `tools/tests/input_test.sh` | host unit tests, no devices, deterministic |
 | `docs/input.md` | this document |
 
@@ -840,22 +842,26 @@ exists yet (wave 3), so the port/status-walk logic is unproven on hardware.
    here.  `vendor/samples/xash3d-platform-ps3/ps3_osk.h` has the recipe (open
    OSK when `textinput(true, ...)`, feed the result as `TEXT`, suppress other
    input while it is up).  Wave 3/4; AC's `textinput()`/`processtextinput()`
-   hook points are unchanged by this module.
+   hook points are unchanged by this module.  **→ done in wave 3, see §10.2.**
 3. **Key auto-repeat.**  The module does not synthesise repeats; AC's
    `keyrepeatmask` (`main.cpp:800`) only matters for held console/menu keys, so
    up/down in the console and menus currently need discrete presses.  A small
    per-key timer in the core would fix it (checked by the same host test).
+   **→ done in wave 3, see §10.2.**
 4. **`SDL_GetKeyboardState()` modifiers.**  `menus.cpp:1109 iskeypressed()`
    reads SDL's keyboard state array, which the raw path never fills; the
    Ctrl/Alt page-jump shortcuts at `menus.cpp:1177/1178/1184/1185` therefore do
    not fire from a USB keyboard on the raw path.  Options: route them through
    `event.mods` (needs a `menus.cpp` edit, wave 3), or run the SDL2 path.
+   **→ still open in wave 3 (documented, not routed - menus.cpp is outside
+   wave 3's file set), see §10.2.**
 5. **Mouse grab / cursor policy.**  AC's `inputgrab()`, `resetmousemotion()`,
    `skipmousemotion()` and the click-to-grab gate (`main.cpp:804-816`,
    `1025-1043`) assume a window manager.  On PS3 they are inert (no warp, no
    window), which is why injection bypasses `grabinput`; the open question is
    purely *when* pad look should be suppressed (console open, menus, intermission)
    - `ps3input_state()` exposes `movedir`, but the policy belongs to wave 3.
+   **→ policy defined in wave 3: `ps3looksuppressed()`, see §10.2.**
 6. **Analog triggers.**  L2/R2 are used as digital bits.  Pressure-sensitive
    fire (`PRE_L2`/`PRE_R2`, `ioPadSetPressMode` is already called in init) is a
    natural follow-up: threshold in the core, accessibility win.
@@ -876,3 +882,220 @@ exists yet (wave 3), so the port/status-walk logic is unproven on hardware.
     look_speed 24` were derived, not tuned on hardware; expect one round of
     tweaking on a real DS3 (all four knobs are in `ps3input_config`, no code
     change needed).
+
+---
+
+## 10. Wave-3 record: what is in the tree (W3-B)
+
+Status: **integrated**.  The `ps3input` calls all sit inside `#ifdef PS3`, so the
+host (dedicated-server) build compiles exactly the code it compiled before.
+
+### 10.1 Call sites as landed (`src/main.cpp`)
+
+| Where | Code |
+|---|---|
+| top, inside the existing `#ifdef PS3` include block | `#include "ps3input.h"`, plus `extern bool saycommandon; extern gmenu *curmenu;` (both globals exist in `console.cpp`/`menus.cpp` but have no `protos.h` declaration) |
+| `cleanup()`, immediately before `SDL_Quit()` | `ps3input_shutdown();` |
+| `textinput()` | `ps3input_osk_textinput(1, "Enter text")` when the first mask goes on with `TI_CONSOLE`; `ps3input_osk_textinput(0, NULL)` when the last mask clears |
+| `checkinput()` tail, just before the `if(tdx \|\| tdy)` flush | `checkps3input();` |
+| new static function after `checkinput()` | `checkps3input()` - the event injector, a line-for-line mirror of the SDL cases above it |
+| `main()`, right after `SDL_Init(...)` | `ps3input_init(NULL);` + `initlog("input (ps3 pad/kb/mouse ...)")` |
+| main loop, right after `totalmillis = millis;` | `ps3input_poll(totalmillis);` (compiled out under `PS3INPUT_WITH_SDL`, see 10.4) |
+
+One edit outside `src/main.cpp`, `src/ps3input.*` and this document:
+`build/config-client.mk` gained `ps3input` in `CLIENT_SRCS` (§6.7's build line,
+which that file and not `Makefile.ps3client` owns).  Without it the client links
+with `undefined reference to ps3input_init(...)` etc.
+
+### 10.2 Policies for the sharp edges in section 9
+
+**Auto-repeat (§9.3) - implemented in the core.**  `ps3input_config` grew
+`key_repeat_delay` (400 ms) and `key_repeat_interval` (50 ms);
+`ps3input_core_kb()`/`_pad()` arm a per-key due time on every press, and
+`ps3input_core_repeat()` (called once per frame from `ps3input_poll()`) re-emits
+`PS3INPUT_EV_KEYDOWN` with `repeat = 1` when it comes due.  AC's own filter
+(`main.cpp:926`) is what decides who sees a repeat, so:
+
+- game: `keyrepeatmask` is 0, repeats are dropped - one press per physical press;
+- console (`console.cpp:331`, `keyrepeat(..., KR_CONSOLE)`) and menus
+  (`menus.cpp:17`, `keyrepeat(..., KR_MENU)`): repeats arrive, so holding an
+  arrow or the D-pad scrolls the console and walks menu lists.
+
+No key is repeated twice per frame: if a frame was longer than one interval the
+next repeat is scheduled from `now`, not burst-fired.
+
+**Look suppression (§9.5) - policy defined.**  `ps3looksuppressed()` returns true
+when `curmenu != NULL`, `saycommandon`, or the OSK panel is up; in that state
+`PS3INPUT_EV_MOUSEMOTION` is dropped (the right stick and the USB mouse cannot
+turn the camera behind a menu or under the console).  Keys, buttons and the wheel
+are never suppressed - menus and the console need them.  In the game itself look
+is ungated on `grabinput`, which is correct on a console: there is no window
+manager to lose the pointer to and `resetmousemotion()`/`skipmousemotion()` only
+exist to fight `SDL_WarpMouse`.
+
+**`SDL_GetKeyboardState()` (§9.4) - documented, not routed.**  `menus.cpp:1109`
+`iskeypressed()` reads SDL's keyboard-state array, which the raw `io/*` path
+never fills, so `Ctrl`/`Alt`+`PgUp`/`PgDn` page jumps (`menus.cpp:1177-1185`) do
+not fire from the raw path.  Routing them through `event.mods` needs a
+`menus.cpp` edit that wave 3 does not own (W3-B's file set), so it stays open -
+either the two-line `menus.cpp` change, or the SDL2 source (§5), which fills that
+array for free.
+
+**OSK (§9.2) - implemented.**  `ps3input_osk_*()` in `src/ps3input.cpp` is the
+xash3d `ps3_osk.c` state machine (4 MB `sysMemContainerCreate`, `oskLoadAsync`
+with the full-key panel, `oskUnloadAsync` to collect the text), driven from AC's
+own `textinput()`:
+
+- `ps3input_config.osk` selects `0` = never, `1` = only when no USB keyboard is
+  attached (default), `2` = always;
+- only `TI_CONSOLE` opens it - console and chat, i.e. `saycommand()`.  `TI_MENU`
+  is deliberately excluded: `menus.cpp:444` calls `textinput(on, TI_MENU)` from
+  `mitemtextinput::focus()`, so a panel would pop up on every menu cursor move
+  over a text field (see the deviations below);
+- the result is queued as ordinary `PS3INPUT_EV_TEXT` events (US-ASCII, chunked
+  to `PS3INPUT_TEXT_MAX`) and so passes through AC's own `textinputmask` /
+  `textinputtime` gate and `processtextinput()` - no console.cpp change;
+- a RETURN press/release is queued after the text, because the compiled-in pad
+  map has no RETURN: without it a DS3-only player could type but never execute
+  the command line or confirm a field;
+- while the panel is up the injector drops key events (the panel drives the same
+  pad) and `ps3input_poll()` pumps `sysUtilCheckCallback()`; a panel that has
+  seen nothing for `PS3INPUT_OSK_TIMEOUT` (120 s) is `oskAbort()`ed so it can
+  never wedge the game.
+
+How a DS3-only player reaches the console at all: the pad emits ordinary AC
+keycodes, so the existing bind machinery applies - e.g. `bind b key_commandline`
+(L3) or `bind q key_commandline` (TRIANGLE).  With no keyboard attached, opening
+the console then raises the panel.
+
+### 10.3 Deviations from section 6
+
+1. **The text mute rule runs on `SDL_GetTicks()`, not on the event timestamp.**
+   §6.4 compared `e.timestamp` with `textinputtime`; but `ps3input_poll()` is fed
+   `totalmillis`, which is `SDL_GetTicks() - clockrealbase + clockvirtbase`
+   (`main.cpp:1126`) while `textinputtime` (`main.cpp:813`) is raw
+   `SDL_GetTicks()`.  The difference is permanently negative, i.e. every TEXT
+   event would have been muted forever.  `checkps3input()` therefore reproduces
+   AC's rule as `textinputmask && int(SDL_GetTicks() - textinputtime) >= 5`,
+   which is the same 5 ms mute measured on one clock.  The module keeps stamping
+   events with `totalmillis` (nothing else reads the timestamp).
+2. **OSK is not wired to `TI_MENU`** (reason in 10.2).  Menu text fields still
+   need a per-item call site at their edit action - wave 4, `menus.cpp`.
+3. **OSK commits with RETURN** (reason in 10.2).
+4. **Auto-repeat is a separate entry point** (`ps3input_core_repeat()`) instead
+   of being folded into `_kb()`/`_pad()`, so the 251 host checks that pin the
+   core's event counts stay exactly as they were.
+5. **`ps3input_poll()` also calls `ps3input_core_repeat()`**, so the module's
+   frame step is "read devices, then repeat" - §6.3 only mentioned the read.
+6. **The OSK owns a sysutil slot of its own** (`SYSUTIL_EVENT_SLOT1`) and also
+   accepts forwarding through `ps3input_osk_sysutil()`.  The xash3d port shares
+   slot 0 with the XMB exit handler (`sys_ps3.c:244`); on this tree slot 0
+   belongs to `src/ps3platform.cpp`, which wave 3 must not edit.  See the open
+   item below - if the firmware only delivers OSK statuses to slot 0, the
+   platform needs to forward them.
+
+### 10.4 The SDL2 fallback: compiled, and mutually exclusive by construction
+
+`ps3input.cpp` still compiles the `PS3INPUT_WITH_SDL` adapter
+(`ps3input_sdl_mirror/translate/pump`) and `tools/tests/input_test.cpp` still
+drives its pure translator.  In `main.cpp` the main loop reads:
+
+```c
+#ifdef PS3
+#ifndef PS3INPUT_WITH_SDL
+        ps3input_poll(totalmillis);
+#else
+        /* SDL_PSL1GHT's own stream is the source: checkinput()'s SDL cases do
+           the work, the raw readers stay idle.  Never both. */
+#endif
+#endif
+```
+
+so the two sources cannot run together, and a `-DPS3INPUT_WITH_SDL` build
+silently switches the module's readers off instead of double-delivering.  (AC
+drains SDL itself, so calling `ps3input_sdl_pump()` here would deliver every key
+and motion twice - that is why the fallback is "don't poll", not "pump too".)
+
+### 10.5 Verification in this tree
+
+Host (MinGW g++ 15.1.0).  `main.cpp` is not part of the dedicated-server object
+list, so the host build is untouched by construction - and it still builds and
+runs:
+
+```
+$ make -f build/Makefile.host all
+make: Nothing to be done for `all'.          (already-current objects)
+$ make -f build/Makefile.host check | tail -2
+  PASS  second shutdown is harmless
+30 checks, 0 failures
+$ cd build/out/run && ../ac_server.exe        (10 s, then killed)
+logging local AssaultCube server (version -1302, protocol 1300/104) now..
+anticheat: disabled
+dedicated server started, waiting for clients...
+```
+
+`main.cpp` itself, on the host client's flags (the PS3 code compiles out):
+
+```
+$ g++ -fsyntax-only -O1 -fsigned-char -fno-strict-aliasing -Wall \
+      -Wno-unused-variable -Wno-unused-but-set-variable -Wno-format-zero-length \
+      -Wno-stringop-truncation -I src -I src/bot \
+      -I vendor/AC/source/enet/include $(sdl2-config --cflags) src/main.cpp
+HOST_SYNTAX_OK
+```
+
+Module tests - still exactly the 251 checks, 0 failures, with the repeat and OSK
+code in the same translation unit:
+
+```
+$ sh tools/tests/input_test.sh | tail -3
+251 checks, 0 failures
+RESULT: PASS
+```
+
+PS3 client (ppu-g++ 13.2.0): full build, link and signing, now including
+`client_ps3input.o`:
+
+```
+$ make -f build/Makefile.ps3client all
+... -c -o build/out/ps3client/obj/client_ps3input.o build/../src/ps3input.cpp
+... ppu-g++ ... -o build/out/ps3client/ac_client.elf <objects incl. client_ps3input.o> ...
+built build/out/ps3client/ac_client.elf
+-rwxr-xr-x ac_client.elf   ac_client.self   ac_client.fake.self
+$ make -f build/Makefile.ps3client check
+  8 .rodata.sceFNID ... 10 .lib.stub ... 11 .sys_proc_param ... 17 .opd
+== nm -u (must be empty)
+no undefined symbols
+```
+
+`main.cpp` compiles warning-free with `ppu-g++` in that build (the only output is
+`ps3gl.h`'s pre-existing `-Wpragmas` noise), and the module cross-compiles
+standalone in both configurations:
+
+```
+$ ppu-g++ -std=c++03 -Wall -Wextra -O2 -DPS3 -I src -I /opt/ps3dev/ppu/include \
+      -c src/ps3input.cpp                       -> PPU_OK
+$ ... -DPS3 -DPS3INPUT_WITH_SDL -I .../SDL2 ...  -> PPU_SDL_OK
+```
+
+Reminder: all of that is compile/link evidence.  No pad, keyboard, mouse or OSK
+has been exercised on RPCS3 or a console by this wave (§10.6 item 4).
+
+### 10.6 Open items after wave 3
+
+1. **OSK sysutil delivery on hardware.**  If OSK statuses only ever reach
+   `SYSUTIL_EVENT_SLOT0` (the platform's XMB handler), `src/ps3platform.cpp`
+   needs two lines in `acps3_sysutil_callback()` - forward everything that is
+   not `SYSUTIL_EXIT_GAME` to `ps3input_osk_sysutil(status, param)` - or the
+   panel will appear but never close (and then only via the 120 s abort).  The
+   module side is ready for either wiring.
+2. **Menu key state (`menus.cpp iskeypressed()`)** - see 10.2; needs the SDL2
+   source, or a `menus.cpp` edit to consult the event mods instead.
+3. **OSK for menu text fields** - needs a call site at the item's edit action
+   (`mitemtextinput`), i.e. a `menus.cpp` change.
+4. **Nothing here has run on hardware or RPCS3.**  Everything above is compile-
+   and link-verified only: no pad, keyboard, mouse or OSK has been read on a
+   real console.  The on-console checklist in section 6.8 is still the thing to
+   run.
+5. The section 9 items 6-11 (analog triggers, in-game rebinding, rumble, XMB
+   quit, keyboard locale, feel of the defaults) are untouched by wave 3.
