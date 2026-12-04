@@ -83,6 +83,23 @@ Cross-cutting findings: (a) ENet on LV2 lacks getifaddrs/SIOCGIFCONF/inet_pton �
 | W2-D audio-integration (high) | src/ps3audio/**, src/openal.cpp, src/oggstream.cpp, src/sound.cpp, src/audiomanager.cpp, src/sound.h, docs/audio-port.md | Compile AC's audio TUs against ps3audio headers (host null backend), heap-fix 512KB stack buffer in oggstream, native-order PCM check, extend tests to link real openal.cpp/oggstream.cpp |
 | W2-E input-module (high) | src/ps3input.h, src/ps3input.cpp, docs/input.md, tools/tests/input_test.* | PSL1GHT kb/mouse/pad + SDL2 events → AC input model; host-tested keymap tables (HID→SDLK, DS3→actions); integration doc for main.cpp (wave 3); no edits to existing src files |
 
+## Wave-2 results (committed as 2b13f9a)
+
+- **W2-A**: `build/out/ps3client/ac_client.elf` (6.33 MB, sha256 5fa6b394…) + `ac_client.self` (1.68 MB) **build and sign** via `make -f build/Makefile.ps3client` under `scripts/wsl.sh` (ppu-gcc 13.2.0). New `src/ps3video.*` (RSX init, 720p→1080→480 fallback, `PS3_RSX_GetColorBuffer`); main.cpp has 3 guarded PS3 regions; rendergl.cpp `getprocaddress` → `ps3gl_GetProcAddress`; **all renderer files otherwise compile unmodified** (114 GL entry points suffice). Shader gaps closed with REAL cg microcode (cgcomp via `apt install nvidia-cg-toolkit` in WSL): ac_fp_overbright/mod_alpha4/interp_const/interp_refl; 13/13 FPs reproduce byte-identically; ARB_fragment_program gated on water program load. glshim tests still 68/0.
+- **W2-B**: `build/out/ps3/ac_server.elf` (4.82 MB) + `ac_server.self` (fself, "SCE" magic, nm -u empty) via `make -f build/Makefile.ps3 self`. ENet LV2 backend in scripts/enet-ps3-compat (sendmsg/recvmsg missing → implemented; sin_len; netClose; net_errno; netCtl local IP; corrected byte-order). Leftover fixes landed: tools.cpp shm guard, stream.cpp PS3 branches, server.cpp:4806 IP fix, bot_waypoint lilswap, serverfiles.h dedup. Host server still runs (44 maps, proto 1300); endian 393/0; ENet host test 43/0.
+- **W2-C**: RPCS3 harness works: `scripts/rpcs3-run.sh <self> <timeout>` (powershell/WMI launcher; vcruntime140 modal bypassed — it was process ancestry, not PATH). RPCS3 4.93 firmware present in clean tree; **SELFs boot to the loader and resolve all imports, but the guest PPU thread never starts** (0 `PPU[0x` lines, empty TTY.log) — hypothesis: `.lib.ent` aliases `.lib.stub`, so module_start/module_info land outside the loaded image. Build-side fix needed (wave 3). Screenshots impossible headless → in-guest framebuffer dump path planned.
+- **W2-D**: audio integrated at source level: 5 audio TUs compile warning-free against ps3audio headers; oggstream 512 KB stack buffer → heap (measured 524448 → 160 B frame); ogg native-order PCM guard added; integration test 27/27 + wave-1 46/46.
+- **W2-E**: `src/ps3input.*` drop-in module (HID→AC 108-row table, DS3 pad map, SDL2 translator), 251/251 host checks, ppu-g++ cross-compiles clean; docs/input.md has exact wave-3 call sites in main.cpp.
+
+## Wave-3 dispatch (parallel, disjoint areas)
+
+| Task | Owns | Goal |
+|------|------|------|
+| W3-A rpcs3-boot-fix (max) | scripts/rpcs3-*, docs/rpcs3-testing.md, build-ps3-logs/**, build/Makefile.ps3, build/Makefile.ps3client, build/config*.mk (signing/entry only) | Fix guest execution on RPCS3 (module_start/.lib.ent issue — compare with known-good PSL1GHT sample Makefile, try make_self_npdrm/.sprx/proper entry), get `PPU[0x` + non-empty TTY.log for hello.self, then boot ac_server.self AND ac_client.self, capture logs |
+| W3-B input-wiring (high) | src/main.cpp, src/ps3input.*, docs/input.md, src/console.cpp (only if OSK needs it) | Wire ps3input into main.cpp at the exact call sites from docs/input.md; add OSK text input for console/chat; host server build + ps3 client build must stay green; input tests stay 251/0 |
+| W3-C host-client-regression (high) | scripts/host-client-*, docs/host-client.md, build/Makefile.hostclient | Build full client on host in WSL (apt libsdl2-dev libsdl2-image-dev libopenal-dev zlib1g-dev; xvfb + LIBGL_ALWAYS_SOFTWARE=1), run with vendor/AC packages, load a map, /screenshot → PNG evidence; scripted |
+| W3-D packaging (high) | docs/packaging.md, scripts/make-sfo.*, scripts/package-release.sh, README.md | PARAM.SFO/EBOOT.BIN layout, /dev_hdd0/game/ACPS3xxxx/USRDIR install dir, engine-only media policy (release script fails if packages/ leak), release checklist, README quickstart |
+
 ## References
 
 - Feasibility: `docs/feasibility-notes.md`
