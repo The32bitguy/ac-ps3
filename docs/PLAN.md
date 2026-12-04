@@ -100,6 +100,39 @@ Cross-cutting findings: (a) ENet on LV2 lacks getifaddrs/SIOCGIFCONF/inet_pton �
 | W3-C host-client-regression (high) | scripts/host-client-*, docs/host-client.md, build/Makefile.hostclient | Build full client on host in WSL (apt libsdl2-dev libsdl2-image-dev libopenal-dev zlib1g-dev; xvfb + LIBGL_ALWAYS_SOFTWARE=1), run with vendor/AC packages, load a map, /screenshot → PNG evidence; scripted |
 | W3-D packaging (high) | docs/packaging.md, scripts/make-sfo.*, scripts/package-release.sh, README.md | PARAM.SFO/EBOOT.BIN layout, /dev_hdd0/game/ACPS3xxxx/USRDIR install dir, engine-only media policy (release script fails if packages/ leak), release checklist, README quickstart |
 
+## Security review of waves 1+2 (Sunfire, 104/104 files, 669e012..HEAD)
+
+Report: `.sunfire/runs/20261204-183634-106a89/report.{md,html,sarif}` (+ live page link in transcript). Counts: 0 critical, **6 high, 6 medium, 7 low**; 10 findings inside our changed lines, the rest pre-existing upstream code our changes touch.
+
+In-change (must fix, wave 4 W4-B/W4-C):
+- HIGH ps3gl_textures.c:359 `glTexImage2D` mip-chain under-count (non-square mipmapped texture → OOB write in convert_level); LOW :388 `glTexSubImage2D` no xoff/yoff bounds.
+- HIGH ps3gl_vertices.c:87 `ps3gl_vring_alloc` `count*36` uint32 wrap → OOB write past 32 MB RSX ring.
+- MEDIUM ps3gl_draw.c:223 `ps3gl_expand_client_arrays` unchecked index buffer → OOB read (server-downloaded md2/md3/cgz driven).
+- MEDIUM ps3audio.c:155,916 unmasked `queue[qcur/qstart]` ring indices (>32 queued buffers → OOB read).
+- LOW scripts/00/02/03-fetch*.sh fail-open pin/sha verification (supply chain); LOW check-headers.sh predictable temp file (use mktemp).
+
+Pre-existing upstream (fix where cheap, wave 4 W4-C; else documented risk):
+- HIGH bot_waypoint.cpp:152 unvalidated `iWPCount` stack overflow; :189 `path_index` OOB; :122/:341 path traversal via unfiltered SV_MAPCHANGE map name.
+- HIGH serverfiles.h:331 case-255 RLE heap OOB write via SV_SENDMAP map upload.
+- HIGH worldio.cpp:309/:1098 map cfg cubescript exec from server-delivered map (CWE-94) — upstream behavior; PS3 safe-mode gate to be added.
+- LOW server.cpp:4874 `sscanf %s` from master server; :1223 demo path traversal.
+
+## Wave-3 results (committed as 1e7e6fc)
+
+- W3-A: **guest code now RUNS on RPCS3** via the main `Downloads/rspc3/rpcs3.exe` launched directly (the W2-C wall was launch ancestry loading a bad VCRUNTIME140 → modal; explorer/lnk-style launch boots fine). hello.self: 985 PPU lines + TTY output. ac_server.self boots through PRX/module init then VM fault at `0x7c0802a4` (r2/TOC=0xf8010010, r0=instruction words → call through code address where ELFv1 `.opd` expected; pure-C hello unaffected). ac_client.self boots through RSX/GCM init then same fault. `.lib.ent` hypothesis refuted. Open: fix fault, add unbuffered stdout for TTY.
+- W3-B: input wired into main.cpp (ps3input_init/poll/checkps3input/shutdown, OSK for console text, auto-repeat, look suppression) — host server + ps3client builds green, input tests 251/0.
+- W3-D: packaging done — PARAM.SFO writer (LE ints, verified vs retail NPEB00342 + SDK reader), release script with media denylist gate (proven pass+fail), two title IDs ACPS30001/2, docs/packaging.md, README quickstart. Open: `ACPS3_DEFAULT_ROOT` has 10-char `ACPS300001` typo (one-line src fix pending).
+- W3-C: host client regression still running.
+
+## Wave-4 dispatch
+
+| Task | Owns | Goal |
+|------|------|------|
+| W4-A fault-fix + M1 (max) | src/ps3platform.*, src/ps3video.*, build/Makefile.ps3*, build/config*.mk, build/ps3compat/**, scripts/rpcs3-run.*, docs/rpcs3-testing.md, build-ps3-logs/** | Fix the 0x7c0802a4 `.opd` VM fault (try: drop --gc-sections, C++-with-constructor hello, audit function-pointer/dispatch tables and the force-include bridges), add unbuffered stdout, boot ac_server.self on main RPCS3 → M1 (binds ports, TTY log, answer a host UDP info probe protocol 1300), boot ac_client.self as far as it goes |
+| W4-B ps3gl/audio security fixes (high) | src/ps3gl/ps3gl_{textures,vertices,draw,list}.c, src/ps3audio/ps3audio.c, tools/tests/{glshim,audio}_test.*, docs/{renderer-architecture,audio-port}.md | Fix the 4 in-change HIGH/MEDIUM OOB findings + extend host tests with malicious-input cases; all suites green; PS3 client still builds |
+| W4-C engine parsing security fixes (high) | src/bot/bot_waypoint.cpp, src/serverfiles.h, src/worldio.cpp, src/server.cpp, src/tools.*, scripts/00/02/03-*.sh, scripts/enet-ps3-compat/check-headers.sh, tools/tests/**, docs/endian-audit.md | Bounds-check wpt/cgz-case-255 parsers, path-traversal filters, sscanf bound, PS3 map-cfg safe gate, fail-closed script pins, mktemp; new security regression tests; host server + endian tests stay green |
+| W4-D frame-dump module (high) | NEW src/ps3shot.c/h, tools/tests/shot_test.*, docs/renderer-integration.md (append), scripts/rpcs3-shot.sh | In-guest framebuffer→PNG via PS3_RSX_GetColorBuffer + cellFs + zlib (host-testable PNG encoder); script to grab frames once client renders |
+
 ## References
 
 - Feasibility: `docs/feasibility-notes.md`
