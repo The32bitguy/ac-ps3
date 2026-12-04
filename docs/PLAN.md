@@ -60,6 +60,29 @@ the project lead via OPEN ITEMS otherwise.
 - Runtime proof on RPCS3 where possible; otherwise a debugnet/printf capture.
 - 502/server errors on your own tool calls: retry up to 3×.
 
+## Wave-1 results (M0 committed as 7d05ee0)
+
+| Task | Result | Key evidence |
+|------|--------|--------------|
+| T01 porting map | docs/porting-map.md + intake-notes.md | 76 distinct gl* / 1055 sites, 0 shader/VBO/FBO; 64 platform-guard lines; putint/getint byte-explicit (wire format endian-safe); 44 maps load |
+| T02 toolchain | docs/build-ps3.md + scripts/ | **WSL2 distro `ps3dev` has prebuilt ps3dev SDK: ppu-gcc 13.2.0 at /opt/ps3dev**; hello + ps3gl-triangle + ENet built to signed .self (byte-identical rebuild proven). RPCS3 blocked by unrelated vcruntime140.dll modal. Invoke WSL from Git Bash via `scripts/wsl.sh` (MSYS_NO_PATHCONV=1, `-d ps3dev`) |
+| T03 endian | docs/endian-audit.md + src/tools.* world.* worldio.* protocol.* server.cpp | AC already mostly LE-clean; fixed real bugs (bswap-builtin guard would break ppu-g++ 4.x, header.reserved, getint UB). **393 checks, 0 failures**; LE output byte-identical |
+| T04 ps3gl | src/ps3gl/ (4.9k LOC, 113 GL entry points) + docs/renderer-architecture.md | Adapted from xash3d ps3gl; host null build **68 checks, 0 failures**. Corrections: AC 1.3.0.2 uses per-vertex lighting (no lightmap textures), display lists ARE used, no glBitmap/glDrawPixels. Open: 2 FPs (ac_fp_interp_const, ac_fp_mod_alpha4), fog uniform, overbright2 FP, PS3_RSX_GetColorBuffer from video layer |
+| T05 audio | src/ps3audio/ + docs/audio-port.md | AL subset over cellAudio, PPU mixer; host null build **46/46 PASS**; 32 symbols, 16 voices; note: ov_read yields native-order PCM |
+| T06 platform/server | src/ps3platform.*, build/Makefile.host/.ps3 + docs/server-port.md | Host dedicated server builds + runs, binds UDP 28762-64, answers protocol **1300** pong, loads 44 maps. PS3 build UNVERIFIED (needs SDK wiring) |
+
+Cross-cutting findings: (a) ENet on LV2 lacks getifaddrs/SIOCGIFCONF/inet_pton → backend needed; ntohs&co only as bswap* (shim exists in scripts/enet-ps3-compat). (b) src/tools.cpp:719 includes <sys/shm.h> → needs #ifndef PS3 guard. (c) src/stream.cpp access()/remove() can't be macro-wrapped (hashtable::access collision) → PS3 branch needed. (d) server.cpp p.put((uchar*)&ip,3) BE bug; bot_waypoint.cpp raw I/O; serverfiles.h duplicates swaps. (e) portlibs has SDL2/SDL2_image/SDL2_mixer/SDL2_ttf/SDL_net/NoRSX/vorbis/ogg/png/jpeg/zlib/mbedtls/debugnet. (f) RPCS3 at %USERPROFILE%\Downloads\rspc3\rpcs3.exe.
+
+## Wave-2 dispatch (parallel, disjoint areas)
+
+| Task | Owns | Goal |
+|------|------|------|
+| W2-A client-renderer-integration (max) | src/main.cpp, src/render*.cpp (rendergl/cubes/hud/text/particles/model), shadow.cpp, menus.cpp, console.cpp, scoreboard.cpp, src/ps3gl/**, new src/ps3video.*, build/Makefile.ps3client, build/config-client.mk, docs/renderer-integration.md | Wire ps3gl into the client (include shadow for SDL_opengl.h), RSX init in main.cpp replacing SDL_GL context, video layer w/ PS3_RSX_GetColorBuffer, fill shader gaps (2 FPs + fog + overbright2), **build ac_client.elf/.self with ppu-g++ via scripts/wsl.sh**, fix all errors |
+| W2-B server-ps3-crossbuild (high) | build/Makefile.ps3, build/config.mk, build/Makefile.host, scripts/enet-ps3-compat/**, src/ps3platform.*, src/tools.cpp, src/stream.cpp, src/server.cpp, src/bot/bot_waypoint.cpp, src/serverfiles.h, docs/server-port.md, docs/endian-audit.md | **Build ac_server.elf/.self with ppu-g++**, ENet LV2 backend (getifaddrs/inet_pton), shm.h guard, stream.cpp PS3 branch, server.cpp IP fix, bot_waypoint lilswap, serverfiles.h dedup; keep host server green |
+| W2-C rpcs3-harness (high) | scripts/rpcs3-*.{sh,ps1}, docs/rpcs3-testing.md, build-ps3-logs/** | Make RPCS3 boot headless here (clean copy of rpcs3.exe, scrubbed env via powershell -File, --no-gui), run T02's hello/tri .self, capture TTY.log/screenshots, write reproducible recipe |
+| W2-D audio-integration (high) | src/ps3audio/**, src/openal.cpp, src/oggstream.cpp, src/sound.cpp, src/audiomanager.cpp, src/sound.h, docs/audio-port.md | Compile AC's audio TUs against ps3audio headers (host null backend), heap-fix 512KB stack buffer in oggstream, native-order PCM check, extend tests to link real openal.cpp/oggstream.cpp |
+| W2-E input-module (high) | src/ps3input.h, src/ps3input.cpp, docs/input.md, tools/tests/input_test.* | PSL1GHT kb/mouse/pad + SDL2 events → AC input model; host-tested keymap tables (HID→SDLK, DS3→actions); integration doc for main.cpp (wave 3); no edits to existing src files |
+
 ## References
 
 - Feasibility: `docs/feasibility-notes.md`
