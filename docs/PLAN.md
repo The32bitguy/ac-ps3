@@ -133,6 +133,23 @@ Pre-existing upstream (fix where cheap, wave 4 W4-C; else documented risk):
 | W4-C engine parsing security fixes (high) | src/bot/bot_waypoint.cpp, src/serverfiles.h, src/worldio.cpp, src/server.cpp, src/tools.*, scripts/00/02/03-*.sh, scripts/enet-ps3-compat/check-headers.sh, tools/tests/**, docs/endian-audit.md | Bounds-check wpt/cgz-case-255 parsers, path-traversal filters, sscanf bound, PS3 map-cfg safe gate, fail-closed script pins, mktemp; new security regression tests; host server + endian tests stay green |
 | W4-D frame-dump module (high) | NEW src/ps3shot.c/h, tools/tests/shot_test.*, docs/renderer-integration.md (append), scripts/rpcs3-shot.sh | In-guest framebuffer→PNG via PS3_RSX_GetColorBuffer + cellFs + zlib (host-testable PNG encoder); script to grab frames once client renders |
 
+## Wave-4 results (committed as 24d702a)
+
+- **W4-A — root cause of the `0x7c0802a4` fault: missing `sprxlinker` before signing** (`.lib.stub num_func` stayed 0 → 0 imports resolved → trampolines jumped into instruction words). Fix: ELF → `*.sprx.elf` → `sprxlinker` → sign. **M1 runtime achieved**: `ac_server.self` on RPCS3 prints `dedicated server started`, 345 imports resolved, owns UDP 28762/63/64. Client: no fault, reaches `videoConfigure(720p)`, `ps3gl init 1280x720`, finds staged data. Remaining: server stalls at 3rd `pthread_create` (never enters serverslice/pong); client texture load via SDL2_image relative `sys_fs_open` needs path routing.
+- **W4-B**: all 4 in-change ps3gl/audio findings fixed + hardening (list index copy). glshim **106/0**, audio **56/0** incl. ASan pass, integration 27/0, ps3client links.
+- **W4-C**: engine parsing hardened (wpt counts/links/paths, cgz case-255 RLE both sides, `cl_safemapcfg` PS3-default-1 gate, addgban token bound, demo name filter, fail-closed script pins, mktemp). New security_test **346/0** + ASan/UBSan clean; host server 30/0 + 44 maps; endian 393/0.
+- **W4-D**: `src/ps3shot.*` frame→PNG (cellFs) — 47 checks + python3/ffprobe cross-decode; `scripts/rpcs3-shot.sh`.
+- **W3-C**: host client from src/ builds in WSL, runs under xvfb+llvmpipe, loads ac_desert, renders → 1 MB PNG, 27k colours, **smoke RESULT: PASS**. Netplay to a server needs a game account or LAN mode (noted).
+
+## Wave-5 dispatch
+
+| Task | Owns | Goal |
+|------|------|------|
+| W5-A server-threading + pong (max) | src/server.cpp, src/log.cpp, src/tools.*, build/Makefile.ps3, build/config.mk, docs/server-port.md, build-ps3-logs/** | Fix the stall at the 3rd pthread_create so serverslice() runs; boot ac_server.self on RPCS3, answer a host UDP protocol-1300 info probe with a pong → close M1 fully |
+| W5-B client data paths + M2 first frame (max) | src/texture.cpp, src/main.cpp (ps3shot hook only), src/ps3shot.*, build/config-client.mk, build/Makefile.ps3client, docs/renderer-integration.md, build-ps3-logs/** | Route SDL2_image/relative opens through acps3_resolve_path (or chdir-equivalent); wire `/ps3shot`+ps3shot.cfg; boot ac_client.self on RPCS3 with staged data, load a map, capture first rendered frame PNG → close M2 |
+| W5-C audio on RPCS3 (high) | src/ps3audio/**, src/ps3platform.*, docs/audio-port.md, build-ps3-logs/** | Load cellSysmodule audio, open cellAudio port, verify tone/menu music on RPCS3 client boot (TTY evidence); fix issues; latency defaults |
+| W5-D netplay harness (high) | scripts/netplay-*.sh, docs/netplay.md, tools/tests/netplay_probe.py, build-ps3-logs/** | Host↔host protocol-1300 test now (LAN mode, -Y key); script to point an RPCS3 client at a host server and vice versa; bots/demo smoke on host server; evidence |
+
 ## References
 
 - Feasibility: `docs/feasibility-notes.md`
