@@ -39,7 +39,10 @@ ENET_OBJS   := $(addprefix $(OBJ_DIR)/enet_,$(addsuffix .o,$(ENET_SRCS)))
 # PS3 side (build/Makefile.ps3)
 # ---------------------------------------------------------------------------
 # Title ID and install layout, see docs/packaging.md / docs/server-port.md.
-PS3_TITLE_ID    ?= ACPS300001
+# A title ID is nine characters: ACPS30002 is the dedicated server, ACPS30001
+# the client (the old ACPS300001 here was ten characters and matched no
+# directory on a console).
+PS3_TITLE_ID    ?= ACPS30002
 PS3_APP_ID      ?= ACPS30001
 PS3_INSTALL_DIR := /dev_hdd0/game/$(PS3_TITLE_ID)/USRDIR
 
@@ -64,6 +67,11 @@ PS3_PPU_AR   := $(PPU_PREFIX)ar
 PS3_PPU_NM   := $(PPU_PREFIX)nm
 PS3_PPU_OBJDUMP := $(PPU_PREFIX)objdump
 PS3_FSELF    ?= $(PS3DEV)/bin/fself
+# sprxlinker: fills .lib.stub num_func so the loader resolves our imports
+# (W4-A; see the ELF -> SELF block in build/Makefile.ps3 and
+# docs/rpcs3-testing.md §3.6).  Shipping a SELF that skipped it crashes in the
+# first imported call (newlib sbrk -> sysSpinlockInitialize).
+PS3_SPRX     ?= $(PS3DEV)/bin/sprxlinker
 
 # Outputs: an ELF and its signed SELF, in their own directory so that the host
 # build's build/out/ac_server.exe is never confused with them.
@@ -72,6 +80,8 @@ PS3_OBJ_DIR  := $(PS3_OUT_DIR)/obj
 PS3_LIB_DIR  := $(PS3_OUT_DIR)/lib
 PS3_ELF      := $(PS3_OUT_DIR)/ac_server.elf
 PS3_SELF     := $(PS3_OUT_DIR)/ac_server.self
+# sprxlinked copy of the ELF: what actually gets signed (see Makefile.ps3)
+PS3_SPRX_ELF := $(PS3_OUT_DIR)/ac_server.sprx.elf
 PS3_ENET_LIB := $(PS3_LIB_DIR)/libenet.a
 
 # ENet-on-LV2 compatibility overlay (headers + the sin_len/sendmsg/close/errno

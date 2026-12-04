@@ -276,7 +276,13 @@ int main(void)
 
         // 440 Hz over `rendered` frames at 48 kHz: 2 * 440 * rendered / 48000 crossings
         for(i = 1; i < rendered * 2; i += 2) // left channel only
-            if((capture[i - 2] < 0 && capture[i] >= 0) || (capture[i - 2] >= 0 && capture[i] < 0)) crossings++;
+        {
+            // The first sample has no predecessor: reading capture[-1] here was a
+            // one-short read into the malloc redzone (ASan: heap-buffer-overflow),
+            // so the first iteration compares sample 0 with itself.
+            int prev = i >= 2 ? i - 2 : 0;
+            if((capture[prev] < 0 && capture[i] >= 0) || (capture[prev] >= 0 && capture[i] < 0)) crossings++;
+        }
 
         rms = rmsOf(capture, rendered);
         printf("  %d zero crossings, RMS %.1f\n", crossings, rms);
@@ -454,8 +460,125 @@ int main(void)
         free(tone);
     }
 
-    // ---- 8. teardown, as audiomanager::soundcleanup() does ----
-    printf("\n8. teardown (audiomanager::soundcleanup)\n");
+    // ---- 8. security regression: a stream longer than the queue ring ----
+    // The queue is a ring of PS3AUDIO_QUEUE_MAX (32) slots addressed by
+    // monotonically increasing cursors, and oggstream::update() unqueues and
+    // requeues one chunk per processed buffer for the whole length of a music
+    // track, so qstart/qcur/qend pass 32 within seconds of playback. Every queue
+    // access now masks; before the fix the mixer read queue[qcur] and
+    // alGetSourcei(AL_BUFFER) read queue[qstart] unmasked, i.e. past the 32-entry
+    // array (ASan: global-buffer-overflow) once 32 buffers had been consumed.
+    printf("\n8. security regression: 40 queued buffers (queue ring wraps)\n");
+    {
+        const int CHUNK = PS3AUDIO_BLOCK_FRAMES;   // one block per buffer
+        const int ROUNDS = 40;                     // > PS3AUDIO_QUEUE_MAX
+        short *chunk = makeTone(CHUNK, TONE_RATE, 440.0, TONE_PEAK);
+        ALuint ids[ROUNDS];
+        ALuint source = 0;
+        int i, unqueued = 0, badIds = 0, maxQueued = 0, rendered = 0;
+
+        alGenBuffers(ROUNDS, ids);
+        for(i = 0; i < ROUNDS; i++)
+            alBufferData(ids[i], AL_FORMAT_MONO16, chunk, (ALsizei)(sizeof(short) * CHUNK), TONE_RATE);
+
+        alGenSources(1, &source);
+        alSourcei(source, AL_SOURCE_RELATIVE, AL_TRUE);
+
+        // Fill the ring to its limit and prove the 33rd queue is refused, not
+        // silently accepted (which is what would let a slot be overwritten while
+        // it is still playing).
+        alSourceQueueBuffers(source, PS3AUDIO_QUEUE_MAX, ids);
+        check(srcInt(source, AL_BUFFERS_QUEUED) == PS3AUDIO_QUEUE_MAX,
+              "PS3AUDIO_QUEUE_MAX buffers fill the queue");
+
+        (void)alGetError();
+        alSourceQueueBuffers(source, 1, &ids[PS3AUDIO_QUEUE_MAX]);
+        check(alGetError() == AL_OUT_OF_MEMORY && srcInt(source, AL_BUFFERS_QUEUED) == PS3AUDIO_QUEUE_MAX,
+              "the 33rd buffer is refused with AL_OUT_OF_MEMORY");
+
+        alSourcePlay(source);
+        drain(capture, CAPTURE_MAX);
+
+        // Exactly oggstream::update(): render a block, take what was processed,
+        // requeue it. One block per 256-frame buffer, so this consumes one buffer
+        // per round and pushes both cursors past the ring size.
+        for(i = 0; i < ROUNDS; i++)
+        {
+            ALuint popped = 0;
+            int processed, queued, k, known = 0;
+
+            rendered += ps3audio_render(PS3AUDIO_BLOCK_FRAMES);
+            drain(capture, CAPTURE_MAX);
+
+            processed = srcInt(source, AL_BUFFERS_PROCESSED);
+            if(processed > 0)
+            {
+                alSourceUnqueueBuffers(source, 1, &popped);
+                for(k = 0; k < ROUNDS; k++)
+                    if(ids[k] == popped) known = 1;
+                if(!known) badIds++;
+                else
+                {
+                    alSourceQueueBuffers(source, 1, &popped);
+                    unqueued++;
+                }
+            }
+
+            queued = srcInt(source, AL_BUFFERS_QUEUED);
+            if(queued > maxQueued) maxQueued = queued;
+            if(queued < 0 || queued > PS3AUDIO_QUEUE_MAX) badIds++;
+        }
+
+        printf("  %d rounds, %d buffers unqueued, %d frames rendered, %d queued at peak\n",
+               ROUNDS, unqueued, rendered, maxQueued);
+        check(unqueued >= ROUNDS - 1,
+              "the stream kept moving: buffers were unqueued past the ring size");
+        check(unqueued > PS3AUDIO_QUEUE_MAX,
+              "more buffers were unqueued than the queue ring has slots (qstart > 32)");
+        check(badIds == 0, "every unqueue returned a real buffer id (no out-of-queue read)");
+        check(maxQueued <= PS3AUDIO_QUEUE_MAX, "the queue never reported more than it holds");
+        check(srcInt(source, AL_SOURCE_STATE) == AL_PLAYING,
+              "the stream is still AL_PLAYING after 40 buffers (no bogus buffer id)");
+
+        // AL_BUFFER is the other unmasked read: it must answer with a queued
+        // buffer, not with whatever follows the array in memory.
+        {
+            ALint head = -1;
+            int k, known = 0;
+
+            alGetSourcei(source, AL_BUFFER, &head);
+            for(k = 0; k < ROUNDS; k++)
+                if((ALint)ids[k] == head) known = 1;
+            check(known, "alGetSourcei(AL_BUFFER) returns a buffer that is in the queue");
+        }
+
+        // AL_SEC_OFFSET walks the same masked cursor.
+        {
+            ALfloat offset = -1.0f;
+            alGetSourcef(source, AL_SEC_OFFSET, &offset);
+            check(offset >= 0.0f && offset < 1.0f,
+                  "AL_SEC_OFFSET still resolves the current buffer after 40 unqueues");
+        }
+
+        // And the mixer is still producing audio: a wrong buffer id would have
+        // stopped the source instead.
+        drain(capture, CAPTURE_MAX);
+        rendered = ps3audio_render(PS3AUDIO_BLOCK_FRAMES);
+        {
+            int frames = drain(capture, CAPTURE_MAX);
+            check(nonSilentSamples(capture, frames) > frames,
+                  "audio is still non-silent after 40 queued buffers");
+        }
+
+        alSourceStop(source);
+        drain(capture, CAPTURE_MAX);
+        alDeleteSources(1, &source);
+        alDeleteBuffers(ROUNDS, ids);
+        free(chunk);
+    }
+
+    // ---- 9. teardown, as audiomanager::soundcleanup() does ----
+    printf("\n9. teardown (audiomanager::soundcleanup)\n");
     check(alcMakeContextCurrent(NULL) == ALC_TRUE, "alcMakeContextCurrent(NULL)");
     alcDestroyContext(context);
     check(alcCloseDevice(device) == ALC_TRUE, "alcCloseDevice(device)");

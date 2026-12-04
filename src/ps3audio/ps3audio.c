@@ -149,10 +149,25 @@ static ps3_source *findSource(ALuint id)
     return NULL;
 }
 
+/* The queue is a RING of PS3AUDIO_QUEUE_MAX slots addressed by the monotonically
+   increasing qstart/qcur/qend cursors: alSourceQueueBuffers() writes at
+   qend % MAX, alSourceUnqueueBuffers() pops at qstart % MAX, and a stream longer
+   than MAX buffers (oggstream::update() unqueues and requeues one chunk per
+   processed buffer, for the whole length of the music track) pushes both cursors
+   past MAX. Every access therefore masks, and queueValid() proves the cursors
+   still describe a queue that is inside the array. */
+#define QUEUE_SLOT(i) ((i) % PS3AUDIO_QUEUE_MAX)
+
+static int queueValid(const ps3_source *s)
+{
+    return s->qstart >= 0 && s->qstart <= s->qcur && s->qcur <= s->qend &&
+           s->qend - s->qstart <= PS3AUDIO_QUEUE_MAX;
+}
+
 static ps3_buffer *currentBuffer(ps3_source *s)
 {
-    if(s->qcur >= s->qend) return NULL;
-    return findBuffer(s->queue[s->qcur]);
+    if(!queueValid(s) || s->qcur >= s->qend) return NULL;
+    return findBuffer(s->queue[QUEUE_SLOT(s->qcur)]);
 }
 
 static int queuedCount(ps3_source *s)
@@ -797,7 +812,7 @@ void alSourcei(ALuint source, ALenum param, ALint value)
             setState(s, AL_INITIAL);
             if(id)
             {
-                s->queue[0] = id;
+                s->queue[QUEUE_SLOT(s->qend)] = id;
                 s->qend = 1;
             }
             break;
@@ -913,7 +928,8 @@ void alGetSourcei(ALuint source, ALenum param, ALint *value)
             break;
         case AL_LOOPING:           *value = s->looping; break;
         case AL_SOURCE_RELATIVE:   *value = s->sourceRelative; break;
-        case AL_BUFFER:            *value = (ALint)(s->qstart < s->qend ? s->queue[s->qstart] : 0); break;
+        case AL_BUFFER:            *value = (ALint)(queueValid(s) && s->qstart < s->qend
+                                                 ? s->queue[QUEUE_SLOT(s->qstart)] : 0); break;
         default:
             setError(AL_INVALID_ENUM);
             break;
@@ -1077,7 +1093,7 @@ void alSourceQueueBuffers(ALuint source, ALsizei n, const ALuint *ids)
 
     for(k = 0; k < (int)n; k++)
     {
-        int slot = s->qend % PS3AUDIO_QUEUE_MAX; /* ring of queue slots */
+        int slot = QUEUE_SLOT(s->qend); /* ring of queue slots */
         s->queue[slot] = ids[k];
         s->qend++;
     }
@@ -1108,7 +1124,7 @@ void alSourceUnqueueBuffers(ALuint source, ALsizei n, ALuint *ids)
 
     for(k = 0; k < (int)n; k++)
     {
-        ids[k] = s->queue[s->qstart % PS3AUDIO_QUEUE_MAX];
+        ids[k] = s->queue[QUEUE_SLOT(s->qstart)];
         s->qstart++;
         if(s->qcur < s->qstart) s->qcur = s->qstart;
     }

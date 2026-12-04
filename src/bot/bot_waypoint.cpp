@@ -114,8 +114,18 @@ bool CWaypointClass::LoadWaypoints()
      int i, j, flags;
      vec from, to;
 
-     strcpy(szWPFileName, m_szMapName);
-     strcat(szWPFileName, ".wpt");
+     // security: m_szMapName is the server-chosen SV_MAPCHANGE map name, so it may carry "/", "\",
+     // ".." or a drive letter and point the loader outside bot/waypoints/.  Refuse anything that is
+     // not a plain map-file stem (same rules as the engine's server map names) before it reaches
+     // open() - see docs/security-hardening.md.
+     if (!safeplainfilename(m_szMapName, sizeof(szWPFileName) - 4))
+     {
+          conoutf("\f3Waypoint load refused: illegal map name \"%s\"", m_szMapName);
+          return false;
+     }
+
+     copystring(szWPFileName, m_szMapName, sizeof(szWPFileName));   // bounded (was strcpy)
+     concatstring(szWPFileName, ".wpt", sizeof(szWPFileName));      // bounded (was strcat)
 
      BotManager.MakeBotFileName(szWPFileName, "waypoints", NULL, filename);
 
@@ -145,6 +155,16 @@ bool CWaypointClass::LoadWaypoints()
 
                          waypoint_version_1_s WPs[1024];
                          int path_index;
+
+                         // security: iWPCount is a 32-bit field of a file the server can point us
+                         // at, so the record loop must not run past WPs[] (1024 stack entries).
+                         if (!recordcountfits(header.iWPCount, 1024))
+                         {
+                              conoutf("\f3Waypoint file error: %d waypoints is more than version 1 "
+                                      "supports (%d)", header.iWPCount, 1024);
+                              delete bfp;
+                              return false;
+                         }
 
                          m_iWaypointCount = header.iWPCount;
                          for (i=0; i < header.iWPCount; i++)
@@ -185,6 +205,15 @@ bool CWaypointClass::LoadWaypoints()
                                    bfp->read(&path_index, sizeof(path_index));
                                    lilswap_if(&path_index, 1);
 
+                                   // security: the link index comes straight from the file, so it
+                                   // has to name one of the records read above (WPs[iWPCount-1])
+                                   if (!recordcountfits(path_index, m_iWaypointCount - 1))
+                                   {
+                                        conoutf("\f3Waypoint file error: link %d out of range "
+                                                "(0..%d)", path_index, m_iWaypointCount - 1);
+                                        continue;
+                                   }
+
                                    // See which waypoint this is
                                    node_s *pTo = GetWaypointFromVec(WPs[path_index].v_origin);
 
@@ -204,14 +233,22 @@ bool CWaypointClass::LoadWaypoints()
                     }
                     else if (header.iFileVersion == 2)
                     {
-                         m_iWaypointCount = header.iWPCount;
+                         // security: the count is untrusted and version 2 has no array limit, so a
+                         // record has to be present in the file before a node is built from it (a
+                         // truncated file used to spin this loop on uninitialised stack data).
+                         m_iWaypointCount = 0;
 
                          for (i=0; i < header.iWPCount; i++)
                          {
-                              bfp->read(&from, sizeof(from)); // Read origin
-                              bfp->read(&flags, sizeof(flags)); // Read waypoint flags
-                              bfp->read(&triggernr, sizeof(triggernr)); // Read trigger nr
-                              bfp->read(&yaw, sizeof(yaw)); // Read target yaw
+                              if (bfp->read(&from, sizeof(from)) != sizeof(from) ||
+                                 bfp->read(&flags, sizeof(flags)) != sizeof(flags) ||
+                                 bfp->read(&triggernr, sizeof(triggernr)) != sizeof(triggernr) ||
+                                 bfp->read(&yaw, sizeof(yaw)) != sizeof(yaw))
+                              {
+                                   conoutf("\f3Waypoint file error: truncated record %d of %d",
+                                           i, header.iWPCount);
+                                   break;
+                              }
                               wp_vec_lilswap(from);
                               lilswap_if(&flags, 1);
                               lilswap_if(&triggernr, 1);
@@ -224,17 +261,22 @@ bool CWaypointClass::LoadWaypoints()
 
                               m_Waypoints[x][y].AddNode(pNode);
                               BotManager.AddWaypoint(pNode);
+                              m_iWaypointCount++;
 
                               if ((BotManager.m_sCurrentTriggerNr == -1) ||
                                   (triggernr < BotManager.m_sCurrentTriggerNr))
                                   BotManager.m_sCurrentTriggerNr = triggernr;
                          }
 
-                         for (i=0; i < header.iWPCount; i++)
+                         for (i=0; i < m_iWaypointCount; i++)
                          {
                               // read the number of paths from this node...
-                              bfp->read(&num, sizeof(num));
-                              bfp->read(&from, sizeof(from));
+                              if (bfp->read(&num, sizeof(num)) != sizeof(num) ||
+                                 bfp->read(&from, sizeof(from)) != sizeof(from))
+                              {
+                                   conoutf("\f3Waypoint file error: truncated path block %d", i);
+                                   break;
+                              }
                               lilswap_if(&num, 1);
                               wp_vec_lilswap(from);
 
@@ -321,6 +363,14 @@ void CWaypointClass::SaveWaypoints()
      short int num;
      TLinkedList<node_s *>::node_s *pPath;
 
+     // security: reject an illegal (server-supplied) map name before it becomes a file path, so
+     // wpsave can never be steered outside bot/waypoints/ - see docs/security-hardening.md
+     if (!safeplainfilename(m_szMapName, sizeof(mapname) - 4))
+     {
+          conoutf("\f3Waypoint save refused: illegal map name \"%s\"", m_szMapName);
+          return;
+     }
+
      strcpy(header.szFileType, "cube_bot");
 
      header.iFileVersion = WAYPOINT_VERSION;
@@ -333,8 +383,8 @@ void CWaypointClass::SaveWaypoints()
      strncpy(header.szMapName, m_szMapName, sizeof(header.szMapName)-1);
      header.szMapName[sizeof(header.szMapName)-1] = 0;
 
-     strcpy(mapname, m_szMapName);
-     strcat(mapname, ".wpt");
+     copystring(mapname, m_szMapName, sizeof(mapname));   // bounded (was strcpy)
+     concatstring(mapname, ".wpt", sizeof(mapname));      // bounded (was strcat)
 
      BotManager.MakeBotFileName(mapname, "waypoints", NULL, filename);
 
@@ -425,8 +475,15 @@ bool CWaypointClass::LoadWPExpFile()
      if (m_iWaypointCount == 0)
           return false;
 
-     strcpy(szWPFileName, m_szMapName);
-     strcat(szWPFileName, ".exp");
+     // security: same server-supplied map name as the .wpt loader - never leave bot/waypoints/
+     if (!safeplainfilename(m_szMapName, sizeof(szWPFileName) - 4))
+     {
+          conoutf("\f3Waypoint experience load refused: illegal map name \"%s\"", m_szMapName);
+          return false;
+     }
+
+     copystring(szWPFileName, m_szMapName, sizeof(szWPFileName));   // bounded (was strcpy)
+     concatstring(szWPFileName, ".exp", sizeof(szWPFileName));      // bounded (was strcat)
 
      BotManager.MakeBotFileName(szWPFileName, "waypoints", NULL, filename);
 
@@ -544,8 +601,15 @@ void CWaypointClass::SaveWPExpFile()
      strncpy(header.szMapName, m_szMapName, 31);
      header.szMapName[31] = 0;
 
-     strcpy(mapname, m_szMapName);
-     strcat(mapname, ".exp");
+     // security: reject an illegal (server-supplied) map name before it becomes a file path
+     if (!safeplainfilename(m_szMapName, sizeof(mapname) - 4))
+     {
+          conoutf("\f3Waypoint experience save refused: illegal map name \"%s\"", m_szMapName);
+          return;
+     }
+
+     copystring(mapname, m_szMapName, sizeof(mapname));   // bounded (was strcpy)
+     concatstring(mapname, ".exp", sizeof(mapname));      // bounded (was strcat)
 
      BotManager.MakeBotFileName(mapname, "waypoints", NULL, filename);
 

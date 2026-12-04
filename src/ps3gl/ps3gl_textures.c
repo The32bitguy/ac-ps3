@@ -18,20 +18,25 @@
 /* Helpers                                                          */
 /* ---------------------------------------------------------------- */
 
-static int level_size(int w, int h)
+/* Level dimensions, clamped to at least 1.
+ *
+ * This clamp is the whole point of the sizing in this file: texture.cpp:uploadtexture
+ * halves tw/th per level and stops at 1 ("if(tw>1) tw/=2"), so the chain
+ * allocation, the per-level write offsets and the writer below all have to use
+ * the SAME rule. Sizing the chain with raw `w >> i` instead (which drops to 0 and
+ * contributes nothing once a side reaches 1) under-allocates every non-square
+ * mipmapped image, and the last levels then land past the block. */
+static int level_dim(int d, int i)
 {
-    return w * h * 4;
+    int v = d >> i;
+    return v < 1 ? 1 : v;
 }
 
-static int total_size(int w, int h, int levels)
+/* Bytes of one A8R8G8B8 level. 64-bit: 4096*4096*4 = 64 MB does not fit a
+ * uint32 shift-left, and a chain sum of levels surely does not. */
+static uint64_t level_bytes(int w, int h)
 {
-    int total = 0;
-    int i;
-    for (i = 0; i < levels; i++) {
-        total += level_size(w >> i, h >> i);
-        if ((w >> i) <= 1 && (h >> i) <= 1) break;
-    }
-    return total;
+    return (uint64_t)w * (uint64_t)h * 4u;
 }
 
 static int mip_levels_for(int w, int h)
@@ -44,6 +49,36 @@ static int mip_levels_for(int w, int h)
         levels++;
     }
     return levels;
+}
+
+uint64_t ps3gl_texture_chain_bytes(int width, int height)
+{
+    uint64_t total = 0;
+    int i, levels;
+
+    if (width <= 0 || height <= 0)
+        return 0;
+
+    levels = mip_levels_for(width, height);
+    if (levels > PS3GL_MAX_MIP_LEVELS)
+        levels = PS3GL_MAX_MIP_LEVELS;
+
+    for (i = 0; i < levels; i++) {
+        total += level_bytes(level_dim(width, i), level_dim(height, i));
+        if (level_dim(width, i) == 1 && level_dim(height, i) == 1) break;
+    }
+    return total;
+}
+
+/* Byte offset of `level` inside the block allocated for the whole chain. */
+static uint64_t level_offset(const ps3gl_texture_t *t, int level)
+{
+    uint64_t off = 0;
+    int i;
+
+    for (i = 1; i <= level; i++)
+        off += level_bytes(level_dim(t->width, i - 1), level_dim(t->height, i - 1));
+    return off;
 }
 
 static uint16_t gcm_filter(GLenum f)
@@ -262,7 +297,12 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params)
 }
 
 /* AC calls glTexImage2D once per mip level with the *level's* dimensions
- * (texture.cpp:uploadtexture halves tw/th each iteration). */
+ * (texture.cpp:uploadtexture halves tw/th each iteration).
+ *
+ * Every byte this function writes lands in RSX memory, and every number in its
+ * arguments came from a package file, so the sizes are computed in 64 bits,
+ * capped, and then validated against the block that was actually allocated
+ * before the level is converted. */
 void glTexImage2D(GLenum target, GLint level, GLint internalformat,
                   GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void *pixels)
@@ -271,6 +311,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     int components, luminance, has_alpha, levels;
     uint8_t *block;
     uint8_t *dst;
+    uint64_t chain = 0, off = 0;
 
     (void)border;
 
@@ -280,6 +321,11 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         return;
     }
     if (width <= 0 || height <= 0) return;
+    if (level < 0 || level >= PS3GL_MAX_MIP_LEVELS) {
+        ps3gl_log("[ps3gl] WARNING: glTexImage2D level %d out of range 0..%d\n",
+                  (int)level, PS3GL_MAX_MIP_LEVELS - 1);
+        return;
+    }
 
     t = ps3gl.tmu[ps3gl.active_tmu].bound;
     if (!t) return;
@@ -299,16 +345,34 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
     if (level == 0) {
         /* (Re)specify: allocate the whole chain up front so every level lands at
-         * a stable offset and the gcmTexture can describe the whole block. */
+         * a stable offset and the gcmTexture can describe the whole block. The
+         * old block is only released once the new size has passed every check, so
+         * a refused re-spec leaves the texture usable instead of dangling. */
+        if (width > PS3GL_MAX_TEXTURE_DIM || height > PS3GL_MAX_TEXTURE_DIM) {
+            ps3gl_log("[ps3gl] WARNING: texture %d refused: %dx%d exceeds the RSX "
+                      "maximum %dx%d\n", t->glname, (int)width, (int)height,
+                      PS3GL_MAX_TEXTURE_DIM, PS3GL_MAX_TEXTURE_DIM);
+            return;
+        }
+        levels = mip_levels_for(width, height);
+        chain = ps3gl_texture_chain_bytes(width, height);
+        if (!chain || chain > (uint64_t)PS3GL_MAX_TEXTURE_BYTES) {
+            ps3gl_log("[ps3gl] WARNING: texture %d refused: %dx%d needs %llu bytes, "
+                      "budget is %u\n", t->glname, (int)width, (int)height,
+                      (unsigned long long)chain, (unsigned)PS3GL_MAX_TEXTURE_BYTES);
+            return;
+        }
+
         if (t->data) {
             ps3gl_wait_idle(ps3gl_get_ctx());
             rsxFree(t->data);
+            t->data = NULL;
         }
-        levels = mip_levels_for(width, height);
-        block = (uint8_t *)rsxMemalign(128, (u32)total_size(width, height, levels));
+        block = (uint8_t *)rsxMemalign(128, (u32)chain);
         if (!block) {
-            ps3gl_log("[ps3gl] WARNING: texture %d allocation failed (%dx%d)\n",
-                      t->glname, width, height);
+            ps3gl_log("[ps3gl] WARNING: texture %d allocation failed (%dx%d, %llu bytes)\n",
+                      t->glname, width, height, (unsigned long long)chain);
+            t->num_levels = 0;
             return;
         }
         t->data = block;
@@ -333,8 +397,35 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         t->gcm_tex.pitch     = (u32)(width * 4);
         t->gcm_tex.offset    = t->offset;
     } else {
+        int lw, lh;
+
         if (!t->data) return;
-        if (level > 8) return;
+
+        levels = mip_levels_for(t->width, t->height);
+        chain = ps3gl_texture_chain_bytes(t->width, t->height);
+        if (level >= levels) {
+            ps3gl_log("[ps3gl] WARNING: texture %d level %d refused: the %dx%d "
+                      "chain has %d levels\n", t->glname, (int)level,
+                      (int)t->width, (int)t->height, levels);
+            return;
+        }
+
+        /* The level's slot is [off, off + level_bytes(level dims)); a level
+         * whose own dimensions are larger than its slot would run into the next
+         * one, so it is refused rather than clamped (AC always passes the level
+         * dimensions, so this only ever fires on corrupt input). */
+        lw = level_dim(t->width, level);
+        lh = level_dim(t->height, level);
+        off = level_offset(t, level);
+        if (off + level_bytes(lw, lh) > chain ||
+            level_bytes(width, height) > level_bytes(lw, lh)) {
+            ps3gl_log("[ps3gl] WARNING: texture %d level %d refused: %dx%d does not "
+                      "fit its %dx%d slot at offset %llu of %llu\n",
+                      t->glname, (int)level, (int)width, (int)height, lw, lh,
+                      (unsigned long long)off, (unsigned long long)chain);
+            return;
+        }
+
         if (t->num_levels < (uint8_t)(level + 1))
             t->num_levels = (uint8_t)(level + 1);
         t->content_dirty = 1;
@@ -342,19 +433,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
     if (!pixels) return;
 
-    /* Level offset: sum of the sizes of the levels above it. */
-    {
-        int i;
-        size_t off = 0;
-        int lw = t->width, lh = t->height;
-        for (i = 1; i <= level; i++) {
-            off += (size_t)level_size(lw, lh);
-            lw >>= 1; lh >>= 1;
-            if (lw < 1) lw = 1;
-            if (lh < 1) lh = 1;
-        }
-        dst = t->data + off;
-    }
+    dst = t->data + off;
 
     convert_level(dst, (const uint8_t *)pixels, width, height,
                   components, has_alpha, luminance);
@@ -383,6 +462,20 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
     default: return;
     }
     (void)type;
+
+    /* t->data only describes level 0 (the chain's later levels are separate
+     * slots), so the write is validated against level 0's dimensions: the whole
+     * sub-rectangle must land inside the block. xoff/yoff/w/h come from engine
+     * code that computes them from image sizes, never from the texture, so an
+     * out-of-range patch is a bug or corrupt input, not something to clamp. */
+    if (w <= 0 || h <= 0 || xoff < 0 || yoff < 0 ||
+        (uint64_t)xoff + (uint64_t)w > (uint64_t)t->width ||
+        (uint64_t)yoff + (uint64_t)h > (uint64_t)t->height) {
+        ps3gl_log("[ps3gl] WARNING: glTexSubImage2D refused: %dx%d at %d,%d is "
+                  "outside the %dx%d level\n", (int)w, (int)h, (int)xoff, (int)yoff,
+                  (int)t->width, (int)t->height);
+        return;
+    }
 
     for (y = 0; y < h; y++) {
         uint8_t *drow = t->data + ((size_t)(yoff + y) * t->width + xoff) * 4;
@@ -445,6 +538,17 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
 
     t = ps3gl.tmu[ps3gl.active_tmu].bound;
     if (!t || !t->data || w <= 0 || h <= 0) return;
+
+    /* Same rule as glTexSubImage2D: the destination rectangle must fit level 0
+     * of the bound texture before anything is written into RSX memory. */
+    if (xoff < 0 || yoff < 0 ||
+        (uint64_t)xoff + (uint64_t)w > (uint64_t)t->width ||
+        (uint64_t)yoff + (uint64_t)h > (uint64_t)t->height) {
+        ps3gl_log("[ps3gl] WARNING: glCopyTexSubImage2D refused: %dx%d at %d,%d is "
+                  "outside the %dx%d level\n", (int)w, (int)h, (int)xoff, (int)yoff,
+                  (int)t->width, (int)t->height);
+        return;
+    }
 
     ps3gl_flush_imm();
     ps3gl_wait_idle(ps3gl_get_ctx());

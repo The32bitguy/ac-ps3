@@ -37,6 +37,7 @@ CC   := $(PS3_PPU_GCC)
 CXX  := $(PS3_PPU_GXX)
 AR   := $(PS3_PPU_AR)
 FSELF ?= $(PS3_FSELF)
+SPRX  ?= $(PS3_SPRX)
 
 # PSL1GHT's own GCC specs and start files read $PSL1GHT (and $PS3DEV) from the
 # environment at link time: without it ppu-g++ stops with
@@ -96,7 +97,12 @@ PS3_CFLAGS    := $(PS3_OPT) $(PS3_ARCH) -std=gnu99 -Wall -Wno-unused-but-set-var
 #   in src/ps3platform.cpp (and build/shim-ps3/syslog.h) supply them
 # ACPS3_NO_DEBUGNET is *not* set: the UDP debug sink is compile-time only, i.e.
 #   -DACPS3_UDP_LOG_IP=\"192.168.1.10\" -DACPS3_UDP_LOG_PORT=18194
-PS3_DEFINES := -DPS3 -DSTANDALONE -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DACPS3_SERVER_MAIN -DACPS3_SYSLOG_STUBS
+# -DACPS3_DEFAULT_ROOT  the dedicated server's title is ACPS30002, not the
+#   client's ACPS30001 (docs/packaging.md §2), so the default install root that
+#   ps3platform.h falls back to is set here.  Both titles can then live side by
+#   side on the console.
+PS3_DEFINES := -DPS3 -DSTANDALONE -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DACPS3_SERVER_MAIN -DACPS3_SYSLOG_STUBS \
+               -DACPS3_DEFAULT_ROOT=\"$(PS3_INSTALL_DIR)\"
 
 # ENet on LV2.  Each -D names a call the overlay redirects (see
 # scripts/enet-ps3-compat/enet_host_backend.h for why):
@@ -206,8 +212,26 @@ $(PS3_ENET_LIB): $(PS3_ENET_OBJS) $(PS3_ENET_BACKEND_OBJ)
 # fself writes an unsigned "fake" SELF, which is what CFW/HEN needs (docs/
 # build-ps3.md §4: the .self hash differs on every build because fself injects
 # fresh padding, the .elf hash is the reproducible one).
-$(PS3_SELF): $(PS3_ELF)
-	$(FSELF) $(PS3_ELF) $(PS3_SELF)
+#
+# sprxlinker is *mandatory*, not cosmetic (W4-A, docs/rpcs3-testing.md §3.6):
+# it fills the `num_func` field (offset 0x06, be16) of every .lib.stub entry.
+# ppu-ld leaves that field zero, and both loaders (lv2 on hardware, ppu_loader
+# in RPCS3) then import *zero* functions from the listed modules.  Every
+# PSL1GHT .sceStub.text trampoline keeps loading its own .data.sceFStub slot,
+# which still points back at that trampoline, so the "indirect call" jumps to
+# the first instruction word (`mflr r0` = 0x7c0802a6) with r2 = 0xf8010010:
+# `VM: Access violation executing location 0x7c0802a4`.  PSL1GHT's own
+# ppu_rules do strip + sprxlinker + make_self for exactly this reason.
+#
+# The ELF itself is left untouched: sprxlinker edits in place, so it works on a
+# copy.  `make check` and addr2line therefore keep seeing the linker's output.
+$(PS3_SPRX_ELF): $(PS3_ELF)
+	cp -f $(PS3_ELF) $(PS3_SPRX_ELF)
+	$(SPRX) $(PS3_SPRX_ELF)
+	@echo "sprxlinked $(PS3_SPRX_ELF)"
+
+$(PS3_SELF): $(PS3_SPRX_ELF)
+	$(FSELF) $(PS3_SPRX_ELF) $(PS3_SELF)
 	@echo "built $@"
 
 # ---------------------------------------------------------------------------

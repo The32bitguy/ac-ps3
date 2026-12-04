@@ -7,6 +7,27 @@ VARP(worldiodebug, 0, 0, 1);
 
 static string cgzname, ocgzname, bakname, cbakname, mcfname, omcfname;
 
+////////////////////////////////////////////////////////////////////////////////////////////////
+// security (wave 4, docs/security-hardening.md): a map file that arrives from a game server also
+// carries cubescript - an embedded HX_CONFIG packet in its header extras (parseheaderextra(), CWE-94
+// code injection) and the map's own external .cfg (load_world(), executed with execfile()).  Both
+// run inside pushscontext(IEXC_MAPCFG), but nothing in the engine calls isolatecontext(), so the
+// context does not actually restrict the commands.  On PS3 the default is therefore "map file =
+// data": cl_safemapcfg 1 skips the config of a map that did not come from the shipped map tree and
+// logs the fact instead of executing it.  On every other platform the default stays 0, which keeps
+// upstream behaviour byte for byte.  Shipped maps (packages/maps/official/) are trusted either way,
+// and /cl_safemapcfg 0 restores the upstream behaviour on PS3 too.
+#ifdef PS3
+VAR(cl_safemapcfg, 0, 1, 1);
+#else
+VAR(cl_safemapcfg, 0, 0, 1);
+#endif
+
+// set by load_world(): may this map's config be executed?  Server uploads land in packages/maps/
+// (writemap()/writecfggz()), which is also where a user's own maps live, so only the official
+// directory - which no map name can reach, validmapname() rejects separators - counts as shipped.
+static bool trustedmapcfg = true;
+
 const char **setnames(const char *name)
 {
     static const char *paths[2] = { ocgzname, cgzname };
@@ -189,8 +210,12 @@ bool rldecodecubes(ucharbuf &f, sqr *s, int len, int version, bool silent) // ru
             {
                 if(!t) { f.forceoverread(); continue; }
                 int n = f.get();
-                loopi(n) memcpy(s++, t, sizeof(sqr));
-                s--;
+                // security: same unbounded run-length copy as the server's map loader
+                // (serverfiles.h, SV_SENDMAP); this one runs on any server-delivered .cgz the client
+                // loads, so a run may not write past the cube array either.
+                sqr *ns = (sqr *)rlerunextend((uchar *)s, (const uchar *)t, n, (uchar *)e, sizeof(sqr));
+                if(!ns) { conoutf("\f3while reading map: run-length block overflows the map"); f.forceoverread(); continue; }
+                s = ns - 1;
                 break;
             }
             case 254: // only in MAPVERSION<=2
@@ -306,7 +331,9 @@ void parseheaderextra(bool clearnonpersist = true, int ignoretypes = 0)  // pars
 
             case HX_CONFIG:
                 setcontext("map", "embedded");
-                if(headerextras[i]->len > 0 && headerextras[i]->data[headerextras[i]->len - 1] == '\0') execute((const char *)q.buf); // needs to have '\0' at the end, better check...
+                if(!trustedmapcfg)
+                    conoutf("\f3cl_safemapcfg: not executing the embedded config of map \"%s\" (server-delivered)", cgzname);
+                else if(headerextras[i]->len > 0 && headerextras[i]->data[headerextras[i]->len - 1] == '\0') execute((const char *)q.buf); // needs to have '\0' at the end, better check...
                 else conoutf("malformed emb config");
                 resetcontext();
                 break;
@@ -931,12 +958,14 @@ int load_world(char *mname)        // still supports all map formats that have e
     advancemaprevision = 1;
     setnames(mname);
     maploaded = getfilesize(ocgzname);
-    if(maploaded > 0)
+    bool shippedmap = maploaded > 0;    // security: official map? (see trustedmapcfg)
+    if(shippedmap)
     {
         copystring(cgzname, ocgzname);
         copystring(mcfname, omcfname);
     }
     else maploaded = getfilesize(cgzname);
+    trustedmapcfg = !cl_safemapcfg || shippedmap;
     if(!validmapname(mname))
     {
         conoutf("\f3Invalid map name. It must only contain letters, digits, '-', '_' and be less than %d characters long", MAXMAPNAMELEN);
@@ -1095,7 +1124,8 @@ int load_world(char *mname)        // still supports all map formats that have e
     else
     { // map config from files
         execfile("config/default_map_settings.cfg");
-        execfile(mcfname);
+        if(trustedmapcfg) execfile(mcfname);
+        else conoutf("\f3cl_safemapcfg: not executing \"%s\" (config of a server-delivered map)", mcfname);
         copystring(lastloadedconfigfile, mcfname);
     }
     parseheaderextra();

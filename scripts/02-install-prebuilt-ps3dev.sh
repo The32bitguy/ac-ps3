@@ -10,6 +10,10 @@
 # portlibs), extracts its single top-level `ps3dev/` directory to PREFIX and
 # verifies the result. Fast path -- ~2 minutes instead of ~1 hour of gcc.
 #
+# The archive is verified against a pinned sha256 BEFORE anything is extracted
+# or executed (fail closed: no pin for the TAG -> abort; mismatch -> abort).
+# See docs/security-hardening.md.
+#
 # Logs: build-ps3-logs/15-prebuilt-install.txt
 set -uo pipefail
 
@@ -41,9 +45,34 @@ if [ ! -s "$ARCHIVE" ]; then
 else
   say "--- using cached $ARCHIVE ---"
 fi
-say "--- archive checksum / size ---"
+
+# ---------------------------------------------------------------- integrity (fail closed)
+# security: the tarball is extracted into PREFIX and its compilers/signers are executed by the
+# smoke test below, so it must match a checksum recorded in this repo before any of that happens.
+# The pinned values come from docs/build-ps3.md section 10; a new TAG needs its own, recorded,
+# checksum (or an explicit PS3DEV_TARBALL_SHA256 for a one-off install).
+case "$TAG" in
+  nightly-2026-11-16) PINNED_SHA256=${PS3DEV_TARBALL_SHA256:-1d4a518cd0afc05dd75246d71ca016d8f8aa918ba3ec452ba92b865137afe054} ;;
+  *)                  PINNED_SHA256=${PS3DEV_TARBALL_SHA256:-} ;;
+esac
+
+say "--- archive integrity ---"
 run ls -l "$ARCHIVE"
-run sha256sum "$ARCHIVE"
+if [ -z "$PINNED_SHA256" ]; then
+  say "[FAIL] no pinned sha256 for TAG '$TAG': refusing to extract an unverified SDK."
+  say "       verify the archive by hand, then set PS3DEV_TARBALL_SHA256=<sha256> and"
+  say "       record the value in docs/build-ps3.md section 10."
+  exit 1
+fi
+ACTUAL_SHA256=$(sha256sum "$ARCHIVE" | awk '{print $1}')
+say "  sha256    $ACTUAL_SHA256"
+say "  expected  $PINNED_SHA256"
+if [ "$ACTUAL_SHA256" != "$PINNED_SHA256" ]; then
+  say "[FAIL] sha256 mismatch for $ARCHIVE: refusing to extract or execute it."
+  say "       delete the cached archive, re-download, and check docs/build-ps3.md section 10."
+  exit 1
+fi
+say "  sha256 OK"
 say ""
 
 say "--- extracting (top-level 'ps3dev/' -> $PREFIX) ---"

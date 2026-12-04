@@ -47,6 +47,30 @@
 #define PS3GL_MAX_MATRIX_STACK  32
 #define PS3GL_MAX_TEXTURES      2048
 #define PS3GL_MAX_VERTS         16384   /* immediate-mode batch size */
+
+/* Texture limits. Dimensions, mip counts and texel content come from package
+ * files (texture.cpp:351 IMG_Load_RW), so both the requested size and the size
+ * the shim allocates for it are validated: RSX local memory is 256 MB shared
+ * with the vertex ring, the colour/depth surfaces and every other texture, and
+ * one block is capped well below that. 4096 is the largest side the RSX can
+ * sample with A8R8G8B8, 16 levels covers 4096x4096 (13), and 32 MB holds a
+ * 2048x2048 block plus its whole chain with room for dozens of others. */
+#define PS3GL_MAX_TEXTURE_DIM   4096
+#define PS3GL_MAX_MIP_LEVELS    16
+#define PS3GL_MAX_TEXTURE_BYTES (32u * 1024u * 1024u)
+
+/* A whole frame's client-array geometry must fit in one ring segment (the ring
+ * is never wrapped mid-frame), so that -- not PS3GL_MAX_VERTS, which only bounds
+ * the immediate-mode accumulator -- is the ceiling on a single draw. Draw counts
+ * arrive from parsed model/map files, so they are clamped to it at the API
+ * boundary (ps3gl_draw.c) and rejected again in ps3gl_vring_alloc(). */
+#define PS3GL_MAX_BATCH_VERTS   (PS3GL_VRING_SIZE / PS3GL_VRING_SEGMENTS / PS3GL_VERTEX_SIZE)
+
+/* Ceiling on the element count of a bound client vertex array when the caller
+ * has not declared one (see ps3gl_set_vertex_count). AC's client arrays are
+ * model/particle buffers indexed with GL_UNSIGNED_SHORT, so 65536 covers every
+ * real array, and an index past it is never legitimate. */
+#define PS3GL_MAX_ARRAY_VERTS   65536
 /* Two segments, never wrapped mid-frame: one segment must hold a whole frame's
  * vertices (36 B each). Sized from the xash port's measurement that 1 MB
  * overflowed at 1080p and 16 MB holds ~466k verts -- AC's worst case (a big map
@@ -173,12 +197,22 @@ typedef struct {
                        * per vertex, so it must not be a memcmp in the hot loop */
 } ps3gl_matstack_t;
 
-/* Client array pointer (GL's glVertexPointer & co) */
+/* Client array pointer (GL's glVertexPointer & co).
+ *
+ * `count` is the number of vertices the bound array is known to cover, or 0 when
+ * nobody declared it. GL itself cannot express the extent of a client array (an
+ * index buffer may name any element), but the shim dereferences the array on the
+ * PPE, so it validates every index before using it: against `count` when the
+ * caller declared one (ps3gl_set_vertex_count), otherwise against
+ * PS3GL_MAX_ARRAY_VERTS. glVertexPointer() resets it to 0, because a declaration
+ * belongs to one array. It lives in this struct so a display list snapshots it
+ * together with the pointer, like the rest of the array state. */
 typedef struct {
     const void *ptr;
     GLint       size;
     GLenum      type;
     GLsizei     stride;
+    int         count;
 } ps3gl_array_ptr_t;
 
 /* Display-list command: a recorded draw with its client-array snapshot. AC's
@@ -419,10 +453,23 @@ void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenu
 void ps3gl_record_draw(GLenum mode, GLsizei count, GLenum type,
                        const void *indices, GLint first);
 
+/* Declare how many vertices the currently bound client vertex array covers.
+ * Call it right after glVertexPointer() (which clears the declaration): with a
+ * count, an index >= count is rejected before it is dereferenced, so a corrupt
+ * index buffer from a downloaded model cannot read outside the array. Without
+ * one, indices are only checked against PS3GL_MAX_ARRAY_VERTS. */
+void ps3gl_set_vertex_count(int count);
+
 /* Texture helpers */
 ps3gl_texture_t *ps3gl_texture_find(GLuint name);
 ps3gl_texture_t *ps3gl_texture_alloc(GLuint name);
 void             ps3gl_defer_texture_free(void *data);
+
+/* Bytes one level-0 image needs for its whole A8R8G8B8 mip chain: every level's
+ * block with its dimensions clamped to at least 1, which is the rule the game's
+ * per-level uploads, the per-level offsets and the allocation all share. 0 for
+ * an invalid size. Exported for the host test and the console HUD. */
+uint64_t ps3gl_texture_chain_bytes(int width, int height);
 
 /* Colour-buffer accessor implemented in ps3gl_glapi.c: RSX A8R8G8B8 surface,
  * row 0 at the top, or NULL when there is no surface (host null build). */

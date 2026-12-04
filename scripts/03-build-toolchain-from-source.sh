@@ -58,13 +58,49 @@ fi
 say ""
 
 # ---------------------------------------------------------------- sources
+# security: build-all.sh is executed with the operator's privileges, so the orchestrator repo has
+# to be the exact commit that scripts/00-fetch-ps3dev.sh fetched and verified - never whatever the
+# default branch happens to hold.  The pin is read from the COMMITS.txt that 00 writes (override
+# explicitly with PS3DEV_META_REF=<commit>).  Missing pin, unsupported checkout, or a locally
+# modified build-all.sh all abort the build.
+META_REF=${PS3DEV_META_REF:-}
+if [ -z "$META_REF" ] && [ -f "$SRC/COMMITS.txt" ]; then
+  META_REF=$(awk '$1 == "ps3dev" { print $2; exit }' "$SRC/COMMITS.txt")
+fi
+if [ -z "$META_REF" ]; then
+  say "[FAIL] no pinned ps3dev meta commit available."
+  say "       run scripts/00-fetch-ps3dev.sh first (it verifies the pins and writes"
+  say "       $SRC/COMMITS.txt), or set PS3DEV_META_REF=<commit> explicitly."
+  exit 1
+fi
 if [ ! -d "$META/.git" ]; then
   say "--- cloning ps3dev meta repo into $META ---"
   mkdir -p "$SRC"
   GIT_TERMINAL_PROMPT=0 git clone -q https://github.com/ps3dev/ps3dev.git "$META" >>"$LOG" 2>&1
   [ -d "$META/.git" ] || { say "clone failed, see $LOG"; exit 1; }
 fi
-say "meta repo HEAD: $(cd "$META" && git rev-parse HEAD)  ($(cd "$META" && git log -1 --format=%cs))"
+if ! ( cd "$META" && git rev-parse --verify -q "$META_REF" >/dev/null 2>&1 ); then
+  say "--- meta pin $META_REF not present locally, fetching origin ---"
+  ( cd "$META" && git fetch -q origin ) >>"$LOG" 2>&1 || true
+fi
+if ! ( cd "$META" && git checkout -q "$META_REF" ) >>"$LOG" 2>&1; then
+  say "[FAIL] cannot check out meta pin $META_REF - refusing to run an unverified build-all.sh"
+  exit 1
+fi
+META_HEAD=$(cd "$META" && git rev-parse HEAD)
+if [ "$META_HEAD" != "$META_REF" ]; then
+  say "[FAIL] meta HEAD $META_HEAD != pin $META_REF - refusing to continue"
+  exit 1
+fi
+if ! ( cd "$META" && git ls-files --error-unmatch build-all.sh >/dev/null 2>&1 ); then
+  say "[FAIL] build-all.sh is not part of the pinned tree $META_REF - refusing to execute it"
+  exit 1
+fi
+if ! ( cd "$META" && git diff --quiet -- build-all.sh ) >/dev/null 2>&1; then
+  say "[FAIL] build-all.sh has local modifications - refusing to execute it"
+  exit 1
+fi
+say "meta repo pinned: $META_HEAD  ($(cd "$META" && git log -1 --format=%cs))"
 say ""
 
 # ---------------------------------------------------------------- build

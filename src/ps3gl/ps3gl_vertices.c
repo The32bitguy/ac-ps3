@@ -63,7 +63,11 @@ void *ps3gl_vring_alloc_raw(uint32_t bytes, uint32_t *out_offset)
         return NULL;
 
     head = ps3gl.vring.head;
-    if (head + bytes > ps3gl.vring.seg_capacity) {
+    /* Written as a subtraction so neither side can wrap: head <= seg_capacity is
+     * maintained by the aligned bump below, and a request larger than what is
+     * left is simply too large. */
+    if (head > ps3gl.vring.seg_capacity ||
+        bytes > ps3gl.vring.seg_capacity - head) {
         /* Never wrap mid-frame: a segment holds a whole frame, and a short one
          * loses this draw (counted) instead of overwriting in-flight data. */
         ps3gl.vring.drops++;
@@ -84,8 +88,27 @@ void *ps3gl_vring_alloc_raw(uint32_t bytes, uint32_t *out_offset)
 
 ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset)
 {
-    uint32_t bytes = (uint32_t)count * PS3GL_VERTEX_SIZE;
-    return (ps3gl_vertex_t *)ps3gl_vring_alloc_raw(bytes, out_offset);
+    uint64_t bytes;
+
+    /* Never trust the count. It reaches here from model/map file headers
+     * (md3.h numtriangles, cgz layouts) through glDrawElements/glDrawArrays, and
+     * the old `(uint32_t)count * PS3GL_VERTEX_SIZE` wrapped above ~119M verts:
+     * the ring reserved a few wrapped bytes while the caller then wrote the full
+     * count * 36 into it, past the 16 MB segment. Both the ceiling and the
+     * multiply are now 64-bit, and the count is clamped by the draw paths before
+     * it ever gets here. */
+    if (count <= 0 || (uint32_t)count > (uint32_t)PS3GL_MAX_BATCH_VERTS) {
+        ps3gl.vring.drops++;
+        return NULL;
+    }
+
+    bytes = (uint64_t)count * (uint64_t)PS3GL_VERTEX_SIZE;
+    if (bytes > (uint64_t)ps3gl.vring.seg_capacity) {
+        ps3gl.vring.drops++;
+        return NULL;
+    }
+
+    return (ps3gl_vertex_t *)ps3gl_vring_alloc_raw((uint32_t)bytes, out_offset);
 }
 
 void ps3gl_wait_idle(gcmContextData *ctx)

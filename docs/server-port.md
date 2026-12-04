@@ -703,3 +703,32 @@ the right assumptions.
 | 10 | `ISO C++17 does not allow 'register'` (warning, from `ppu-asm.h`) | ppu-g++ 13 defaults to gnu++17; PSL1GHT's headers are gnu89/03-era | `-std=gnu++11 -Wno-register` |
 | 11 | `libenet.a` compiled with implicit declarations of `inet_aton`/`inet_ntoa` | the wave-1 `arpa/inet.h` shadowed the SDK header and declared nothing | overlay forwards to the real header (`include_next`) |
 | 12 | `htons()` would have byte-swapped every port | the wave-1 overlay mapped the four macros to `bswap16/32`, which is a *swap* on a big-endian host | overlay uses the SDK's identity macros; `enet_ps3_byteorder.h` reproduces the correct semantics for other hosts and is host-tested |
+
+## 9. Security hardening (wave 4)
+
+The Sunfire review of waves 1+2 (`.sunfire/runs/20261204-183634-106a89/report.md`)
+found four pre-existing parser bugs in the server's untrusted-input paths. They
+are fixed in this wave; `docs/security-hardening.md` has the finding → fix → test
+table and the full evidence. Summary for the server half:
+
+| Finding | Where | Fix (behaviour on a hostile input) |
+|---|---|---|
+| 12 HIGH — heap OOB write, case-255 run | `src/serverfiles.h` `servermap::load()` | `rlerunextend()` bounds every run against `ee` (= end of the layout buffer, which is exactly the `FLOORPLANBUFSIZE` allocation at `sfactor` 10); a run that does not fit aborts the load with `map file broken: run-length block overflows the map layout`. A client `SV_SENDMAP` upload can no longer corrupt the heap. |
+| 19 LOW — unbounded `sscanf("%s")` | `src/server.cpp` `processmasterinput()` | first token copied with `firsttoken(args, val, sizeof(val))` (truncates at 259 chars) instead of an unbounded `%s`; a 5000-character line off the master socket can no longer smash the stack. |
+| 18 LOW — demo playback traversal | `src/server.cpp` `setupdemoplayback()` + `SV_CALLVOTE` | demo vote names are stripped with `behindpath()` where they are filtered, and playback refuses any name that fails `safeplainfilename()` (`cannot play demo: illegal demo name`). No path outside `demos/` is opened. |
+| 12b HIGH — the same RLE pattern *client side* | `src/worldio.cpp` `rldecodecubes()` | same guard; a hostile `.cgz` cannot write past the client's cube array. |
+
+The dedicated server was re-run after the change: it still **adds all 44 shipped
+servermaps** (i.e. every `.cgz` still parses through the bounded loop) and starts
+normally on `-f28770` — see §5.1 of `docs/security-hardening.md` for the log.
+
+Two notes for the platform layer, neither a defect of it:
+
+1. `cl_safemapcfg` (PS3 default 1) is a *client* cvar in `src/worldio.cpp`; the
+   dedicated server loads maps with `servermap::load()`, which never executes map
+   cubescript, so the server is unaffected by the gate. The map `.cfg` a client
+   receives is still downloaded (that is protocol), only its execution is gated.
+2. The PS3 server's map loading is byte-for-byte the host code path here, so the
+   PPU inherits the same bound: `ppu-g++ -fsyntax-only` of `src/server.cpp` in the
+   dedicated-server configuration passes (evidence in
+   `docs/security-hardening.md` §5.5).

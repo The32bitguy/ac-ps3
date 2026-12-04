@@ -473,3 +473,14 @@ its PPU compile.
    (`endianswapforcetest(1)`) rather than by hardware. The forced mode covers
    the conversion functions, not the call sites — the map loader's 44/44 map
    load is the strongest evidence for the call sites we have.
+
+## 9. Security hardening (wave 4) — where it lives
+
+The wave-4 parser hardening (`recordcountfits`, `safeplainfilename`,
+`rlerunextend`, `firsttoken` in `src/tools.h`, the `cl_safemapcfg` map-config
+gate in `src/worldio.cpp`, and the `.wpt` bounds checks in
+`src/bot/bot_waypoint.cpp`) is documented separately in
+[`docs/security-hardening.md`](security-hardening.md). Nothing in it changes a
+disk or wire format: the new helpers only decide *whether* untrusted values may
+be used, so this endian audit and its test count are unaffected
+(`tools/tests/run_endian_test.sh`: **393 checks, 0 failures** after the change).

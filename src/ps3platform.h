@@ -19,7 +19,9 @@ This layer isolates all of that:
                             initialised platform)
   * filesystem root         acps3_root() + acps3_resolve_path(): every relative
                             engine path is rooted at the install directory
-                            (default /dev_hdd0/game/ACPS300001/USRDIR with an
+                            (default /dev_hdd0/game/ACPS30001/USRDIR for the
+                            client, /dev_hdd0/game/ACPS30002/USRDIR for the
+                            server -- via -DACPS3_DEFAULT_ROOT -- with an
                             /app_home fallback).  ACPS3_PATH_WRAP additionally
                             rewrites the stdio/dirent call sites so unmodified
                             engine code ("packages/...") just works.
@@ -79,7 +81,14 @@ resolution logic off-console.
 /* Default install directory of the game data on the console (see
    docs/packaging.md).  The engine-only .self lives in USRDIR next to the user's
    own AssaultCube 1.3.0.2 data, mirroring the AC3DS port. */
-#define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS300001/USRDIR"
+/* Overridable so that the two titles can install side by side: the client is
+   ACPS30001, the -DSTANDALONE server is ACPS30002 (docs/packaging.md §2).  A
+   title ID is nine characters; the old ten-character ACPS300001 was a typo and
+   no such directory can exist on a console.  build/Makefile.ps3 sets the
+   server's value explicitly. */
+#ifndef ACPS3_DEFAULT_ROOT
+#define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS30001/USRDIR"
+#endif
 
 /* Where to look for that data, in order.  "/app_home" is what PSL1GHT mounts
    the running application's own directory as, so a self-contained package

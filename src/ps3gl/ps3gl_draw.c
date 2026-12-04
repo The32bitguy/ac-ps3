@@ -72,6 +72,9 @@ void ps3gl_draw_vertices(const ps3gl_vertex_t *verts, int count, GLenum prim)
     if (count <= 0)
         return;
 
+    /* ps3gl_vring_alloc() is the guard here: it rejects a count above
+     * PS3GL_MAX_BATCH_VERTS (or larger than the free space) before returning, so
+     * the memcpy below can never be handed a size the ring does not hold. */
     dst = ps3gl_vring_alloc(count, &offset);
     if (!dst) {
         ps3gl_log("[ps3gl] WARNING: vertex ring full, dropped %d verts (mode 0x%x)\n",
@@ -104,6 +107,16 @@ void glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *ptr)
     ps3gl.va_vertex.size = size;
     ps3gl.va_vertex.type = type;
     ps3gl.va_vertex.stride = stride;
+    /* A declared element count belongs to one array, so binding a new one clears
+     * it: the caller re-declares with ps3gl_set_vertex_count() if it wants index
+     * buffers validated against the exact extent (see ps3gl_expand_client_arrays). */
+    ps3gl.va_vertex.count = 0;
+}
+
+void ps3gl_set_vertex_count(int count)
+{
+    if (!ps3gl_ptr) return;
+    ps3gl.va_vertex.count = count < 0 ? 0 : count;
 }
 
 void glColorPointer(GLint size, GLenum type, GLsizei stride, const void *ptr)
@@ -183,7 +196,16 @@ void glActiveTextureARB(GLenum texture)
 
 /* Expand the bound client arrays into ps3gl_vertex_t.
  * `indices` != NULL selects indexed mode; `first` is the base vertex otherwise.
- * Returns the vertex count written, or -1 if it would not fit in max_out. */
+ * Returns the vertex count written, or -1 if it would not fit in max_out.
+ *
+ * Every index is validated before it becomes a pointer. Unlike a GPU-side driver
+ * this loop dereferences the client arrays on the PPE, so an out-of-range index
+ * from a downloaded .md2/.md3/.cgz (vertmodel.h:553, map auto-download is on by
+ * default) would be a direct out-of-bounds read at an attacker-chosen offset: a
+ * 16-bit index reaches 64 KB past the array, a 32-bit one gigabytes. The bound is
+ * the element count the caller declared for the array, or PS3GL_MAX_ARRAY_VERTS
+ * when it declared none. The non-indexed path has no index to validate, but its
+ * base is still checked so a wild `first` cannot walk off the array either. */
 int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
                                const void *indices, GLint first,
                                ps3gl_vertex_t *out, int max_out)
@@ -194,6 +216,7 @@ int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
     const uint8_t *t1ptr = (const uint8_t *)ps3gl.va_texcoord[1].ptr;
     int vstride = ps3gl.va_vertex.stride;
     int vcount;
+    int idx_limit;
     int i;
     float overbright = ps3gl_rs_scale_rgb();
 
@@ -206,6 +229,20 @@ int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
     if (vstride <= 0)
         vstride = vcount * 4;
 
+    if (indices) {
+        idx_limit = ps3gl.va_vertex.count > 0 ? ps3gl.va_vertex.count
+                                              : PS3GL_MAX_ARRAY_VERTS;
+    } else {
+        /* glDrawArrays: the vertices touched are [first, first+count), never more
+         * than one ring segment's worth. */
+        idx_limit = PS3GL_MAX_BATCH_VERTS;
+        if (first < 0 || (int64_t)first + (int64_t)count > idx_limit) {
+            ps3gl_log("[ps3gl] WARNING: glDrawArrays refused: vertices %d..%d are "
+                      "outside the array\n", (int)first, (int)(first + count));
+            return -1;
+        }
+    }
+
     for (i = 0; i < count; i++) {
         int idx = first + i;
         const float *v;
@@ -214,9 +251,25 @@ int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
         if (indices) {
             switch (type) {
             case GL_UNSIGNED_SHORT: idx = (int)((const uint16_t *)indices)[i]; break;
-            case GL_UNSIGNED_INT:   idx = (int)((const uint32_t *)indices)[i]; break;
+            case GL_UNSIGNED_INT:
+            {
+                uint32_t u = ((const uint32_t *)indices)[i];
+                if (u > 0x7FFFFFFFu) {
+                    ps3gl_log("[ps3gl] WARNING: draw refused: 32-bit index 0x%08x "
+                              "does not fit an int\n", (unsigned)u);
+                    return -1;
+                }
+                idx = (int)u;
+                break;
+            }
             case GL_UNSIGNED_BYTE:  idx = (int)((const uint8_t *)indices)[i]; break;
             default: return -1;
+            }
+
+            if (idx < 0 || idx >= idx_limit) {
+                ps3gl_log("[ps3gl] WARNING: draw refused: index %d of %d is outside "
+                          "the %d-vertex array\n", idx, (int)count, idx_limit);
+                return -1;
             }
         }
 
@@ -274,6 +327,17 @@ static void draw_client_geometry(GLenum mode, GLsizei count, GLenum type,
     if (!ps3gl_ptr || count <= 0)
         return;
 
+    /* The count is the batch's vertex total, and it arrives from parsed model/map
+     * files (md3 numtriangles, cgz geometry) as often as from engine code. A draw
+     * larger than one ring segment can never be emitted, so it is clamped here --
+     * before the display-list recorder copies the index data -- instead of being
+     * trusted all the way down to the 64-bit ring multiply. */
+    if (count > (GLsizei)PS3GL_MAX_BATCH_VERTS) {
+        ps3gl_log("[ps3gl] WARNING: draw of %d verts clamped to the ring segment (%d)\n",
+                  (int)count, (int)PS3GL_MAX_BATCH_VERTS);
+        count = (GLsizei)PS3GL_MAX_BATCH_VERTS;
+    }
+
     /* Inside glNewList/glEndList a draw is recorded, not executed. */
     if (ps3gl.list.compiling) {
         ps3gl_record_draw(mode, count, type, indices, first);
@@ -293,7 +357,10 @@ static void draw_client_geometry(GLenum mode, GLsizei count, GLenum type,
 
     n = ps3gl_expand_client_arrays(mode, count, type, indices, first, dst, count);
     if (n <= 0) {
-        ps3gl_log("[ps3gl] WARNING: unsupported vertex array format\n");
+        /* expand_client_arrays() logs the specific reason (index or base vertex
+         * outside the array, unsupported index type); this keeps the batch
+         * counters honest by simply not submitting anything. */
+        ps3gl_log("[ps3gl] WARNING: client-array draw rejected, nothing submitted\n");
         return;
     }
 

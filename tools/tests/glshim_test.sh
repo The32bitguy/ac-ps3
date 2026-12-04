@@ -3,11 +3,29 @@
 #
 #   sh tools/tests/glshim_test.sh
 #
+# NOTE: this file is checked in with LF endings. If a Windows checkout
+# restored CRLF, strip it before running under WSL, whose sh rejects it:
+#   dos2unix tools/tests/glshim_test.sh
+#
 # ps3gl is compiled as C with the host RSX/GCM mirrors (src/ps3gl/host), and the
 # test itself is compiled as C++ on purpose: AC is C++ and includes these headers
 # from src/*.cpp, so a C++-clean header set is part of the contract.
 #
 # Override the toolchain with CC=... CXX=... (default: the project's mingw).
+#
+# ASAN=1 adds -fsanitize=address. The mingw toolchain has no libasan, so run that
+# pass under WSL's gcc (the test and the shim need nothing but a C/C++ compiler):
+#
+#   scripts/wsl.sh -c 'ASAN=1 CC=gcc CXX=g++ sh tools/tests/glshim_test.sh'
+#
+# KNOWN BLOCKER, not in this test: the host RSX mirror's allocator writes its
+# bookkeeping word at `aligned - sizeof(void *)`, which is before the block when
+# the malloc happens to be within 8 bytes of the requested alignment, so ASan
+# reports a heap-buffer-overflow inside src/ps3gl/host/rsx/rsx.h:196 during
+# ps3gl_init() before any ps3gl code runs. Fix is one line there (allocate
+# size + align + sizeof(void *)). Until then the gl shim's memory evidence comes
+# from the arithmetic and sentinel checks in this test (section 13c), which do not
+# depend on the allocator - see docs/renderer-architecture.md, wave-4 section.
 
 set -e
 
@@ -20,6 +38,14 @@ OBJ="$OUT/obj"
 INC="-I$ROOT/src/ps3gl/host -I$ROOT/src/ps3gl/include -I$ROOT/src/ps3gl"
 CFLAGS="-std=gnu99 -O1 -g -Wall -Wextra -Wno-unused-parameter -DPS3GL_HOST_NULL $INC"
 CXXFLAGS="-x c++ -std=gnu++11 -O1 -g -Wall -Wextra -Wno-unused-parameter -DPS3GL_HOST_NULL $INC"
+LDFLAGS=""
+
+if [ "${ASAN:-0}" = "1" ]; then
+    CFLAGS="$CFLAGS -fsanitize=address -fno-omit-frame-pointer"
+    CXXFLAGS="$CXXFLAGS -fsanitize=address -fno-omit-frame-pointer"
+    LDFLAGS="-fsanitize=address"
+    echo "== AddressSanitizer pass"
+fi
 
 mkdir -p "$OUT" "$OBJ"
 
@@ -61,7 +87,7 @@ else
 fi
 
 echo "== linking"
-eval "\"$CXX\" -o \"$OUT/glshim_test\" $OBJ/glshim_test.o $OBJS -lm"
+eval "\"$CXX\" -o \"$OUT/glshim_test\" $OBJ/glshim_test.o $OBJS $LDFLAGS -lm"
 echo "   $OUT/glshim_test"
 
 echo "== running"

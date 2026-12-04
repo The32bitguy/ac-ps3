@@ -244,12 +244,28 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
         return 0;
     }
 
-    ret = rsxInit(&s_ctx, RSX_CB_SIZE, RSX_HOST_SIZE, s_host_addr);
-    printf("[ps3video] rsxInit ret=%d ctx=%p (cb %u KiB, io %u MiB)\n",
-           (int)ret, (void *)s_ctx, RSX_CB_SIZE / 1024, RSX_HOST_SIZE / (1024 * 1024));
-    if (ret != 0 || !s_ctx) {
-        printf("[ps3video] FATAL: rsxInit failed (%d)\n", (int)ret);
-        return 0;
+    /* SDL_PSL1GHT already brings the RSX up when AC's main.cpp does
+       SDL_Init(SDL_INIT_VIDEO) ("init: video: sdl" in the boot log), and that
+       path calls rsxInit() itself.  A second rsxInit() then fails with
+       0x80010004 (CELL_ENOMEM): its sys_rsx_memory_allocate() would reserve
+       another full VRAM block, and RPCS3 (like hardware) has only one.
+       librsx publishes the live context as gGcmContext (rsx/rsx.h), so adopt
+       it when it is already there instead of initialising the RSX twice.
+       Seen on RPCS3 as:
+         sys_rsx_memory_allocate(... size=0xea00000 ...) -> 0x80010004 CELL_ENOMEM
+         [ps3video] rsxInit ret=-2147418108 ctx=0x0 */
+    if (gGcmContext) {
+        s_ctx = gGcmContext;
+        printf("[ps3video] RSX already up (gGcmContext=%p), reusing the SDK context\n",
+               (void *)s_ctx);
+    } else {
+        ret = rsxInit(&s_ctx, RSX_CB_SIZE, RSX_HOST_SIZE, s_host_addr);
+        printf("[ps3video] rsxInit ret=%d ctx=%p (cb %u KiB, io %u MiB)\n",
+               (int)ret, (void *)s_ctx, RSX_CB_SIZE / 1024, RSX_HOST_SIZE / (1024 * 1024));
+        if (ret != 0 || !s_ctx) {
+            printf("[ps3video] FATAL: rsxInit failed (%d)\n", (int)ret);
+            return 0;
+        }
     }
 
     if (!ps3video_choose_mode(&res, &mode_id, &mode_name)) {

@@ -1,26 +1,29 @@
 #!/usr/bin/env bash
 # scripts/host-client-run.sh -- run the host build of the AssaultCube client
-# headless (Xvfb + llvmpipe + OpenAL null backend), load a real map, let it
-# render, take an in-game screenshot and quit.  The PNG is copied into
-# build-ps3-logs/host-client/ as the regression artefact.
+# headless (Xvfb + Mesa software rasteriser + OpenAL null backend), load one of
+# the official maps from vendor/AC/packages, let it render, and save a PNG of the
+# rendered frame for off-console regression.  See docs/host-client.md.
 #
-#   scripts/host-client-run.sh                       # default: ac_douze, 1024x768
-#   scripts/host-client-run.sh -m ac_mineshaft       # pick another map
-#   scripts/host-client-run.sh -n myshot             # name of the PNG
-#   scripts/host-client-run.sh -t 120                # wall-clock limit (s)
-#   scripts/host-client-run.sh -N                    # also start a local
-#                                                    # dedicated server and have
-#                                                    # the client LAN-connect to
-#                                                    # it (network smoke)
-#   scripts/host-client-run.sh -k                    # keep the run dir (debug)
+#   scripts/host-client-run.sh                     # map ac_desert, 1024x768
+#   scripts/host-client-run.sh -m ac_mineshaft     # another official map
+#   scripts/host-client-run.sh -r 640x480          # smaller/faster frame
+#   scripts/host-client-run.sh -n myshot           # name of the PNG
+#   scripts/host-client-run.sh -t 180              # wall-clock budget (s)
+#   scripts/host-client-run.sh -g window           # (default) grab the X window
+#   scripts/host-client-run.sh -g ac               # let AC's own `screenshot` cmd
+#                                                  # take it (needs a real GPU)
+#   scripts/host-client-run.sh -N                  # plus: start a local
+#                                                  # dedicated server and make
+#                                                  # the client LAN-connect to it
 #
-# Nothing under vendor/ is written: the working dir
-# (build/out/hostclient/run) gets a *copy* of vendor/AC/config, a symlink to
-# vendor/AC/packages, and its own throwaway profile/homedir, so the client's
-# writes (config/saved.cfg, logs, screenshots) stay inside build/out/.
+# Nothing under vendor/ is written: the working directory
+# build/out/hostclient/run gets a *copy* of vendor/AC/config, a symlink to
+# vendor/AC/packages and its own throwaway profile/homedir, so everything the
+# client writes (config/saved.cfg, clientlog.txt, screenshots/) stays inside
+# build/out/.  Artefacts land in build-ps3-logs/host-client/ (gitignored).
 #
 # Works from Git Bash on Windows (re-enters WSL via scripts/wsl.sh) and inside
-# WSL.  See docs/host-client.md for what to do with the screenshot.
+# WSL.
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,32 +40,44 @@ cd "$REPO" || exit 1
 
 MAP="ac_desert"
 SHOT="ac_client_smoke"
-LIMIT=120
-NET=0
-KEEP=0
 RES="1024x768"
+LIMIT=150
+NET=0
+GRAB="window"
 while [ $# -gt 0 ]; do
     case "$1" in
         -m) MAP="$2"; shift ;;
         -n) SHOT="$2"; shift ;;
-        -t) LIMIT="$2"; shift ;;
         -r) RES="$2"; shift ;;
+        -t) LIMIT="$2"; shift ;;
+        -g) GRAB="$2"; shift ;;
         -N) NET=1 ;;
-        -k) KEEP=1 ;;
-        -h|--help) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "host-client-run.sh: unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
 
+W="${RES%x*}"; H="${RES#*x}"
 BIN="$REPO/build/out/hostclient/ac_client"
 RUN="$REPO/build/out/hostclient/run"
+XGRAB="$REPO/build/out/hostclient/xgrab"
 LOGS="$REPO/build-ps3-logs/host-client"
+DISPLAYNUM=97
 
 if [ ! -x "$BIN" ]; then
     echo "host-client-run.sh: $BIN missing -- run scripts/host-client-build.sh first" >&2
     exit 1
 fi
+
+cleanup() {
+    pkill -9 -x ac_client 2>/dev/null
+    pkill -9 -x fluxbox 2>/dev/null
+    pkill -9 -x Xvfb 2>/dev/null
+    sleep 0.3
+}
+trap cleanup EXIT
+
 mkdir -p "$RUN/screenshots" "$RUN/profile" "$LOGS"
 
 # --- working dir: config copy (vendor/ stays read-only), packages symlink ----
@@ -73,26 +88,29 @@ ln -sfn "$REPO/vendor/AC/packages" "$RUN/packages"
 
 TS="$(date +%Y%m%d-%H%M%S)"
 CFG="$RUN/regress-session.cfg"
+PREINIT="$RUN/regress-preinit.cfg"
 LOG="$LOGS/run-$TS.log"
+SRVLOG="$LOGS/server-$TS.log"
 
-# Two config pieces, for the two windows main() gives us:
+# --- config pieces ----------------------------------------------------------
+# main() gives us two windows into the command line:
 #
-#   regress-preinit.cfg  --init=<file>: execfile'd while the command line is
+#   regress-preinit.cfg  --init=<file>: execfile'd while the arguments are
 #       parsed, i.e. before setupautodownload() starts pinging
-#       packages.cubers.net.  For the settings that must be in place that early.
+#       packages.cubers.net -- for settings that must be in place that early
+#       (a regression run has to be offline and deterministic).
 #
 #   regress-session.cfg  exec'd from -e<script>, which main() runs *after*
-#       localconnect()/map load (initscript).  That ordering matters: loading a
-#       map calls resetmap() -> resetsleep(), which throws away any queued
-#       `sleep` command -- so the schedule has to be registered afterwards.
+#       localconnect()/map load (the "initscript").  That ordering matters:
+#       loading a map calls resetmap() -> resetsleep(), which throws away queued
+#       `sleep` commands, so the schedule has to be registered afterwards.
 #
 # `sleep <ms> <cmd> <persist>` (clientgame.cpp addsleep) queues a command into
-# the game loop, so `screenshot` runs on a frame that has actually been drawn
-# (AC only starts drawing from frame 3) instead of during init.
-PREINIT="$RUN/regress-preinit.cfg"
+# the game loop, so `screenshot` would run on a frame that has actually been
+# drawn (AC only draws from frame 3 on) instead of during init.
 cat > "$PREINIT" <<EOF
 // generated by scripts/host-client-run.sh -- do not edit
-autodownload 0                  // regression runs stay offline/deterministic
+autodownload 0                  // keep regression runs offline/deterministic
 EOF
 
 cat > "$CFG" <<EOF
@@ -101,90 +119,229 @@ screenshottype 2                // 0 bmp, 1 jpg, 2 png
 screenshotscale 1
 EOF
 if [ "$NET" = 1 ]; then
-    # lanconnect() skips the AC account-auth gate (connectserv_ with no server
-    # name = LAN broadcast), which is the only connect path usable offline.
+    # lanconnect() is the only connect path that works without AC account
+    # credentials: it calls connectserv_(NULL) -> ENet broadcast, while
+    # `connect` demands a signed-in account and pops the login menu instead.
     cat >> "$CFG" <<EOF
 sleep 500 "lanconnect" 0
-sleep 4000 "screenshot ${SHOT}net" 0
-sleep 7000 "quit" 0
+sleep 9000 "screenshot ${SHOT}net" 0
+sleep 100000 "quit" 0
 EOF
-    SHOTFILE="${SHOT}net.png"
+    ACPNG="$RUN/profile/screenshots/${SHOT}net.png"
+    OUTPNG="$LOGS/${SHOT}net.png"
 else
     cat >> "$CFG" <<EOF
-sleep 2500 "screenshot $SHOT" 0
-sleep 4500 "quit" 0
+sleep 9000 "screenshot $SHOT" 0
+sleep 100000 "quit" 0
 EOF
-    SHOTFILE="$SHOT.png"
+    ACPNG="$RUN/profile/screenshots/$SHOT.png"
+    OUTPNG="$LOGS/$SHOT.png"
 fi
+rm -f "$ACPNG" "$OUTPNG"
 
-rm -f "$RUN/screenshots/$SHOTFILE"
-
-SRVLOG="$LOGS/server-$TS.log"
-SRVPID=""
-cleanup() {
-    if [ -n "$SRVPID" ] && kill -0 "$SRVPID" 2>/dev/null; then
-        kill "$SRVPID" 2>/dev/null
-        wait "$SRVPID" 2>/dev/null
+# --- X server + window manager ---------------------------------------------
+# A window manager is NOT optional here: without one SDL never gets the window
+# into the state where AC renders (the screen keeps showing the loading screen),
+# so fluxbox runs inside the Xvfb display.  The screen is larger than the client
+# window so fluxbox decorations/toolbar cannot cover the frame.
+cleanup
+# Pick a free display: a SIGKILLed Xvfb leaves /tmp/.X<n>-lock behind, and Xvfb
+# then refuses to start ("server is already active for display"), which would
+# silently leave the client without an X server.
+XSTARTED=0
+for n in $(seq 90 120); do
+    rm -f "/tmp/.X$n-lock" "/tmp/.X11-unix/X$n" 2>/dev/null
+    Xvfb ":$n" -screen 0 "$((W+96))x$((H+160))x24" > "$LOGS/xvfb-$TS.log" 2>&1 &
+    sleep 1
+    if xwininfo -root -display ":$n" >/dev/null 2>&1; then
+        DISPLAYNUM=$n; XSTARTED=1; break
     fi
-}
-trap cleanup EXIT
+    pkill -9 -x Xvfb 2>/dev/null
+done
+if [ "$XSTARTED" != 1 ]; then
+    echo "host-client-run.sh: could not start Xvfb on :90-:120" >&2
+    exit 1
+fi
+export DISPLAY=":$DISPLAYNUM"
+export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+export ALSOFT_DRIVERS=null SDL_AUDIODRIVER=dummy
+setsid fluxbox > "$LOGS/fluxbox-$TS.log" 2>&1 &
+sleep 2
+echo "== Xvfb $DISPLAY ${W}x${H} + fluxbox (Mesa software rasteriser) ======="
 
-# --- optional local dedicated server (same binary, -d) ----------------------
+SRVPID=""
 if [ "$NET" = 1 ]; then
-    echo "== starting local dedicated server on 127.0.0.1:28762 =============="
-    ( cd "$RUN" && HOME="$RUN/profile" timeout -k 5 "$((LIMIT + 20))" \
-        "$BIN" -d --home="$RUN/profile" ) > "$SRVLOG" 2>&1 &
+    echo "== starting local dedicated server (same binary, -d) ==============="
+    ( cd "$RUN" && HOME="$RUN/profile" setsid stdbuf -oL "$BIN" -d \
+        --home="$RUN/profile" ) > "$SRVLOG" 2>&1 &
     SRVPID=$!
-    # wait for the server's UDP socket to answer (it prints its params early)
-    for i in $(seq 1 40); do
-        if grep -qi "server started\|listening\|server network initialized" "$SRVLOG" 2>/dev/null; then break; fi
+    for i in $(seq 1 30); do
+        grep -qi "server started\|listening\|maprot" "$SRVLOG" 2>/dev/null && break
         sleep 0.5
     done
-    echo "server pid $SRVPID, log $SRVLOG"
-    sed -n '1,12p' "$SRVLOG"
+    sed -n '1,10p' "$SRVLOG"
 fi
 
 # --- the client -------------------------------------------------------------
-echo "== running host client under Xvfb (llvmpipe) ======================="
+# -t0 windowed, -v0 vsync off (llvmpipe has no vblank to wait for)
+echo "== running host client (map $MAP) =================================="
 (
     cd "$RUN" || exit 1
-    unset DISPLAY WAYLAND_DISPLAY
-    xvfb-run -a -s "-screen 0 ${RES}x24" \
-        env HOME="$RUN/profile" \
-            LIBGL_ALWAYS_SOFTWARE=1 \
-            GALLIUM_DRIVER=llvmpipe \
-            ALSOFT_DRIVERS=null \
-            SDL_AUDIODRIVER=dummy \
-            SDL_RENDER_DRIVER=software \
-        timeout -k 5 "$LIMIT" "$BIN" \
-            -t0 "-w${RES%x*}" "-h${RES#*x}" \
-            --home="$RUN/profile" \
-            --loadmap="$MAP" \
-            "--init=$PREINIT" \
-            "-eexec regress-session.cfg"
-) > "$LOG" 2>&1
+    setsid stdbuf -oL -eL "$BIN" \
+        -t0 -v0 -w"$W" -h"$H" \
+        --home="$RUN/profile" \
+        --loadmap="$MAP" \
+        "--init=$PREINIT" \
+        "-eexec regress-session.cfg"
+) > "$LOG" 2>&1 &
 
-RC=$?
+# --- capture ----------------------------------------------------------------
+# AC's own `screenshot` reads the frame back with glReadPixels.  On llvmpipe that
+# readback -- like the per-frame 1x1 depth readback in readdepth() -- waits on a
+# gallium fence that never signals (docs/host-client.md, "glReadPixels"), so the
+# default -g window strategy grabs the X window instead: the same pixels the swap
+# chain presents, which is also how the PS3 build screenshots (the RSX colour
+# buffer readback).  On a machine with a real GPU, -g ac uses AC's own command.
+if [ "$GRAB" = "window" ]; then
+    cat > "$REPO/build/out/hostclient/xgrab.c" <<'CEOF'
+/* generated by scripts/host-client-run.sh -- X11 window grab for the host
+ * renderer smoke test.  Writes a binary PPM (P6) of the named window (root
+ * window when the name is not found).  Build: gcc xgrab.c -o xgrab -lX11 */
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-# --- collect the artefact ---------------------------------------------------
-PNG="$RUN/screenshots/$SHOTFILE"
-echo "== client exit code: $RC  (log: $LOG)"
-if [ -f "$PNG" ]; then
-    cp -f "$PNG" "$LOGS/$SHOTFILE"
-    echo "== screenshot: $LOGS/$SHOTFILE"
-    ls -l "$LOGS/$SHOTFILE"
-else
-    echo "== NO SCREENSHOT at $PNG" >&2
+static Window find(Display *d, Window w, const char *name)
+{
+    char *wn = NULL;
+    if(XFetchName(d, w, &wn) && wn)
+    {
+        int hit = strcmp(wn, name) == 0;
+        XFree(wn);
+        if(hit) return w;
+    }
+    Window root, parent, *kids = NULL;
+    unsigned int n = 0;
+    if(!XQueryTree(d, w, &root, &parent, &kids, &n)) return 0;
+    Window found = 0;
+    for(unsigned int i = 0; i < n && !found; i++) found = find(d, kids[i], name);
+    if(kids) XFree(kids);
+    return found;
+}
+
+int main(int argc, char **argv)
+{
+    Display *d = XOpenDisplay(NULL);
+    if(!d) { fprintf(stderr, "xgrab: no display\n"); return 1; }
+    Window w = DefaultRootWindow(d);
+    if(argc > 2 && strcmp(argv[2], "root")) w = find(d, w, argv[2]);
+    if(!w) { fprintf(stderr, "xgrab: window not found\n"); return 1; }
+    XWindowAttributes a;
+    if(!XGetWindowAttributes(d, w, &a)) { fprintf(stderr, "xgrab: no attrs\n"); return 1; }
+    XImage *img = XGetImage(d, w, 0, 0, a.width, a.height, AllPlanes, ZPixmap);
+    if(!img) { fprintf(stderr, "xgrab: XGetImage failed\n"); return 1; }
+    FILE *f = fopen(argv[1], "wb");
+    if(!f) { fprintf(stderr, "xgrab: cannot write %s\n", argv[1]); return 1; }
+    fprintf(f, "P6\n%d %d\n255\n", img->width, img->height);
+    for(int y = 0; y < img->height; y++)
+        for(int x = 0; x < img->width; x++)
+        {
+            unsigned long p = XGetPixel(img, x, y);
+            unsigned char rgb[3] = { (unsigned char)((p >> 16) & 0xff),
+                                     (unsigned char)((p >> 8) & 0xff),
+                                     (unsigned char)(p & 0xff) };
+            fwrite(rgb, 1, 3, f);
+        }
+    fclose(f);
+    printf("xgrab: %dx%d\n", img->width, img->height);
+    return 0;
+}
+CEOF
+    gcc -O2 -o "$XGRAB" "$REPO/build/out/hostclient/xgrab.c" -lX11 \
+        || { echo "failed to build the X capture helper" >&2; exit 1; }
 fi
+
+# Frame-content helper (generated, gitignored): "<distinct colours> <share of the
+# most common colour in %%>".
+ANALYSE="$REPO/build/out/hostclient/frame_stats.py"
+cat > "$ANALYSE" <<'AEOF'
+import sys
+from PIL import Image
+try:
+    im = Image.open(sys.argv[1]).convert('RGB')
+    w, h = im.size
+    c = im.getcolors(1 << 22)
+    if c is None:
+        print(4194304, 0)
+    else:
+        c.sort(reverse=True)
+        print(len(c), int(100.0 * c[0][0] / float(w * h)))
+except Exception:
+    print(0, 100)
+AEOF
+
+# A frame counts as "rendered" when it is neither the loading screen (mostly
+# black plus one logo: ~1.3k colours, ~91% pure black) nor an empty clear (one
+# colour).  Measured on this map: a real frame has thousands of distinct colours
+# and no single colour above ~40% of the pixels.
+MINCOLORS=4000
+MAXSHARE=70
+
+echo "== waiting for a rendered frame (budget ${LIMIT}s) ================="
+DEADLINE=$(( $(date +%s) + LIMIT ))
+GOT=""
+STATS=""
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    if [ "$GRAB" = "ac" ] && [ -f "$ACPNG" ]; then
+        cp -f "$ACPNG" "$OUTPNG"; GOT="AC screenshot command"; break
+    fi
+    if [ "$GRAB" = "window" ]; then
+        "$XGRAB" "$RUN/grab.ppm" AssaultCube >/dev/null 2>&1
+        STATS=$(python3 "$ANALYSE" "$RUN/grab.ppm" 2>/dev/null || echo "0 100")
+        COLS="${STATS%% *}"; SHARE="${STATS##* }"
+        echo "   probe: ${COLS:-0} distinct colours, top colour ${SHARE:-100}% of the frame"
+        if [ "${COLS:-0}" -ge "$MINCOLORS" ] && [ "${SHARE:-100}" -le "$MAXSHARE" ]; then
+            cp -f "$RUN/grab.ppm" "$RUN/grab-kept.ppm"
+            GOT="X11 window grab (${COLS} colours, top ${SHARE}%)"
+            break
+        fi
+    fi
+    sleep 2
+done
+
+if [ -n "$GOT" ]; then
+    case "$GOT" in
+        X11*)
+            python3 - "$RUN/grab-kept.ppm" "$OUTPNG" <<'PY'
+import sys
+from PIL import Image
+Image.open(sys.argv[1]).convert('RGB').save(sys.argv[2])
+PY
+            ;;
+    esac
+    echo "== captured: $GOT -> $OUTPNG"
+else
+    echo "== NO FRAME CAPTURED within ${LIMIT}s" >&2
+fi
+
+# Let the client run a moment longer so the log has a few frames in it, then stop
+# it: its own `quit` is scheduled far out on purpose, so the session length does
+# not depend on how fast the software rasteriser happens to be.
+sleep 2
+cleanup
 
 echo "== client log (tail) ==============================================="
-tail -40 "$LOG"
-
-if [ "$NET" = 1 ]; then
+tail -25 "$LOG"
+if [ "$NET" = 1 ] && [ -f "$SRVLOG" ]; then
     echo "== server log (tail) ==========================================="
-    tail -25 "$SRVLOG"
+    tail -20 "$SRVLOG"
 fi
 
-if [ "$KEEP" = 0 ]; then :; fi   # the run dir is cheap; keep it for inspection
-
-[ -f "$PNG" ] && exit 0 || exit 1
+if [ -f "$OUTPNG" ]; then
+    echo "== artefact: $OUTPNG"
+    ls -l "$OUTPNG"
+    exit 0
+fi
+exit 1

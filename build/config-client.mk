@@ -37,6 +37,11 @@ PPU_NM   := $(PPU_BIN)/ppu-nm
 PPU_OBJDUMP := $(PPU_BIN)/ppu-objdump
 MAKE_SELF   ?= $(PS3DEV)/bin/make_self
 FSELF       ?= $(PS3DEV)/bin/fself
+# sprxlinker: fills .lib.stub num_func so the loader resolves our imports
+# (W4-A; see the `self` recipe in build/Makefile.ps3client and
+# docs/rpcs3-testing.md §3.6).  Without it the SELF boots and then jumps into
+# 0x7c0802a4 on the first imported call (newlib sbrk -> sysSpinlockInitialize).
+SPRX        ?= $(PS3DEV)/bin/sprxlinker
 
 # PSL1GHT headers + libs
 PSL1GHT_INC := $(PSL1GHT)/ppu/include
@@ -92,6 +97,8 @@ ENET_LIB := $(OUT_DIR)/libenet.a
 
 CLIENT_ELF  := $(OUT_DIR)/ac_client.elf
 CLIENT_SELF := $(OUT_DIR)/ac_client.self
+# sprxlinked copy of the ELF: what actually gets signed (see the `self` rule)
+CLIENT_SPRX_ELF := $(OUT_DIR)/ac_client.sprx.elf
 CLIENT_MAP  := $(OUT_DIR)/ac_client.elf.map
 
 # ---------------------------------------------------------------------------

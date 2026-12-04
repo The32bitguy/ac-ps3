@@ -90,6 +90,8 @@ static void check(int cond, const char *what)
     } else {
         printf("  ok    %s\n", what);
     }
+    /* ps3gl_log() writes to stderr: flush stdout so a merged run reads in order. */
+    fflush(stdout);
 }
 
 static int nearf(float a, float b, float eps)
@@ -153,6 +155,100 @@ static void quad(float x, float y, float w, float h)
     glTexCoord2f(1.0f, 1.0f); glVertex2f(x + w, y + h);
     glTexCoord2f(0.0f, 1.0f); glVertex2f(x, y + h);
     glEnd();
+}
+
+/* ---- wave-4 security regressions: an independent model of the sizing rules ---- */
+
+/* Level dimensions the way texture.cpp:uploadtexture and the shim both define
+ * them: halve, never below 1. Written out again here on purpose -- the test must
+ * not borrow the implementation it is checking. */
+static int ref_level_dim(int d, int level)
+{
+    int v = d >> level;
+    return v < 1 ? 1 : v;
+}
+
+static unsigned long long ref_level_bytes(int w, int h)
+{
+    return (unsigned long long)w * (unsigned long long)h * 4u;
+}
+
+/* Sum of the level slots above `level` (the byte offset level `level` starts at). */
+static unsigned long long ref_level_offset(int w, int h, int level)
+{
+    unsigned long long off = 0;
+    int i;
+    for (i = 1; i <= level; i++)
+        off += ref_level_bytes(ref_level_dim(w, i - 1), ref_level_dim(h, i - 1));
+    return off;
+}
+
+/* The chain size the OLD glTexImage2D allocated: raw shifts, so a level whose
+ * width or height has reached 0 contributes nothing. Kept to show, arithmetically,
+ * why a non-square mipmapped upload used to write past its block. */
+static unsigned long long ref_legacy_chain_bytes(int w, int h)
+{
+    unsigned long long total = 0;
+    int i;
+    for (i = 0; ; i++) {
+        int lw = w >> i, lh = h >> i;
+        total += ref_level_bytes(lw, lh);
+        if (lw <= 1 && lh <= 1) break;
+        if (i > 16) break;
+    }
+    return total;
+}
+
+static int ref_mip_levels(int w, int h)
+{
+    int levels = 1;
+    while (w > 1 || h > 1) {
+        w >>= 1; h >>= 1;
+        if (w < 1) w = 1;
+        if (h < 1) h = 1;
+        levels++;
+    }
+    return levels;
+}
+
+/* Fill a level's source image with one colour derived from the level index, so a
+ * written texel can be attributed to the level that was supposed to write it. */
+static unsigned char *level_source(int w, int h, int level)
+{
+    unsigned char *src = (unsigned char *)malloc((size_t)w * (size_t)h * 4);
+    int i, n = w * h * 4;
+    for (i = 0; i < n; i += 4) {
+        src[i + 0] = (unsigned char)level;
+        src[i + 1] = (unsigned char)level;
+        src[i + 2] = (unsigned char)level;
+        src[i + 3] = 0xFF;
+    }
+    return src;
+}
+
+static uint32_t level_texel(int level)
+{
+    return ps3gl_pack_color_ub((uint8_t)level, (uint8_t)level, (uint8_t)level, 255);
+}
+
+/* Upload level 0 plus the rest of the chain of a w x h image, one glTexImage2D
+ * per level, exactly as texture.cpp:uploadtexture does. */
+static void upload_whole_chain(GLuint tex, int w, int h, int *levels_out)
+{
+    int levels = ref_mip_levels(w, h);
+    int level;
+
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+
+    for (level = 0; level < levels; level++) {
+        int lw = ref_level_dim(w, level), lh = ref_level_dim(h, level);
+        unsigned char *src = level_source(lw, lh, level);
+        glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, lw, lh, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, src);
+        free(src);
+    }
+    if (levels_out) *levels_out = levels;
 }
 
 int main(void)
@@ -533,6 +629,232 @@ int main(void)
         checkf("fog colour round-trips", back[2], 0.7f, 1e-6f);
         check(glIsEnabled(GL_FOG) == GL_TRUE, "glIsEnabled(GL_FOG)");
         glDisable(GL_FOG);
+    }
+
+    /* ------------------------------------------------------------ */
+    /* 13c. security regressions (wave 4)                            */
+    /* ------------------------------------------------------------ */
+    /* The three in-change findings, replayed as malicious input: a non-square
+     * mipmapped texture (the mip-chain under-count), an index buffer pointing
+     * outside its vertex array, and a draw count near the 32-bit multiply wrap. */
+    printf("\n13c. security regressions: non-square mips, hostile indices, wrap\n");
+
+    /* --- a) non-square mipmapped texture: the chain must hold every level --- */
+    {
+        GLuint mip = 0;
+        ps3gl_texture_t *t;
+        const int W = 100, H = 37;
+        int levels = 0, level, ok = 1;
+        unsigned long long chain, legacy;
+
+        glGenTextures(1, &mip);
+        upload_whole_chain(mip, W, H, &levels);
+        t = ps3gl_texture_find(mip);
+        check(t != NULL && t->data != NULL, "100x37 mipmapped upload allocated a block");
+        if (!t || !t->data) { printf("FATAL: no texture block\n"); return 1; }
+
+        chain = ps3gl_texture_chain_bytes(W, H);
+        legacy = ref_legacy_chain_bytes(W, H);
+
+        check(chain == ref_level_offset(W, H, ref_mip_levels(W, H)),
+              "the chain ends exactly where the last level's slot ends");
+        check(legacy < chain,
+              "the old unclamped chain was smaller than the levels it had to hold (the bug)");
+        check(legacy == ref_level_offset(W, H, ref_mip_levels(W, H) - 1),
+              "the old chain ended exactly at the last level's offset: that write was out of bounds");
+        check(t->num_levels == (uint8_t)levels, "every level of the chain is recorded");
+        check(ps3gl_texture_chain_bytes(64, 64) == ref_level_offset(64, 64, 7) &&
+              ref_legacy_chain_bytes(64, 64) == ps3gl_texture_chain_bytes(64, 64),
+              "square chains are unchanged by the fix");
+
+        /* Every level landed in its own slot, inside the block: the property the
+         * under-count used to break. */
+        for (level = 0; level < levels; level++) {
+            unsigned long long off = ref_level_offset(W, H, level);
+            uint32_t *texel = (uint32_t *)(t->data + off);
+            if (off + 4 > chain || *texel != level_texel(level)) ok = 0;
+        }
+        check(ok, "each level's first texel is at its slot offset, inside the block");
+
+        /* A level past the end of the chain is refused, and writes nothing. */
+        {
+            unsigned char *src = level_source(1, 1, 0x77);
+            uint8_t num_before = t->num_levels;
+            glTexImage2D(GL_TEXTURE_2D, levels, GL_RGBA8, 1, 1, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, src);
+            check(t->num_levels == num_before, "a level beyond the chain is refused");
+            free(src);
+        }
+
+        /* A level whose dimensions do not fit its slot is refused, and the slot
+         * keeps what it had (no half-converted write, no clamp). */
+        {
+            unsigned long long off1 = ref_level_offset(W, H, 1);
+            unsigned char *src = level_source(W, H, 0x5A);
+            uint32_t sentinel = 0xDEADBEEFu;
+            *(uint32_t *)(t->data + off1) = sentinel;
+
+            glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, src);
+            check(*(uint32_t *)(t->data + off1) == sentinel,
+                  "a level larger than its slot is refused before writing");
+            free(src);
+        }
+
+        /* The RSX limits: a side past the hardware maximum, and a chain past the
+         * memory budget, are both refused without touching the live block. */
+        {
+            uint8_t *saved = t->data;
+            unsigned char *src = level_source(1, 1, 0x11);
+
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8192, 4, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, src);
+            check(t->data == saved && t->width == W,
+                  "an 8192x4 level 0 is refused (RSX maximum side)");
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4096, 4096, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, src);
+            check(t->data == saved && t->width == W,
+                  "a 4096x4096 chain (89 MB) is refused (texture memory budget)");
+            free(src);
+        }
+
+        /* glTexSubImage2D: the patch must fit level 0 before it is written. */
+        {
+            unsigned char *patch = level_source(4, 4, 0x33);
+            uint32_t *row = (uint32_t *)(t->data + ((size_t)30 * W + 90) * 4);
+            uint32_t sentinel = 0xCAFEBABEu;
+            *row = sentinel;
+
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 98, 30, 4, 4, GL_RGBA,
+                            GL_UNSIGNED_BYTE, patch);
+            check(*row == sentinel, "a sub-image past the level width is refused");
+
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 90, 34, 4, 4, GL_RGBA,
+                            GL_UNSIGNED_BYTE, patch);
+            check(*row == sentinel, "a sub-image past the level height is refused");
+
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 90, 30, 4, 4, GL_RGBA,
+                            GL_UNSIGNED_BYTE, patch);
+            check(*row == level_texel(0x33), "an in-range sub-image is still applied");
+            free(patch);
+        }
+
+        glDeleteTextures(1, &mip);
+        check(ps3gl_texture_find(mip) == NULL, "the regression texture was deleted");
+    }
+
+    /* --- b) vertex ring: the count*36 multiply and the segment bound --- */
+    {
+        uint32_t cancel = (uint32_t)120000000u * 36u;
+        unsigned long long exact = (unsigned long long)120000000u * 36u;
+        uint32_t drops = ps3gl.vring.drops;
+        unsigned short idx[6] = { 0, 1, 2, 0, 2, 3 };
+        unsigned int draws = ps3gl_stats()->array_draws;
+
+        check(exact == 4320000000ull && cancel == (uint32_t)25032704u,
+              "the old (uint32_t)count * 36 wrapped for a 120M-vertex count");
+        check(exact > 4000000000ull, "the 64-bit size for the same count does not wrap");
+
+        /* 119304648 is the count whose 32-bit product wraps to exactly 32 bytes:
+         * the old code reserved those 32 bytes and returned a pointer the caller
+         * then filled with 4 GB of geometry. */
+        check((uint32_t)119304648u * 36u == 32u,
+              "36 * 119304648 wraps to 32 bytes in 32-bit arithmetic");
+        check(ps3gl_vring_alloc(119304648, NULL) == NULL,
+              "a count whose 32-bit size wraps to 32 bytes is refused");
+
+        check(ps3gl_vring_alloc(120000000, NULL) == NULL,
+              "ps3gl_vring_alloc refuses a count past the ring segment");
+        check(ps3gl.vring.drops == drops + 2, "both refusals are counted as drops");
+        check(ps3gl_vring_alloc(PS3GL_MAX_BATCH_VERTS + 1, NULL) == NULL,
+              "one vertex more than the segment holds is refused");
+        check(ps3gl_vring_alloc(-1, NULL) == NULL && ps3gl_vring_alloc(0, NULL) == NULL,
+              "a negative or zero count is refused");
+        check(ps3gl_vring_alloc(4, NULL) != NULL, "an in-range allocation still succeeds");
+        check(ps3gl.vring.head > 0, "the segment holds data before the huge-count draw");
+
+        /* glDrawElements at the wrap threshold: the count is clamped to the
+         * segment at the API boundary, that clamped batch cannot fit next to the
+         * data already reserved, so no index is ever read from the buffer. */
+        drops = ps3gl.vring.drops;
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glVertexPointer(2, GL_FLOAT, 8, idx);
+        glDrawElements(GL_TRIANGLES, 119304648, GL_UNSIGNED_SHORT, idx);
+        check(ps3gl_stats()->array_draws == draws, "a 120M-vertex draw emitted no batch");
+        check(ps3gl.vring.drops == drops + 1, "a 120M-vertex draw was dropped at the ring");
+
+        /* --- c) hostile index buffers --- */
+        {
+            static const float tri[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };   /* 4 vertices */
+            unsigned short bad[6] = { 0, 1, 2, 0, 2, 9999 };
+            unsigned short good[6] = { 0, 1, 2, 0, 2, 3 };
+            uint32_t huge[3];
+            uint32_t over[3];
+
+            glVertexPointer(2, GL_FLOAT, 8, tri);
+            check(ps3gl.va_vertex.count == 0, "glVertexPointer clears the declared count");
+            ps3gl_set_vertex_count(4);
+            check(ps3gl.va_vertex.count == 4, "ps3gl_set_vertex_count declares 4 vertices");
+
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, bad);
+            check(ps3gl_stats()->array_draws == draws,
+                  "index 9999 into a 4-vertex array emitted no batch");
+
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, good);
+            check(ps3gl_stats()->array_draws == draws + 1,
+                  "an in-range index buffer still draws");
+
+            ps3gl_set_vertex_count(2);
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, good);
+            check(ps3gl_stats()->array_draws == draws + 1,
+                  "shrinking the declared count rejects an index that used to pass");
+
+            /* 0x80000000 arrives as a negative int: the old cast made it a huge
+             * positive offset instead of a negative one, either way it is wild. */
+            ps3gl_set_vertex_count(4);
+            huge[0] = 0; huge[1] = 1; huge[2] = 0x80000000u;
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, huge);
+            check(ps3gl_stats()->array_draws == draws + 1,
+                  "a 0x80000000 32-bit index is refused");
+
+            /* With no declaration at all, the fallback ceiling still rejects an
+             * index that no client array in AC could have. */
+            glVertexPointer(2, GL_FLOAT, 8, tri);
+            over[0] = 0; over[1] = 1; over[2] = 70000u;
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, over);
+            check(ps3gl_stats()->array_draws == draws + 1,
+                  "PS3GL_MAX_ARRAY_VERTS bounds an undeclared array");
+
+            /* The non-indexed path: a wild base vertex is refused too. */
+            glDrawArrays(GL_TRIANGLES, 0x40000000, 3);
+            check(ps3gl_stats()->array_draws == draws + 1,
+                  "glDrawArrays with an absurd first vertex is refused");
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            check(ps3gl_stats()->array_draws == draws + 2,
+                  "glDrawArrays still draws inside the array");
+
+            /* A display list snapshots the declared count with the pointer. */
+            glVertexPointer(2, GL_FLOAT, 8, tri);
+            ps3gl_set_vertex_count(4);
+            list = glGenLists(1);
+            glNewList(list, GL_COMPILE);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, bad);
+            glEndList();
+            check(ps3gl.lists[list - 1].ncmds == 1 &&
+                  ps3gl.lists[list - 1].cmds[0].va_vertex.count == 4,
+                  "a display list records the declared vertex count");
+            {
+                unsigned int before = ps3gl_stats()->array_draws;
+                glCallList(list);
+                check(ps3gl_stats()->array_draws == before,
+                      "replaying it still rejects the hostile index");
+            }
+            glDeleteLists(list, 1);
+        }
+
+        glDisableClientState(GL_VERTEX_ARRAY);
     }
 
     /* ------------------------------------------------------------ */

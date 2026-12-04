@@ -15,8 +15,15 @@ INC=$PS3DEV/ppu/include
 LIB=$PS3DEV/ppu/lib
 CC="$PS3DEV/ppu/bin/ppu-gcc -I$INC -I$INC/simdmath"
 NM=$PS3DEV/ppu/bin/ppu-nm
-TMP=${TMPDIR:-/tmp}/enet-ps3-compat-check.$$.c
-OBJ=${TMP%.c}.o
+# Scratch space: mktemp makes an unpredictable, mode-0700 directory, so no other local user can
+# pre-create the probe/object paths as symlinks (the old ${TMPDIR}/...$$.c name was guessable).
+PROBEDIR=$(mktemp -d "${TMPDIR:-/tmp}/enet-ps3-compat-check.XXXXXX") || {
+    echo "cannot create a scratch directory under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
+trap 'rm -rf "$PROBEDIR"' EXIT HUP INT TERM
+TMP=$PROBEDIR/probe.c
+OBJ=$PROBEDIR/probe.o
 
 echo "=== PSL1GHT header layout ($INC) ==="
 for h in arpa/inet.h netinet/in.h net/socket.h net/net.h net/netctl.h netdb.h net/select.h sys/socket.h sys/select.h sys/ioctl.h; do
@@ -67,4 +74,4 @@ for sym in netCtlInit netCtlGetInfo netCtlTerm; do
     fi
 done
 
-rm -f "$TMP" "$OBJ" "${OBJ%.o}"
+# the scratch directory (probe.c, probe.o) is removed by the EXIT trap above

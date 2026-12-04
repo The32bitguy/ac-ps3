@@ -780,6 +780,16 @@ bool acps3_platform_init(void)
     if(acps3_ready) return true;
     if(acps3_shutting_down) return false;
 
+    /* Unbuffered stdio, before anything can print or fault.  PSL1GHT's newlib
+       makes stdout block-buffered whenever it is not a tty, and the console has
+       no tty: on a clean sysProcessExit() newlib flushes and TTY.log shows
+       everything, but a guest VM access violation never returns, so the whole
+       boot trace would be lost (docs/rpcs3-testing.md, W3-A §3.5 -- that is
+       why ac_server.self's TTY.log was empty for a whole wave).  Both streams,
+       because the engine logs to printf and the platform layer to stderr. */
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
     acps3_log_init(true);
     acps3_log("ACPS3: platform init on %s, build " __DATE__ " " __TIME__, acps3_platform_name());
 

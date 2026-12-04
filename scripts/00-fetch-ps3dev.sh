@@ -40,28 +40,48 @@ clone_repo() { # url dir pin
     echo "  [clone] $url -> $dir" | tee -a "$LOG"
     GIT_TERMINAL_PROMPT=0 git clone -q "$url" "$SRC_DIR/$dir" 2>&1 | tee -a "$LOG"
     if [ ! -d "$SRC_DIR/$dir/.git" ]; then
-      echo "  [skip] $dir could not be cloned (see message above)" | tee -a "$LOG"
-      return 0
+      # fail closed: a repository we could not obtain can never be built, and the caller must not
+      # mistake an empty checkout for success (it used to `return 0` here)
+      echo "  [FAIL] $dir could not be cloned - refusing to continue" | tee -a "$LOG"
+      return 1
     fi
   fi
   (
-    cd "$SRC_DIR/$dir" || exit 0
-    if [ -n "$pin" ] && git rev-parse --verify -q "$pin" >/dev/null 2>&1; then
-      git checkout -q "$pin"
-    elif [ -n "$pin" ]; then
-      git fetch -q origin 2>/dev/null
-      git checkout -q "$pin" 2>/dev/null || echo "  [warn] pin $pin not found in $dir, keeping default branch" | tee -a "$LOG"
+    cd "$SRC_DIR/$dir" || exit 1
+    if [ -n "$pin" ]; then
+      if ! git rev-parse --verify -q "$pin" >/dev/null 2>&1; then
+        echo "  [fetch] $dir: pin not in the local clone, fetching origin" | tee -a "$LOG"
+        git fetch -q origin 2>/dev/null || true
+      fi
+      # fail closed: the pinned commit has to be checked out, verified, and it has to be HEAD.
+      # Keeping the default branch on a missing pin would build unverified upstream code.
+      if ! git checkout -q "$pin" 2>/dev/null; then
+        echo "  [FAIL] $dir: pinned commit $pin is unavailable (force-push or upstream change?) - refusing to build an unpinned tree" | tee -a "$LOG"
+        exit 1
+      fi
+      local head
+      head=$(git rev-parse HEAD)
+      if [ "$head" != "$pin" ]; then
+        echo "  [FAIL] $dir: HEAD $head != pin $pin - refusing to continue" | tee -a "$LOG"
+        exit 1
+      fi
+      echo "  [pin-ok] $dir at $pin" | tee -a "$LOG"
+    else
+      echo "  [warn] $dir has no pin (documentation-only repo); recording its HEAD" | tee -a "$LOG"
     fi
     printf '%-18s %s  %s  %s\n' "$dir" "$(git rev-parse HEAD)" \
       "$(git log -1 --format=%cs)" "$(git rev-parse --abbrev-ref HEAD)" | tee -a "$LOG"
-  )
+  ) || return 1
+  return 0
 }
 
-clone_repo https://github.com/ps3dev/ps3dev.git           ps3dev           ""
-clone_repo https://github.com/ps3dev/ps3toolchain.git     ps3toolchain     "$PIN_PS3TOOLCHAIN"
-clone_repo https://github.com/ps3dev/psl1ght.git          psl1ght          "$PIN_PSL1GHT"
-clone_repo https://github.com/ps3dev/ps3libraries.git     ps3libraries     "$PIN_PS3LIBRARIES"
-clone_repo https://github.com/ps3dev/ps3dev.github.io.git ps3dev.github.io ""
+# Every repo we need a verified pin for. A failure in any of them aborts the script (see the end).
+FAILED=0
+clone_repo https://github.com/ps3dev/ps3dev.git           ps3dev           "" || FAILED=1
+clone_repo https://github.com/ps3dev/ps3toolchain.git     ps3toolchain     "$PIN_PS3TOOLCHAIN" || FAILED=1
+clone_repo https://github.com/ps3dev/psl1ght.git          psl1ght          "$PIN_PSL1GHT" || FAILED=1
+clone_repo https://github.com/ps3dev/ps3libraries.git     ps3libraries     "$PIN_PS3LIBRARIES" || FAILED=1
+clone_repo https://github.com/ps3dev/ps3dev.github.io.git ps3dev.github.io "" || FAILED=1
 
 echo | tee -a "$LOG"
 echo "--- ps3dev meta repo build.txt (authoritative pin list of a release) ---" | tee -a "$LOG"
@@ -83,3 +103,13 @@ echo | tee -a "$LOG"
 } > "$SRC_DIR/COMMITS.txt"
 echo "--- $SRC_DIR/COMMITS.txt ---" | tee -a "$LOG"
 cat "$SRC_DIR/COMMITS.txt" | tee -a "$LOG"
+
+if [ "$FAILED" -ne 0 ]; then
+  echo | tee -a "$LOG"
+  echo "=== FAILED: at least one pinned ps3dev source is missing or unverified ===" | tee -a "$LOG"
+  echo "    scripts/03-build-toolchain-from-source.sh reads $SRC_DIR/COMMITS.txt and will" | tee -a "$LOG"
+  echo "    refuse to build from an unverified tree. See $LOG." | tee -a "$LOG"
+  exit 1
+fi
+echo | tee -a "$LOG"
+echo "=== all pinned sources present and verified at their pins ===" | tee -a "$LOG"

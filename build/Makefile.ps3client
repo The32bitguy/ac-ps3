@@ -112,10 +112,27 @@ elf: $(CLIENT_ELF)
 
 # make_self signs for CFW/HEN (CEX); fself needs no keys at all.  Both are
 # produced because some file managers only accept the fake-signed one.
-self: $(CLIENT_ELF)
-	$(MAKE_SELF) $(CLIENT_ELF) $(CLIENT_SELF)
-	$(FSELF)     $(CLIENT_ELF) $(OUT_DIR)/ac_client.fake.self
-	@ls -l $(CLIENT_ELF) $(CLIENT_SELF) $(OUT_DIR)/ac_client.fake.self
+#
+# sprxlinker runs first and is *mandatory* (W4-A, docs/rpcs3-testing.md §3.6):
+# it fills the `num_func` field (offset 0x06, be16) of every .lib.stub entry.
+# ppu-ld leaves that field zero and both loaders (lv2 on hardware, ppu_loader
+# in RPCS3) then import *zero* functions from the listed modules, so every
+# PSL1GHT .sceStub.text trampoline keeps loading its own .data.sceFStub slot --
+# which still points back at the trampoline -- and the "indirect call" jumps to
+# a first instruction word (`mflr r0` = 0x7c0802a6) with TOC = 0xf8010010:
+#   VM: Access violation executing location 0x7c0802a4
+# PSL1GHT's own ppu_rules run strip + sprxlinker + make_self for that reason.
+# It edits in place, so it works on a copy and $(CLIENT_ELF) stays pristine for
+# addr2line / `make check`.
+self: $(CLIENT_SPRX_ELF)
+	$(MAKE_SELF) $(CLIENT_SPRX_ELF) $(CLIENT_SELF)
+	$(FSELF)     $(CLIENT_SPRX_ELF) $(OUT_DIR)/ac_client.fake.self
+	@ls -l $(CLIENT_ELF) $(CLIENT_SPRX_ELF) $(CLIENT_SELF) $(OUT_DIR)/ac_client.fake.self
+
+$(CLIENT_SPRX_ELF): $(CLIENT_ELF)
+	cp -f $(CLIENT_ELF) $(CLIENT_SPRX_ELF)
+	$(SPRX) $(CLIENT_SPRX_ELF)
+	@echo "sprxlinked $(CLIENT_SPRX_ELF)"
 
 # ---------------------------------------------------------------------------
 # verification (docs/build-ps3.md §7.2): a valid LV2 PPU binary has

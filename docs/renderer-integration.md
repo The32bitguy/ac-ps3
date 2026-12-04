@@ -683,3 +683,236 @@ In order of likelihood, from the checks this port can make without a GPU:
 | O4 | First frame on RPCS3/hardware (§8) | wave 3 (W2-C harness or a human) |
 | O5 | Input: `main.cpp` still drives SDL2 events/keyboard for the host; the PS3 pad/kb path is W2-E's module, to be wired in wave 3 | W2-E |
 | O6 | `ACWP`/`glGenerateMipmap`-style shortcuts: AC never calls them, but `texture.cpp`'s `GL_TEXTURE_MAX_ANISOTROPY_EXT` probe relies on ps3gl *not* advertising the extension — keep it that way until the RSX filter path is revisited | future |
+
+---
+
+## 10. Frame dump / screenshots (wave 4)
+
+Owner: W4-D (wave 4). Files added: `src/ps3shot.h`, `src/ps3shot.c`,
+`tools/tests/shot_test.c`, `tools/tests/shot_test.sh`, `scripts/rpcs3-shot.sh`,
+and this section. **Nothing existing was edited** -- the call sites are wave 5's
+(`src/main.cpp` frame loop, `src/console.cpp` command table,
+`build/config-client.mk` sources list).
+
+### 10.1 Why the client has to dump the frame itself
+
+`RPCS3 --no-gui` (the launch the harness uses headless, `docs/rpcs3-testing.md`
+§1) has no window, so there is no emulator screenshot to take and no key to
+press. A run can prove a client *booted* but not that it *rendered*.
+`glReadPixels()` cannot answer that either -- it is part of the pipeline under
+test. So the client reads the same colour buffer `glReadPixels()` reads and
+writes a PNG of it from inside the guest. The first question the first boot
+asks -- "black screen, or a frame?" -- then has a file for an answer instead of
+a TTY guess.
+
+### 10.2 API (`src/ps3shot.h`)
+
+| Function | What it does |
+|---|---|
+| `ps3shot_capture(const char *path)` | whole pipeline: source -> RGB24 -> PNG -> file. `path` is an *engine* path, resolved with `acps3_resolve_path()` on the console |
+| `ps3shot_capture_numbered(dir, index)` | `"<dir>/ps3shot_<index>.png"`; `dir` NULL/`""` means `PS3SHOT_DEFAULT_DIR` (`"screenshots"`). The entry point wave 5 calls N times |
+| `ps3shot_png_bound(w, h)` | worst-case PNG size, 0 for an invalid geometry; `capture()` allocates against it |
+| `ps3shot_argb_to_rgb(rgb, argb, pitch, w, h)` | A8R8G8B8 -> RGB24, row 0 at the top, alpha dropped |
+| `ps3shot_rgb_to_png(dst, dstcap, rgb, w, h)` | the encoder; returns bytes written or a negative code |
+| `ps3shot_set_source(argb, pitch, w, h)`, `ps3shot_clear_source()`, `ps3shot_has_source()` | inject a caller-supplied A8R8G8B8 surface instead of the live RSX buffer -- how the host test drives the pipeline, and how a caller can dump a frame it has already read back |
+| `ps3shot_strerror(err)` | one-line reason for the log |
+
+Result codes are all negative and distinct: `PS3SHOT_EARG` (bad argument),
+`PS3SHOT_ENOSRC` (no colour buffer: video layer down, before the first present,
+or a host-null build with no injected source), `PS3SHOT_ECOMP` (zlib),
+`PS3SHOT_ENOMEM`, `PS3SHOT_ENOSPC` (caller buffer too small), `PS3SHOT_EIO`
+(open/write/close), `PS3SHOT_EBADSRC` (pitch < width*4).
+
+### 10.3 The pipeline, stage by stage (`src/ps3shot.c`)
+
+| Stage | Where | Notes |
+|---|---|---|
+| readback | `ps3shot_resolve_source()` `:302` | `PS3_RSX_GetColorBuffer(&pitch,&w,&h)`, the *same* accessor `ps3gl_glapi.c:glReadPixels()` and `glCopyTexSubImage2D()` use (§1 row 8). NULL, pitch 0 or a 0 dimension is `PS3SHOT_ENOSRC`, so "called before the first present" is a clean error, not a crash |
+| conversion | `ps3shot_argb_to_rgb()` `:232` | `R = px>>16`, `G = px>>8`, `B = px`, exactly the shifts at `src/ps3gl/ps3gl_glapi.c:93-95`. One deliberate difference: **no Y flip** -- the RSX buffer already has row 0 at the top and so does a PNG, while `glReadPixels()` flips because GL wants row 0 at the bottom |
+| encode | `ps3shot_rgb_to_png()` `:157` | §10.4 |
+| write | `ps3shot_write_file()` `:360` (console) / `:399` (host-null) | console: `acps3_resolve_path()` then `sysFsOpen(SYS_O_WRONLY\|SYS_O_CREAT\|SYS_O_TRUNC)`, a `sysFsWrite` loop, `sysFsClose`; the parent directory is created with `sysFsMkdir` (`ps3shot_mkdir_parent()` `:345`). Host build: plain `fopen("wb")` to the path as given |
+
+Details that cost someone an afternoon if lost:
+
+* PSL1GHT declares the file syscalls in **`<lv2/sysfs.h>`** (there is no
+  `<sys/fs.h>` in `/opt/ps3dev/ppu/include/sys/`), the flags are `SYS_O_*` (not
+  newlib's `O_*`), and `sysFsOpen()` takes **five** arguments:
+  `sysFsOpen(path, oflags, &fd, NULL, 0)`. Checked against the SDK header in the
+  ps3dev distro -- the same header `src/ps3platform.cpp` still needs (§9 O1).
+* `src/ps3platform.h` is a C++ header (it uses `bool` without `<stdbool.h>`) and
+  `ACPS3_PATH_WRAP` would rewrite `fopen()` inside our file, so `ps3shot.c`
+  declares the one function it needs (`acps3_resolve_path`) with the header's
+  exact prototype instead of including it.
+* Memory: a 720p dump needs 2.8 MB (RGB) + 2.8 MB (PNG bound); 1080p needs
+  6.2 MB + 6.2 MB. Both are `malloc`ed per capture and freed before returning,
+  and the encoder compresses straight into the output buffer, so there is no
+  third copy.
+* Cost: the dump runs on the trigger frame only, not per frame; zlib level 6.
+
+### 10.4 The PNG encoder
+
+An 8-bit truecolour PNG is four chunks around one zlib stream, so this is about
+sixty lines instead of a libpng dependency (`-lpng` is in `PORTLIBS_ORDER`, but a
+library we cannot run on a PS3 here is exactly what we could not verify):
+
+| Chunk | Content |
+|---|---|
+| signature | `89 50 4E 47 0D 0A 1A 0A` |
+| `IHDR` | width, height (big-endian), bit depth 8, colour type 2 (RGB), compression 0, filter method 0, interlace 0 |
+| `IDAT` | one zlib stream (`compress2()`, level `PS3SHOT_ZLEVEL` = 6) over the raw image: **every scanline prefixed with filter byte 0 ("None")**, then `width*3` verbatim bytes |
+| `IEND` | empty |
+
+Every chunk CRC is `crc32()` over *type + data* (not the length), written
+big-endian; `ps3shot_put_be32()` `:101` writes those fields byte by byte, so the
+little-endian host build emits the same bytes the big-endian PPU does. zlib comes
+from portlibs (`-lz`, `build/config-client.mk:164`) and `crc32()`/`compress2()`
+are the only two entry points used.
+
+Filter 0 on every row is deliberate: a per-row filter heuristic would shrink a
+real frame by perhaps 10-20%, and the dump is a debug artefact. The test asserts
+the filter bytes *are* 0, so a future encoder change becomes a test change rather
+than a silent format drift.
+
+### 10.5 Where the files land: the RPCS3 HDD mapping
+
+RPCS3 maps the guest's `/dev_hdd0` tree onto a **plain host directory**,
+`<RPCS3 install>/dev_hdd0` (default install `%USERPROFILE%\Downloads\rspc3`) --
+there is no image file to mount. `ps3shot` writes with guest paths, so:
+
+| guest (what the client passes / sees) | host (where the PNG really is) |
+|---|---|
+| `screenshots/ps3shot_1.png` (engine-relative) | resolved first, see below |
+| `<AC root>/screenshots/ps3shot_1.png` after `acps3_resolve_path()` | resolved first, see below |
+| `/dev_hdd0/game/ACPS30001/USRDIR/screenshots/ps3shot_1.png` | `%USERPROFILE%\Downloads\rspc3\dev_hdd0\game\ACPS30001\USRDIR\screenshots\ps3shot_1.png` |
+
+`<AC root>` is whatever `acps3_root()` picked at boot: `ACPS3_DEFAULT_ROOT` =
+`/dev_hdd0/game/ACPS300001/USRDIR` first, then `/app_home` (the running app's own
+USRDIR). That is why `scripts/rpcs3-shot.sh` searches *every*
+`<RPCS3>/dev_hdd0/game/*/USRDIR/screenshots` and `<RPCS3>/dev_hdd0/screenshots`
+instead of guessing one title id, and prints what it searched when it finds
+nothing.
+
+### 10.6 Trigger contract (wave 5) and `scripts/rpcs3-shot.sh`
+
+```text
+scripts/rpcs3-shot.sh [target] [frames] [timeout_sec] [outdir]
+scripts/rpcs3-shot.sh --mapping | --dry-run [...] | --collect-only [...]
+```
+
+The script boots the target through `scripts/rpcs3-run.sh` (the one launch path
+that works, `docs/rpcs3-testing.md` §1), sets the trigger, then copies the PNGs
+out of the emulated HDD into `build-ps3-logs/rpcs3-runs/w4d-shots/`, checking
+each file's PNG signature and skipping files older than the run. `--collect-only`
+re-collects without launching; `--dry-run` prints the resolved target, cfg file
+and search roots; `--mapping` prints the §10.5 table.
+
+Three triggers, all ending in `ps3shot_capture_numbered()`:
+
+1. **`ps3shot.cfg` in the AC root, read once at boot** -- what the script writes,
+   and the reliable one. An environment variable set in this shell does *not*
+   reach the guest: the harness starts `rpcs3.exe` through a `.lnk` opened by
+   `explorer.exe` (the only launch that gets past the `vcruntime140.dll` modal,
+   `docs/rpcs3-testing.md` §2), so the emulator inherits *explorer's*
+   environment. Format (blank lines and `#` comments ignored, every key
+   optional):
+
+   ```text
+   frames 3          # capture N frames after the first map has loaded (0 = off)
+   every  1          # ...one in every N rendered frames
+   dir    screenshots
+   ```
+
+2. **`ACPS3_SHOT_FRAMES=N` / `ACPS3_SHOT_DIR`** in the environment -- for
+   launches that really inherit it (hardware, or `RPCS3_DIRECT=1`). Overrides
+   `frames`.
+
+3. **`/ps3shot` cubescript command** for interactive use: `/ps3shot` dumps the
+   current frame, `/ps3shot 5` the next five.
+
+Wave-5 wiring, three edits and no new logic: add `ps3shot` to `PS3VIDEO_SRCS` in
+`build/config-client.mk`; read `ps3shot.cfg` once after the platform init in
+`src/main.cpp` and, after the first `ps3video_present()` that follows a map load,
+call `ps3shot_capture_numbered(dir, n)` from the main loop for the configured
+count (and again whenever the `/ps3shot` command raises a request); register
+`/ps3shot` beside the other client commands in `src/console.cpp`. Calling it
+there means the RSX buffer it reads is the frame just presented, not a
+half-drawn one (§10.8 S3).
+
+### 10.7 Verification (host, no PS3 needed)
+
+`sh tools/tests/shot_test.sh` compiles `src/ps3shot.c` with
+`-DPS3SHOT_HOST_NULL`, links `tools/tests/shot_test.c` against zlib, runs it, then
+re-decodes the produced files with two decoders nobody here wrote (python3
+`zlib`, then ffmpeg). `shot_test.c` carries its **own** PNG decoder (chunk walk,
+CRC per chunk, `uncompress()`, filter reconstruction 0-4), so the round trip is
+encode -> independent decode -> pixel compare, never encode -> ourselves:
+
+```text
+1. ps3shot_png_bound()
+  [PASS] bound >= encoded size, and >= the raw scanline length, for every size
+          1x1    bound      74 bytes (raw       4)
+          3x2    bound      90 bytes (raw      20)
+         64x48   bound    9336 bytes (raw    9264)
+        641x479  bound  921946 bytes (raw  921596)
+       1280x720  bound 2766433 bytes (raw 2765520)
+       1920x1080 bound 6223848 bytes (raw 6221880)
+2. full pipeline: A8R8G8B8 frame -> ps3shot_capture() -> PNG file
+  [PASS] ps3shot_capture() returns PS3SHOT_OK
+  [PASS] exactly one IDAT
+  [PASS] every scanline uses filter type 0
+  [PASS] PNG signature (first 8 bytes)
+  [PASS] IEND is the last chunk, with the standard CRC
+  [PASS] decoded pixels are identical to the expected RGB
+       pipe_64x48.png: 64x48, 6801 bytes, 3 chunk(s)
+3. odd geometries through ps3shot_rgb_to_png()
+       1x1 -> 69 bytes          [PASS] pixels survive the round trip byte for byte
+       3x2 -> 85 bytes          [PASS] ...
+       641x479 -> 921944 bytes  [PASS] ...
+4. ps3shot_capture_numbered() -- the entry point wave 5 calls
+  [PASS] ps3shot_capture_numbered(dir, 7) returns PS3SHOT_OK
+       numbered/ps3shot_7.png: 32x16, 862 bytes
+5. failure paths
+  [PASS] capture(NULL) -> EARG; capture_numbered() with no source -> ENOSRC
+  [PASS] rgb_to_png() with a too small buffer -> ENOSPC
+  [PASS] argb_to_rgb() with pitch < width*4 -> EBADSRC
+  [PASS] capture() into a missing directory -> EIO (host build)
+
+47 checks, 0 failures
+ALL TESTS PASSED
+
+== python3 cross-check of the produced PNGs (independent decoder)
+   [PASS] pipe_64x48.png 64x48 3 chunk(s) crc a7e98bac
+   [PASS] ps3shot_7.png 32x16 3 chunk(s) crc 23c60e60
+   2 file(s) re-decoded with python3 zlib, 0 mismatch(es)
+
+== ffprobe cross-check (third-party decoder)
+codec_name=png / width=64 / height=48 / pix_fmt=rgb24
+   ffmpeg decoded 9216 bytes of rgb24 (want 9216 = 64*48*3)
+
+== PS3 branch syntax check (stub PSL1GHT headers)
+   src/ps3shot.c          ok (-DPS3, cellFs + PS3_RSX_GetColorBuffer path)
+```
+
+The PS3 branch is `-fsyntax-only`-checked with `-DPS3` against a stub
+`ppu-types.h` plus `lv2/sysfs.h` carrying the SDK's real signatures (the
+`tools/tests/ps3stub-audio` pattern, §5.2). Those stubs are generated by
+`shot_test.sh` into `build/out/shot-test/ps3stub/`, so no stub directory had to
+be added to the tree.
+
+The script's own paths were exercised without an emulator:
+`scripts/rpcs3-shot.sh --mapping`, `--dry-run` (resolved target, cfg file and
+search roots, nothing launched) and `--collect-only` against a fake
+`dev_hdd0/game/ACPS30001/USRDIR/screenshots`, which collected the valid PNG and
+rejected a text file renamed to `.png` (`NOT A PNG (signature 6e6f74206120706e)`).
+No frame has been dumped from a running client yet: that needs a client that
+renders a frame (§8) plus the wave-5 call site.
+
+### 10.8 Open items
+
+| # | Item | Owner |
+|---|---|---|
+| S1 | `ps3shot.cfg` reading, the frame-count state machine and the `/ps3shot` command are **not implemented** -- `ps3shot_capture()` has no caller in the client yet | wave 5 |
+| S2 | `PS3_RSX_GetColorBuffer()` semantics on hardware are unverified (§9 R1/R2): if it returns a display buffer rather than the one being drawn, a dump can be a frame late or show the previous flip. Cheap check once frames appear: dump two consecutive frames of a moving view and diff them | wave 5 / first boot |
+| S3 | `ps3shot` does not synchronise the RSX itself -- `glReadPixels()` calls `ps3gl_flush_imm()` + `ps3gl_wait_idle()` first. A dump taken mid-frame could tear, so call it right after `ps3video_present()`; if wave 5 needs it elsewhere, do the same wait there | wave 5 |
+| S4 | Nothing throttles a large `frames N` on a full HDD: a 1080p PNG is 1-3 MB, so 60 frames is ~100 MB. `sysFsWrite` short writes are handled, the budget is not | future |
+| S5 | No downscaling or JPEG: `jpegenc.h` exists for AC's own screenshots, but PNG is lossless and exact pixels are the point of a frame dump | future |

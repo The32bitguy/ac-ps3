@@ -891,6 +891,70 @@ inline void putlil16(uchar *p, ushort n) { p[0] = uchar(n); p[1] = uchar(n>>8); 
 inline void putlil32(uchar *p, uint n) { p[0] = uchar(n); p[1] = uchar(n>>8); p[2] = uchar(n>>16); p[3] = uchar(n>>24); }
 inline void putlil64(uchar *p, uint64_t n) { putlil32(p, (uint)n); putlil32(p+4, (uint)(n>>32)); }
 
+////////////////////////////////////////////////////////////////////////////////////////////////
+// untrusted-input hardening helpers (wave-4 security fixes, see docs/security-hardening.md)
+//
+// Everything below is fed by data an attacker chooses: a map/demo name out of a server packet, a
+// record count or link index out of a waypoint file, a run-length block out of a client-uploaded
+// map, a line off the master-server TCP socket.  Each helper is the one place that decides what
+// such data may look like, and each is inline so that tools/tests/security_test.cpp can exercise
+// the very same code as the parsers without linking the engine.
+////////////////////////////////////////////////////////////////////////////////////////////////
+
+// A server-supplied name that becomes the last component of a local file path (a .wpt/.dmo stem).
+// Rejects empty names, control characters, path separators and drive/UNC prefixes (so the result
+// can only be a plain file in the directory it gets concatenated with), the ".." sequence, and
+// anything that does not fit a maxlen-byte buffer (terminator included).
+inline bool safeplainfilename(const char *name, size_t maxlen)
+{
+    if(!name) return false;
+    size_t len = 0;
+    for(; name[len]; ++len)
+    {
+        uchar c = uchar(name[len]);
+        if(len + 1 >= maxlen) return false;                  // no room for the terminator
+        if(c < 0x20 || c == 0x7f) return false;              // control characters
+        if(c == '/' || c == '\\' || c == ':') return false;   // separators, drive letters
+        if(c == '.' && name[len + 1] == '.') return false;    // ".." (conservatively: any "..")
+    }
+    return len > 0;
+}
+
+// A record/element count read out of an untrusted file header is only usable when it names at
+// most capacity entries of the fixed array it is used to index.
+inline bool recordcountfits(int count, int capacity)
+{
+    return count >= 0 && count <= capacity;
+}
+
+// Expand one run-length block of the map geometry stream: copy `run` records of `cubesize` bytes
+// from src to dst, never past end.  Returns dst after the run, or NULL when the run does not fit -
+// the caller must then abort the load instead of writing outside its layout buffer.
+inline uchar *rlerunextend(uchar *dst, const uchar *src, int run, uchar *end, int cubesize)
+{
+    if(run < 0 || cubesize <= 0 || !dst || !src || !end || dst > end) return NULL;
+    if(size_t(end - dst) / size_t(cubesize) < size_t(run)) return NULL;
+    for(int i = 0; i < run; i++, dst += cubesize) memcpy(dst, src, size_t(cubesize));
+    return dst;
+}
+
+// Copy the first whitespace-delimited token of line into out, truncated to outsize-1 characters,
+// and return true; false when the line holds no token at all.  Replaces un-width-limited
+// sscanf("%s") on the master-server command stream.
+inline bool firsttoken(const char *line, char *out, size_t outsize)
+{
+    if(!line || !out || outsize < 2) return false;
+    while(*line == ' ' || *line == '\t' || *line == '\r') ++line;
+    size_t len = 0;
+    while(*line && *line != ' ' && *line != '\t' && *line != '\r' && *line != '\n')
+    {
+        if(len + 1 < outsize) out[len++] = *line;
+        ++line;
+    }
+    out[len] = '\0';
+    return len > 0;
+}
+
 /* workaround for some C platforms that have these two functions as macros - not used anywhere */
 #ifdef getchar
 #undef getchar

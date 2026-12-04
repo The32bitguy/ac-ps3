@@ -1218,6 +1218,15 @@ void setupdemoplayback()
     demoheader hdr;
     string msg;
     msg[0] = '\0';
+    // security: sg->smapname is a client-chosen demo name that reached us through a passed SA_MAP
+    // vote.  FTXT__DEMONAME keeps '.' and '/', and path() only normalises interior "/x/.." parts, so
+    // a vote for "../../x" used to make the server open a file outside demos/ (and echo the path
+    // back).  A demo name is a plain file stem; anything else is refused here as well.
+    if(!safeplainfilename(sg->smapname, sizeof(sg->smapname) - 16))
+    {
+        sendservmsg("\f3cannot play demo: illegal demo name");
+        return;
+    }
     defformatstring(file)("demos/%s.dmo", sg->smapname);
     path(file);
     demoplayback = opengzfile(file, "rb");
@@ -4033,7 +4042,10 @@ void process(ENetPacket *packet, int sender, int chan)
                         getstring(text, p);
                         int mode = getint(p), time = getint(p);
                         vi->gonext = text[0]=='+' && text[1]=='1';
-                        if(m_isdemo(mode)) filtertext(text, text, FTXT__DEMONAME);
+                        // security: strip any directory part of a demo name before it is stored for
+                        // setupdemoplayback() (FTXT__DEMONAME allows '/', so "../../x" survived the
+                        // filter and path() keeps leading ".." segments)
+                        if(m_isdemo(mode)) filtertext(text, behindpath(text), FTXT__DEMONAME);
                         else filtertext(text, behindpath(text), FTXT__MAPNAME);
                         if(time <= 0) time = -1;
                         time = min(time, 60);
@@ -4871,7 +4883,10 @@ void processmasterinput(const char *cmd, int cmdlen, const char *args)
 {
     string val;
     if(!strncmp(cmd, "cleargbans", cmdlen)) cleargbans();
-    else if(sscanf(cmd, "addgban %s", val) == 1) addgban(val);
+    // security: 'args' is the rest of a line off the master-server TCP socket, which is neither
+    // authenticated nor length limited (masterin is a 4 KB buffer), so copy its first token into
+    // val[] with a bound instead of the unbounded sscanf("%s") that used to smash the stack.
+    else if(cmdlen == 8 && !strncmp(cmd, "addgban", 8) && firsttoken(args, val, sizeof(val))) addgban(val);
 }
 
 void quitproc(int param)

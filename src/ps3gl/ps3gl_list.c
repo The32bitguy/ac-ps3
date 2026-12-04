@@ -176,6 +176,7 @@ void ps3gl_record_draw(GLenum mode, GLsizei count, GLenum type,
 
     if (!ps3gl_ptr || !ps3gl.list.compiling) return;
     if (ps3gl.list.cur_list < 0) return;
+    if (count <= 0 || count > (GLsizei)PS3GL_MAX_BATCH_VERTS) return;
 
     l = &ps3gl.lists[ps3gl.list.cur_list % PS3GL_MAX_LISTS];
     if (!l->valid) return;
@@ -209,7 +210,11 @@ void ps3gl_record_draw(GLenum mode, GLsizei count, GLenum type,
     c->tmu_enable_bits = ps3gl.client_state;
 
     if (indices) {
-        idx_bytes = (type == GL_UNSIGNED_INT) ? 4 : 2;
+        /* Copy exactly as many bytes per index as the caller's buffer holds: the
+         * old 2-or-4 choice over-read a GL_UNSIGNED_BYTE buffer by one byte per
+         * index, and `count` is already bounded by the draw path. */
+        idx_bytes = (type == GL_UNSIGNED_INT) ? 4
+                  : (type == GL_UNSIGNED_SHORT) ? 2 : 1;
         c->indices = (uint16_t *)malloc((size_t)count * (size_t)idx_bytes);
         if (!c->indices) {
             ps3gl.list.overflowed = 1;

@@ -729,3 +729,172 @@ output goes to the git-ignored `tools/tests/bin/`).
 6. `watersubdiv` tuning if R2 is visible before the `q`-attribute VP exists.
 7. Optional: index-buffer path for `vertmodel` (R7); `glPolygonMode(GL_LINE)`
    for the editor.
+
+---
+
+## 12. Security fixes (wave 4)
+
+Source: the Sunfire review of waves 1+2
+(`.sunfire/runs/20261204-183634-106a89/report.md`, findings 1, 2 and 5). All three
+were in this subsystem's own code, all three turn data the game downloads from a
+server (map geometry, `.md2`/`.md3` models, package images) into out-of-bounds
+memory access on the PPU, and all three are fixed here with a regression test each.
+
+The threat model is worth stating, because it is what makes these worse than the
+same bugs would be in a desktop GL driver: this shim implements GL **on the CPU**.
+A driver hands an index buffer to the GPU, which discards out-of-range vertices;
+`ps3gl_expand_client_arrays()` dereferences them itself. Likewise a driver's
+texture upload writes into a GPU-side allocation the CPU never addresses again,
+while `convert_level()` writes RSX memory the PPU addresses directly.
+
+### 12.1 HIGH — mip-chain under-allocation in `glTexImage2D` (`ps3gl_textures.c`)
+
+- **Bug:** the block for a whole mip chain was sized with `total_size()`, which
+  summed `level_size(w >> i, h >> i)` with **unclamped** shifts, while the
+  per-level write offset used dimensions **clamped to 1** (`if (lw < 1) lw = 1`)
+  and `texture.cpp:139-140` uploads the clamped sizes. For any non-square
+  mipmapped image the two disagree: the raw shift reaches 0 first on the short
+  side, so those levels contribute 0 bytes to the allocation while the offset
+  loop still reserves 1-pixel rows for them. The last levels then sit at or past
+  the end of the block and `convert_level()` writes image texels there.
+  Example, 100x37: allocation 19,552 bytes, last level's offset also 19,552 —
+  the write starts one past the block. 128x64 overflows by 4 bytes, 4096x2 by
+  4,096, and the content written is attacker-chosen pixels.
+- **Fix:**
+  - one clamped rule, used by everything: `level_dim(d, i) = max(1, d >> i)`
+    (`ps3gl_textures.c:29`), `level_bytes()` in 64-bit (`:37`), and
+    `ps3gl_texture_chain_bytes()` (`:54`) as the single sizing authority;
+  - `glTexImage2D` level 0 validates the request before allocating: side
+    <= `PS3GL_MAX_TEXTURE_DIM` (4096, the largest the RSX can sample) and chain
+    <= `PS3GL_MAX_TEXTURE_BYTES` (32 MB, a quarter of the ring, with room for the
+    surfaces and dozens of other textures) — `:352`/`:359`;
+  - level > 0 is validated against the block that actually exists: the level
+    must be inside the chain, its slot `[off, off + level_bytes(level dims))`
+    must be inside the chain, and the uploaded dimensions must fit the slot
+    (`:405-425`). Anything else is refused with a warning, never clamped;
+  - the old block is only freed **after** the new size passes those checks (the
+    previous code freed it first and left `t->data` dangling if the allocation
+    then failed).
+- **Also fixed in the same file:** `glTexSubImage2D` and `glCopyTexSubImage2D`
+  wrote into level 0 with no bound on `xoff/yoff/w/h`; both now require
+  `xoff+w <= width`, `yoff+h <= height` (finding 1's LOW companion).
+
+### 12.2 HIGH — 32-bit wrap in `ps3gl_vring_alloc` (`ps3gl_vertices.c`)
+
+- **Bug:** `uint32_t bytes = (uint32_t)count * PS3GL_VERTEX_SIZE;` wraps for
+  `count >= 119,304,649`. The segment check then validated the *wrapped* value
+  and returned a pointer into the 16 MB segment, while the callers wrote the
+  unwrapped size: `ps3gl_draw_vertices()` memcpy'd `count * 36` bytes and
+  `ps3gl_expand_client_arrays()` wrote `count` vertices. At
+  `count = 119,304,648` the product is exactly 32 — a 32-byte reservation, then
+  a 4 GB write. Counts come from `md3.h` headers and map geometry, i.e. from
+  files a server can hand the client.
+- **Fix** (`ps3gl_vertices.c:89`):
+  - the product is computed in `uint64_t` and compared against the segment
+    before the cast (`:103-110`);
+  - the count is rejected above `PS3GL_MAX_BATCH_VERTS` (one ring segment,
+    466,033 vertices) and for `count <= 0` (`:100`);
+  - `ps3gl_vring_alloc_raw()` checks `head > capacity || bytes > capacity - head`
+    so the bump itself cannot wrap (`:68`);
+  - the same ceiling is applied at the API boundary, in
+    `draw_client_geometry()` (`ps3gl_draw.c:335`) — before the display-list
+    recorder copies the index data — so no caller can reach the ring with a
+    count that could never be emitted.
+
+### 12.3 MEDIUM — unchecked index buffer in `ps3gl_expand_client_arrays` (`ps3gl_draw.c`)
+
+- **Bug:** `idx` (from `glDrawElements`' index buffer) and `first + i` (from
+  `glDrawArrays`) were used to form `vptr + idx * vstride` and dereferenced, with
+  nothing to bound them: `ps3gl_array_ptr_t` stored only
+  ptr/size/type/stride. `vertmodel.h:553` feeds that index buffer straight out of
+  a downloaded `.md3`/`.md2`, and map auto-download is on by default, so a
+  malicious server could make the client read at an attacker-chosen offset — up
+  to 2 MB past the array with a 16-bit index, gigabytes with a 32-bit one, since
+  the value was also cast to `int` (0x80000000 became a huge offset).
+- **Fix** (`ps3gl_draw.c:230-275`):
+  - `ps3gl_array_ptr_t` gained `count`, the element count of the bound array
+    (`ps3gl.h`), so a declaration travels with the array pointer and is
+    snapshotted by display lists;
+  - `ps3gl_set_vertex_count()` declares it; `glVertexPointer()` clears it,
+    because a declaration belongs to one array;
+  - indexed path: every index is checked against the declared count, or against
+    `PS3GL_MAX_ARRAY_VERTS` (65,536 — no AC client array is larger, and every
+    index AC passes is 16-bit) when none was declared; a 32-bit index that does
+    not fit an `int` is refused; a rejected draw submits nothing and is logged
+    once, with the count and the limit;
+  - non-indexed path: `first >= 0` and `first + count <= PS3GL_MAX_BATCH_VERTS`
+    in 64-bit arithmetic, so a corrupt `strips.first[i]` (`rendercubes.cpp:42`)
+    cannot walk off the array either.
+
+### 12.4 Test evidence
+
+`tools/tests/glshim_test.c` section 13c adds 38 checks (68 -> 106) with the
+malicious inputs from the report. They do not depend on a sanitizer, because the
+host `rsxMemalign()` mirror over-allocates by the alignment, which hides small
+overruns from ASan; they verify the arithmetic and the contents instead:
+
+| Check | Old code | Fixed code |
+|---|---|---|
+| `100x37` mip chain: size == last slot's end | FAIL (19,552 vs 19,556) | ok |
+| each level's first texel at its slot offset, inside the block | FAIL (levels 6 writes past) | ok |
+| level past the end of the chain refused | FAIL (accepted) | ok |
+| level larger than its slot refused, slot unchanged | FAIL (converted over the next slot) | ok |
+| `36 * 119304648 == 32`, that count refused | FAIL (32-byte reservation accepted) | ok |
+| 119,304,648-vertex `glDrawElements` drops, reads no index | FAIL (wild read) | ok |
+| index 9999 into a 4-vertex array | FAIL (dereferenced) | ok |
+| `0x80000000` 32-bit index | FAIL (dereferenced as huge offset) | ok |
+| `glDrawArrays(first = 0x40000000)` | FAIL (dereferenced) | ok |
+| display list replays the declared count | n/a (no count existed) | ok |
+
+Reproduce:
+
+```text
+sh tools/tests/glshim_test.sh
+  ... 106 checks, 0 failure(s)        (68 before this wave)
+```
+
+The "old code" column is measured, not assumed: the same test source was built
+against the pre-fix `ps3gl_{textures,vertices,draw}.c` from git (plus stubs for
+the two new symbols) and printed those failures; the fixed build prints 106/0.
+Under `-fsanitize=address` the pre-fix build stops even earlier, inside the
+host allocator mirror (see the note below), which is why the checks above are
+arithmetic and content based rather than redzone based.
+
+```text
+# -fsanitize=address works for the audio shim but not yet for ps3gl: the host
+# RSX mirror writes its allocation bookkeeping 8 bytes before the aligned
+# pointer (src/ps3gl/host/rsx/rsx.h:196), so ASan stops inside the mirror during
+# ps3gl_init() before any shim code runs. One-line fix, tracked in 12.6.
+# (if a Windows checkout restored CRLF endings, `dos2unix tools/tests/glshim_test.sh`
+#  first: WSL's sh rejects a CRLF script)
+scripts/wsl.sh -c 'ASAN=1 CC=gcc CXX=g++ sh tools/tests/glshim_test.sh'
+```
+
+`glTexSubImage2D`/`glCopyTexSubImage2D` bounds are covered by the same section
+(patch past the level width, past the level height, and one in range that still
+applies).
+
+### 12.5 Renderer-integration consequence
+
+`ps3gl_set_vertex_count()` is the tightening knob and **the port does not call it
+yet** (that wiring lives in `varray.h`/`vertmodel.h`, outside this wave's files).
+Until it does, indexed draws are validated against the 65,536 default, which is
+exact for everything AC draws today (every index AC passes is 16-bit) and bounds
+the read to 2 MB instead of gigabytes. Declaring the real model vertex count makes
+the check exact; that is the first open item below.
+
+### 12.6 Open items from this wave
+
+1. **`src/ps3gl/host/rsx/rsx.h:196` allocator bookkeeping** - `rsxMemalign()`
+   writes `*(void **)(aligned - sizeof(void *))` into a block allocated as
+   `malloc(size + align)`, which is out of bounds whenever the malloc lands
+   within 8 bytes of the alignment; ASan reports it on every run, before any shim
+   code executes. Allocate `size + align + sizeof(void *)`. (That file is not in
+   this wave's scope.)
+2. **Declare the client-array vertex count** in `varray.h`/`vertmodel.h`:
+   `ps3gl_set_vertex_count()` right after `glVertexPointer()`, in `varray::end()`
+   (`numvertexes`) and in `vertmodel.h`'s model draw. With that, an index outside
+   the real array is refused exactly rather than at the 65,536 ceiling.
+3. Keep the 32-bit index refusal in mind if a future model loader uses
+   `GL_UNSIGNED_INT` indices: `PS3GL_MAX_ARRAY_VERTS` would then need to be
+   raised deliberately, not silently.

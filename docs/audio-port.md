@@ -838,3 +838,108 @@ the tap is flushed first - which is why `flushRing()` exists and why `-O0` and
 | `PS3AUDIO_MAX_SOURCES` | 128 | `ps3_source` slots (AC starts at 16, `soundchannels` allows 1024) |
 | `PS3AUDIO_MAX_BUFFERS` | 1024 | `ps3_buffer` slots |
 | `PS3AUDIO_QUEUE_MAX` | 32 | queued buffers per source (music uses 2) |
+
+---
+
+## 10. Security fixes (wave 4)
+
+Source: the Sunfire review of waves 1+2
+(`.sunfire/runs/20261204-183634-106a89/report.md`, findings 3 and 4). Both are in
+`ps3audio.c`, both are one bug seen at two sinks, and both are reachable with
+nothing but a music track: `oggstream::update()` unqueues one buffer and queues the
+next for every processed chunk, so `qstart`/`qcur`/`qend` pass
+`PS3AUDIO_QUEUE_MAX` (32) within the first few seconds of playback.
+
+### 10.1 MEDIUM — unmasked queue ring index (`ps3audio.c:155`, `:916`)
+
+- **Bug:** `queue[]` is a ring of `PS3AUDIO_QUEUE_MAX` slots addressed by
+  monotonically increasing cursors. `alSourceQueueBuffers()` masked the write
+  (`qend % MAX`, `:1096`) and `alSourceUnqueueBuffers()` masked the pop
+  (`qstart % MAX`, `:1127`), but the two readers did not:
+  - `currentBuffer()` read `s->queue[s->qcur]` (the mixer's current buffer,
+    `:170`);
+  - `alGetSourcei(AL_BUFFER)` read `s->queue[s->qstart]` (`:931`).
+
+  Past 32 consumed buffers both read outside the 32-entry array — first other
+  fields of the same `ps3_source`, then adjacent entries of the static
+  `sources[128]`, and eventually past the whole global (`qcur` grows forever).
+  The value read is used as a buffer id, so the source looks up a wrong buffer:
+  the stream stops early, plays something else, or the process crashes.
+- **Fix:**
+  - `QUEUE_SLOT(i)` (`:159`) — one masking macro, used by every access, so the
+    write, the pop and both reads cannot drift apart again;
+  - `queueValid()` (`:161`) asserts the cursor invariant
+    (`0 <= qstart <= qcur <= qend` and at most `MAX` queued) before any read, and
+    both readers go through it: a corrupted queue reads as "no current buffer"
+    (the mixer stops that source) instead of indexing anything.
+
+### 10.2 Test evidence
+
+`tools/tests/audio_test.cpp` section 8 adds 10 checks (46 -> 56) that stream 40
+buffers through the exact `oggstream::update()` shape: queue 32, play, then
+render a block, unqueue what the mixer consumed, requeue it.
+
+```text
+8. security regression: 40 queued buffers (queue ring wraps)
+  [PASS] PS3AUDIO_QUEUE_MAX buffers fill the queue
+  [PASS] the 33rd buffer is refused with AL_OUT_OF_MEMORY
+  40 rounds, 40 buffers unqueued, 10240 frames rendered, 32 queued at peak
+  [PASS] the stream kept moving: buffers were unqueued past the ring size
+  [PASS] more buffers were unqueued than the queue ring has slots (qstart > 32)
+  [PASS] every unqueue returned a real buffer id (no out-of-queue read)
+  [PASS] the queue never reported more than it holds
+  [PASS] the stream is still AL_PLAYING after 40 buffers (no bogus buffer id)
+  [PASS] alGetSourcei(AL_BUFFER) returns a buffer that is in the queue
+  [PASS] AL_SEC_OFFSET still resolves the current buffer after 40 unqueues
+  [PASS] audio is still non-silent after 40 queued buffers
+```
+
+Reproduce (all suites, mingw, as before):
+
+```text
+sh tools/tests/audio_test.sh              -> 56 passes, 0 failures
+sh tools/tests/audio_integration_test.sh  -> 27 passes, 0 failures
+```
+
+Against the pre-fix `ps3audio.c` from git, the same test source fails three of
+those checks — the mixer picks a bogus buffer and the source dies:
+
+```text
+  [FAIL] the stream is still AL_PLAYING after 40 buffers (no bogus buffer id)
+  [FAIL] alGetSourcei(AL_BUFFER) returns a buffer that is in the queue
+  [FAIL] audio is still non-silent after 40 queued buffers
+```
+
+ASan run (clean for the fixed code; mingw has no libasan, so WSL's gcc does it):
+
+```text
+# (if a Windows checkout restored CRLF endings, `dos2unix tools/tests/audio_test.sh` first)
+scripts/wsl.sh -c 'ASAN=1 CC=gcc CXX=g++ sh tools/tests/audio_test.sh'
+  == AddressSanitizer pass
+  ... ALL TESTS PASSED (0 failures)          # no AddressSanitizer report
+```
+
+Note what ASan can and cannot see here: `queue[]` lives inside each `ps3_source`
+entry of a static `sources[128]`, so a 32-slot overrun reads memory that is still
+part of that global — only the behavioural checks above catch it. A cursor far
+past the array (which is what a long stream eventually becomes) is a
+global-buffer-overflow ASan would report.
+
+### 10.3 Fixed in passing (test code, not the shim)
+
+Section 3's zero-crossing loop indexed the capture buffer from `i = 1` and read
+`capture[i - 2]`, i.e. `capture[-1]`, one `short` into the malloc redzone. That is
+an out-of-bounds read in the test itself and the reason the first ASan run of
+these suites aborted before reaching anything interesting. The first iteration now
+compares sample 0 with itself; the 440 Hz crossing and RMS assertions are
+unchanged (37 crossings, RMS 8211 against a 7400..9000 window).
+
+### 10.4 Open items from this wave
+
+1. **No `queueValid()` repair path.** A source whose cursors are inconsistent is
+   silenced (the mixer sees no current buffer and stops it); nothing resets it.
+   Only a hypothetical divergent queue could reach that state, and AC's usage
+   cannot, so the repair is deliberately not invented here.
+2. **Scheduler-side bound.** `soundchannels` allows up to 1024 sources while
+   `PS3AUDIO_MAX_SOURCES` is 128 (§9); the scheduler still degrades gracefully,
+   but a 1024-source cvar on the console is untested.

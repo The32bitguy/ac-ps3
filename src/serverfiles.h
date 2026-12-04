@@ -327,10 +327,17 @@ struct servermap  // in-memory version of a map file on a server
                         break;
 
                     case 255:
+                    {
+                        // security: n comes from a client-uploaded map (SV_SENDMAP), and the layout
+                        // buffer ends at ee (== staticbuffer + 1<<(sfactor*2) cubes), which is exactly
+                        // the FLOORPLANBUFSIZE allocation for a size-10 map.  A run that does not fit
+                        // is a broken/hostile map, not something to copy past the end of the buffer.
                         n = f->getchar();
-                        loopi(n) memcpy(ss++, tt, sizeof(servsqr));
-                        ss--;
+                        uchar *ns = rlerunextend((uchar *)ss, (const uchar *)tt, n, (uchar *)ee, sizeof(servsqr));
+                        if(!ns) { err = "map file broken: run-length block overflows the map layout"; break; }
+                        ss = (servsqr *)ns - 1;
                         break;
+                    }
 
                     case 254: // only in MAPVERSION<=2
                         memcpy(ss, tt, sizeof(servsqr));

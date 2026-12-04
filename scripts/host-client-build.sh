@@ -28,9 +28,14 @@ fi
 
 cd "$REPO" || exit 1
 
+# libx11-dev: the client links -lX11 (main.cpp drives the pointer through Xlib)
+# and scripts/host-client-run.sh builds its X11 window-grab helper with it.
+# fluxbox: scripts/host-client-run.sh needs a window manager inside Xvfb --
+# without one the client never renders (see docs/host-client.md).
+# python3-pil: decodes the screenshot for the smoke test's colour analysis.
 DEPS="libsdl2-dev libsdl2-image-dev libopenal-dev libvorbis-dev libogg-dev \
-libgl-dev mesa-common-dev zlib1g-dev libgl1-mesa-dri libglx-mesa0 xvfb x11-utils \
-python3-pil file"
+libx11-dev libgl-dev mesa-common-dev zlib1g-dev libgl1-mesa-dri libglx-mesa0 \
+xvfb x11-utils fluxbox python3-pil file"
 
 NODEP=0
 JOBS="$(nproc 2>/dev/null || echo 4)"
