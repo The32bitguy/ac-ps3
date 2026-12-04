@@ -74,3 +74,11 @@
     #define AC_USE_SDL_THREADS
 #endif
 
+#ifdef PS3
+    // PS3 (PSL1GHT) platform layer: filesystem root mapping, timebase, logging,
+    // the NET module bring-up ENet needs, and the POSIX bits newlib leaves out.
+    // It goes last on purpose: its path-wrapping macros must come after the
+    // standard headers above.  See src/ps3platform.h and docs/server-port.md.
+    #include "ps3platform.h"
+#endif
+

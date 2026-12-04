@@ -23,6 +23,11 @@
 extern bool modprotocol;
 #define CUR_PROTOCOL_VERSION (modprotocol ? -PROTOCOL_VERSION : PROTOCOL_VERSION)
 
+// demo files (.dmo) are little-endian on disk, like everything else - see docs/endian-audit.md.
+// only version and protocol are wider than a byte, magic/desc/plist are char arrays.
+struct demoheader;
+extern void demoheader_lilswap(struct demoheader *h);
+
 // network messages codes, c2s, c2c, s2c
 enum
 {

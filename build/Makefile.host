@@ -1,0 +1,217 @@
+# build/Makefile.host - host (Windows/MinGW) verification build of the AC
+# dedicated server, plus the platform-layer unit test.
+#
+#   make -f build/Makefile.host            # build build/out/ac_server.exe
+#   make -f build/Makefile.host check      # build + run the platform layer test
+#   make -f build/Makefile.host run         # run the server from build/out/run
+#   make -f build/Makefile.host clean
+#
+# Its purpose (PLAN.md decision A5) is to compile-check every porting change
+# off-console and to give the PS3 platform layer a runnable target: the PS3
+# build (build/Makefile.ps3) shares this object list, so anything that compiles
+# here compiles there, except for the platform-specific pieces.
+#
+# Verified on this machine with MinGW-w64 g++ 15.1.0; docs/server-port.md has
+# the exact commands and captured output.
+
+include $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))/config.mk
+
+# ---------------------------------------------------------------------------
+# shell
+# ---------------------------------------------------------------------------
+# The recipes below are POSIX shell.  On Windows GNU make's SHELL defaults to an
+# unusable "sh.exe" and it silently falls back to cmd.exe, which cannot run
+# them, so point it at a real bash when one is found.
+ACPS3_BASH ?= $(firstword $(wildcard C:/PROGRA~1/Git/bin/bash.exe) $(wildcard /bin/bash.exe) $(wildcard /usr/bin/bash.exe))
+ifneq ($(ACPS3_BASH),)
+  SHELL := $(ACPS3_BASH)
+endif
+
+# ---------------------------------------------------------------------------
+# toolchain
+# ---------------------------------------------------------------------------
+# Windows-style paths on purpose: GNU make on Windows only runs a recipe through
+# SHELL when the line contains a shell metacharacter, and spawns plain commands
+# itself -- which cannot resolve a Unix-style "/c/mingw64/bin/g++".  "C:/..."
+# works both ways.  (SHELL is set above for the recipes that do need a shell.)
+MINGW ?= C:/mingw64
+# origin check, not ?=: make predefines CC/CXX/AR with builtin defaults ("cc",
+# "g++", "ar") and ?= would keep them.
+ifeq ($(origin CC),default)
+  CC := $(MINGW)/bin/gcc.exe
+endif
+ifeq ($(origin CXX),default)
+  CXX := $(MINGW)/bin/g++.exe
+endif
+ifeq ($(origin AR),default)
+  AR := $(MINGW)/bin/ar.exe
+endif
+
+OPT      ?= -O2
+# -fsigned-char is what upstream forces: AC's char arithmetic (and the network
+# protocol's byte handling) assumes a signed char.
+CXXFLAGS ?= $(OPT) -Wall -fsigned-char -fno-strict-aliasing -Wno-stringop-truncation -Wno-format-zero-length
+CFLAGS   ?= $(OPT) -w
+LDFLAGS  ?=
+SERVER_LIBS := -lws2_32 -lwinmm -ladvapi32
+
+# ---------------------------------------------------------------------------
+# zlib
+# ---------------------------------------------------------------------------
+# AC needs zlib (stream.cpp's gzip streams and crc32 for the package index,
+# uncompress() in tools.cpp/protocol.cpp).  This host has no zlib development
+# package, so the default builds the zlib core from a local source copy:
+#
+#   ZLIB_MODE=system   use $(MINGW)/include/zlib.h + $(MINGW)/lib/libz.a
+#   ZLIB_MODE=bundled  build zlib from $(ZLIB_SRC_DIR)   (default)
+#
+# ZLIB_SRC_DIR must contain zlib.h, zconf.h and the zlib core .c files
+# (adler32, deflate, inflate, inffast, inftrees, trees, zutil).  Any zlib
+# release tarball root works; the default points at the copy that ships with
+# Ghidra on this machine.  crc32()/compress()/uncompress() are missing from
+# that copy and come from build/zlib_compat.c.
+ZLIB_MODE    ?= bundled
+ZLIB_SRC_DIR ?= /c/Program Files/ghidra_12.0.4_PUBLIC_20260303/ghidra_12.0.4_PUBLIC/Ghidra/Features/Decompiler/src/decompile/zlib
+ZLIB_OBJ_DIR := $(OUT_DIR)/zobj
+ZLIB_WORK    := $(OUT_DIR)/zsrc
+ZLIB_LIB     := $(OUT_DIR)/libz.a
+ZLIB_CORE_C  := adler32 deflate inflate inffast inftrees trees zutil
+
+ifeq ($(ZLIB_MODE),system)
+  ZLIB_CFLAGS := -I$(MINGW)/include
+  ZLIB_LINK   := -L$(MINGW)/lib -lz
+  ZLIB_ORDER  :=
+else
+  ZLIB_CFLAGS := -I$(ZLIB_WORK)
+  ZLIB_LINK   := $(ZLIB_LIB)
+  # the zlib headers land in $(ZLIB_WORK) as a side effect of building the
+  # library, so engine objects wait for it (order-only, so that relinking the
+  # library does not force a rebuild of the engine)
+  ZLIB_ORDER  := $(ZLIB_LIB)
+endif
+
+# ---------------------------------------------------------------------------
+# SDL shim
+# ---------------------------------------------------------------------------
+# platform.h selects AC_USE_SDL_THREADS for every non-STANDALONE build *and* for
+# Win32/Apple standalone builds, so src/tools.cpp reaches for SDL_timer.h /
+# SDL_thread.h and SDL_* semaphore+thread calls.  There is no SDL2 development
+# package on this machine, so build/shim/ provides exactly those entry points
+# over the Win32 API (build/shim/host_shim.cpp explains why and lists them).
+# The PS3 build does not use this: it takes the pthread branch of platform.h.
+SHIM_DIR := $(BUILD_DIR)/shim
+SHIM_OBJ := $(OBJ_DIR)/host_shim.o
+
+# ---------------------------------------------------------------------------
+# targets
+# ---------------------------------------------------------------------------
+SERVER        := $(OUT_DIR)/ac_server.exe
+PLATFORM_TEST := $(OUT_DIR)/ps3platform_test.exe
+PLATFORM_SRC  := $(SRC_DIR)/ps3platform.cpp
+PLATFORM_HDR  := $(SRC_DIR)/ps3platform.h
+
+.PHONY: all server check ps3syntax run clean fresh
+
+all: server
+
+server: $(SERVER)
+
+$(SERVER): $(SERVER_OBJS) $(ENET_OBJS) $(SHIM_OBJ) $(ZLIB_LINK)
+	@mkdir -p $(OUT_DIR)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(SERVER_OBJS) $(ENET_OBJS) $(SHIM_OBJ) $(ZLIB_LINK) $(SERVER_LIBS)
+	@echo "built $@"
+
+# --- engine objects: the dedicated server subset, upstream's exact list -----
+$(SERVER_OBJS): $(OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp | $(ZLIB_ORDER)
+	@mkdir -p $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) $(DEFINES) $(INCLUDES) $(ZLIB_CFLAGS) -I$(SHIM_DIR) -c -o $@ $<
+
+# --- ENet ------------------------------------------------------------------
+$(ENET_OBJS): $(OBJ_DIR)/enet_%.o: $(ENET_DIR)/%.c
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(CFLAGS) -I$(ENET_DIR)/include -c -o $@ $<
+
+# --- SDL shim --------------------------------------------------------------
+$(SHIM_OBJ): $(SHIM_DIR)/host_shim.cpp $(SHIM_DIR)/SDL_timer.h $(SHIM_DIR)/SDL_thread.h
+	@mkdir -p $(OBJ_DIR)
+	$(CXX) $(OPT) -I$(SHIM_DIR) -c -o $@ $<
+
+# --- zlib (bundled mode) ---------------------------------------------------
+$(ZLIB_LIB): $(BUILD_DIR)/zlib_compat.c
+	@mkdir -p $(ZLIB_OBJ_DIR) $(ZLIB_WORK)
+	@set -e; \
+	if [ ! -f "$(ZLIB_SRC_DIR)/zlib.h" ]; then \
+	  echo "error: zlib sources not found in $(ZLIB_SRC_DIR)"; \
+	  echo "       install zlib development files and use ZLIB_MODE=system, or"; \
+	  echo "       point ZLIB_SRC_DIR at a zlib source tree."; \
+	  exit 1; \
+	fi; \
+	cp "$(ZLIB_SRC_DIR)"/*.h $(ZLIB_WORK)/; \
+	for f in $(addsuffix .c,$(ZLIB_CORE_C)); do \
+	  if [ -f "$(ZLIB_SRC_DIR)/$$f" ]; then cp "$(ZLIB_SRC_DIR)/$$f" $(ZLIB_WORK)/; fi; \
+	done
+	@set -e; objs=""; \
+	for f in $(ZLIB_CORE_C); do \
+	  $(CC) $(CFLAGS) -I$(ZLIB_WORK) -c -o $(ZLIB_OBJ_DIR)/$$f.o $(ZLIB_WORK)/$$f.c; \
+	  objs="$$objs $(ZLIB_OBJ_DIR)/$$f.o"; \
+	done; \
+	$(CC) $(CFLAGS) -I$(ZLIB_WORK) -c -o $(ZLIB_OBJ_DIR)/zlib_compat.o $(BUILD_DIR)/zlib_compat.c; \
+	objs="$$objs $(ZLIB_OBJ_DIR)/zlib_compat.o"; \
+	$(AR) rcs $(ZLIB_LIB) $$objs
+	@echo "built $(ZLIB_LIB) (zlib mode=$(ZLIB_MODE))"
+
+# ---------------------------------------------------------------------------
+# platform layer unit test: its filesystem and timing contract, off-console
+# ---------------------------------------------------------------------------
+$(PLATFORM_TEST): $(BUILD_DIR)/ps3platform_test.cpp $(PLATFORM_SRC) $(PLATFORM_HDR)
+	@mkdir -p $(OUT_DIR)
+	$(CXX) $(OPT) -Wall -I$(SRC_DIR) -o $@ $(BUILD_DIR)/ps3platform_test.cpp $(PLATFORM_SRC)
+	@echo "built $@"
+
+check: $(PLATFORM_TEST)
+	./$(PLATFORM_TEST)
+
+# ---------------------------------------------------------------------------
+# PS3 code-path syntax check, with no PSL1GHT installed
+# ---------------------------------------------------------------------------
+# build/ps3stub/ holds FAKE versions of the handful of PSL1GHT headers the
+# platform layer includes, so the #ifdef PS3 code (SYS_PROCESS_PARAM, the
+# sysutil callback, the NET bring-up, the POSIX shims, the dedicated-server
+# main() wrapper, the UDP debug sink) is at least type-checked off-console.
+# It is a syntax check, not a substitute for the real ppu-g++ build.
+PS3_STUB_DIR    := $(BUILD_DIR)/ps3stub
+PS3_SYNTAX_DEFS := -DPS3 -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DACPS3_SERVER_MAIN -DACPS3_SYNTAX_ONLY
+
+ps3syntax: $(PLATFORM_SRC) $(PLATFORM_HDR)
+	$(CXX) -fsyntax-only $(PS3_SYNTAX_DEFS) -I$(PS3_STUB_DIR) -I$(SRC_DIR) $(PLATFORM_SRC)
+	$(CXX) -fsyntax-only $(PS3_SYNTAX_DEFS) -DACPS3_UDP_LOG_IP=\"192.168.1.10\" -DACPS3_UDP_LOG_PORT=18194 -I$(PS3_STUB_DIR) -I$(SRC_DIR) $(PLATFORM_SRC)
+	@echo "ps3syntax: both PS3 variants (plain, UDP debug sink) parse cleanly"
+
+# ---------------------------------------------------------------------------
+# run: needs an AssaultCube 1.3.0.2 data tree next to the binary
+# ---------------------------------------------------------------------------
+# config/ and packages/ are copied out of the pristine upstream clone the first
+# time (nothing under vendor/ is touched), and logs/ is created because the
+# server writes its log there without creating the directory itself.
+$(OUT_DIR)/run/config:
+	@mkdir -p $(OUT_DIR)/run/logs
+	cp -r $(REPO_DIR)/vendor/AC/config $(OUT_DIR)/run/
+
+$(OUT_DIR)/run/packages:
+	@mkdir -p $(OUT_DIR)/run
+	cp -r $(REPO_DIR)/vendor/AC/packages $(OUT_DIR)/run/
+
+run: $(SERVER) $(OUT_DIR)/run/config $(OUT_DIR)/run/packages
+	@echo "starting $(notdir $(SERVER)) in $(OUT_DIR)/run (Ctrl-C to stop)"
+	cd $(OUT_DIR)/run && ../$(notdir $(SERVER))
+
+fresh: clean
+	$(MAKE) -f $(firstword $(MAKEFILE_LIST)) all
+
+# Only this Makefile's own artifacts: build/out is shared with the other
+# subagents' host builds (ps3gl, audio, tests), so a blanket "rm -rf build/out"
+# would destroy work that is not ours.
+CLEAN_PATHS := $(OUT_DIR)/obj $(OUT_DIR)/zobj $(OUT_DIR)/zsrc $(OUT_DIR)/run                $(OUT_DIR)/ac_server.exe $(OUT_DIR)/libz.a $(OUT_DIR)/ps3platform_test.exe
+
+clean:
+	rm -rf $(CLEAN_PATHS)

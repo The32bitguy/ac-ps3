@@ -84,6 +84,40 @@ struct header                   // map file format header
     //char mediareq[128];         // version 7 and 8 only.
 };
 
+////////////////////////////////////////////////  map format endian layer  ////////////////////////////////////////////////
+// The map file format ("cgz") is little-endian, the PS3's PPU is big-endian, and this is the only place
+// that knows which fields of which struct need swapping (audit: docs/endian-audit.md).
+// All of these are no-ops on a little-endian host, so its files stay byte-identical to unpatched AC.
+
+// header, part after head[]: the four ints that are needed to make sense of the rest of the header
+inline void mapheader_lilswap_base(header *h)
+{
+    lilswap_if(&h->version, 4);                 // version, headersize, sfactor, numents
+}
+
+// header, rest: maptitle/texlists/watercolor are all 8-bit, so only the trailing ints remain
+inline void mapheader_lilswap_tail(header *h)
+{
+    lilswap_if(&h->waterlevel, 1);
+    lilswap_if(&h->maprevision, 4);             // maprevision, ambient, flags, timestamp
+    lilswap_if(h->reserved, 10);                // unused (always zero in practice), but keeps save/load lossless
+}
+
+// map entities: x,y,z,attr1 are four adjacent shorts, then type/attr2/attr3/attr4 are 8-bit
+// (therefore never swapped), then attr5 is a short, then attr6/attr7 are 8-bit again.
+// Must be included after entity.h (cube.h does) as persistent_entity lives there.
+inline void entity_lilswap(persistent_entity *e)
+{
+    lilswap_if((short *)&e->x, 4);
+    lilswap_if(&e->attr5, 1);
+}
+
+// a cube is 16 8-bit fields and nothing else, so map geometry never needs byte swapping at all.
+// the check makes sure that stays true if somebody ever changes the struct.
+inline void sqr_lilswap(sqr *s, int len) { (void)s; (void)len; }
+typedef char sqr_endiancheck[sizeof(sqr) == 16 ? 1 : -1];
+typedef char entity_endiancheck[sizeof(persistent_entity) == 16 ? 1 : -1];
+
 struct mapsoundline { string name; int maxuses; };
 
 struct _mapconfigdata

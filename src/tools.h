@@ -815,8 +815,10 @@ const int islittleendian = 1;
     #define endianswap32 SDL_Swap32
     #define endianswap64 SDL_Swap64
 #else
-    #if defined(__GNUC__) && /*!defined(__clang__) && */!defined(__ICL) && __GNUC__ >= 4 && !defined(WIN32) && !defined(__APPLE__)
-        inline ushort endianswap16(ushort n) { return __builtin_bswap16(n); }
+    // __builtin_bswap32/64 need gcc >= 4.3, __builtin_bswap16 needs gcc >= 4.8 (missing on the
+    // PS3 toolchain's ppu-g++ 4.1/4.4!), the rest of the toolchains just use the manual version.
+    #if defined(__GNUC__) && /*!defined(__clang__) && */!defined(__ICL) && ((__GNUC__ > 4) || (__GNUC__ == 4 && __GNUC_MINOR__ >= 3)) && !defined(WIN32) && !defined(__APPLE__)
+        inline ushort endianswap16(ushort n) { return (n<<8) | (n>>8); }
         inline uint endianswap32(uint n) { return __builtin_bswap32(n); }
         inline uint64_t endianswap64(uint64_t n) { return __builtin_bswap64(n); }
     #else
@@ -848,6 +850,46 @@ template<class T> inline void endiansame(T *buf, int len) {}
     template<class T> inline T bigswap(T n) { return *(const uchar *)&islittleendian ? endianswap(n) : n; }
     template<class T> inline void bigswap(T *buf, int len) { if(*(const uchar *)&islittleendian) endianswap(buf, len); }
 #endif
+
+////////////////////////////////////////////////  endian layer  ////////////////////////////////////////////////
+// The PS3's PPU is big-endian, but every AC disk and network format is defined to be little-endian
+// (map headers, map entities, demo headers, demo records, protocol integers, ...). Everything that
+// reads or writes such a format must therefore convert between "little-endian on disk" and "host".
+//
+// This layer exists so that
+//   1. all conversions go through one place (audited in docs/endian-audit.md),
+//   2. little-endian hosts do not execute a single conversion, keeping their output byte-identical
+//      to unpatched AC, and
+//   3. the big-endian path can be exercised on a little-endian test host - see endianswapforcetest()
+//      and tools/tests/endian_test.cpp.
+//
+// Naming: "lil" always refers to the on-disk/on-wire (little-endian) representation.
+
+// explicit byte swappers - byte-order defined, independent of the host
+inline ushort bswap16(ushort n) { return ushort((n<<8) | (n>>8)); }
+inline uint bswap32(uint n) { return (n<<24) | (n>>24) | ((n>>8)&0xFF00u) | ((n<<8)&0xFF0000u); }
+inline uint64_t bswap64(uint64_t n) { return ((uint64_t)bswap32((uint)n) << 32) | (uint64_t)bswap32((uint)(n >> 32)); }
+inline float bswapf(float f) { union { float f; uint u; } c; c.f = f; c.u = bswap32(c.u); return c.f; }
+
+// force the swap path for tests: -1 = detect the host, 0 = pretend little-endian, 1 = pretend big-endian.
+// the value lives in a static of an inline function, so every translation unit shares the same instance.
+inline int &endianforcemode() { static int mode = -1; return mode; }
+inline void endianswapforcetest(int mode) { endianforcemode() = mode; }
+
+// true: values in memory are in host byte order while the file/network representation is little-endian,
+// so they have to be swapped. false on every little-endian host (the default build here).
+inline bool endianswapping() { int mode = endianforcemode(); return mode < 0 ? !*(const uchar *)&islittleendian : mode != 0; }
+
+// swap a host-side array of values to/from its little-endian representation
+template<class T> inline void lilswap_if(T *buf, int len) { if(endianswapping()) endianswap(buf, len); }
+
+// byte-order-defined little-endian scalar access (no host alignment or endianness assumptions)
+inline ushort getlil16(const uchar *p) { return ushort(uint(p[0]) | (uint(p[1])<<8)); }
+inline uint getlil32(const uchar *p) { return uint(p[0]) | (uint(p[1])<<8) | (uint(p[2])<<16) | (uint(p[3])<<24); }
+inline uint64_t getlil64(const uchar *p) { return uint64_t(getlil32(p)) | (uint64_t(getlil32(p+4))<<32); }
+inline void putlil16(uchar *p, ushort n) { p[0] = uchar(n); p[1] = uchar(n>>8); }
+inline void putlil32(uchar *p, uint n) { p[0] = uchar(n); p[1] = uchar(n>>8); p[2] = uchar(n>>16); p[3] = uchar(n>>24); }
+inline void putlil64(uchar *p, uint64_t n) { putlil32(p, (uint)n); putlil32(p+4, (uint)(n>>32)); }
 
 /* workaround for some C platforms that have these two functions as macros - not used anywhere */
 #ifdef getchar

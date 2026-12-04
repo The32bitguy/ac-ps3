@@ -26,7 +26,7 @@ int getint(ucharbuf &p)
 {
     int c = (char)p.get();
     if(c==-128) { int n = p.get(); n |= char(p.get())<<8; DEBUGVAR(n); return n; }
-    else if(c==-127) { int n = p.get(); n |= p.get()<<8; n |= p.get()<<16; n |= (p.get()<<24); DEBUGVAR(n); return n; }
+    else if(c==-127) { uint n = p.get(); n |= uint(p.get())<<8; n |= uint(p.get())<<16; n |= uint(p.get())<<24; DEBUGVAR((int)n); return (int)n; }
     else
     {
         DEBUGVAR(c);
@@ -52,7 +52,7 @@ int getaint(ucharbuf &p)
 {
     int c = ((char)p.get()) + 125;
     if(c==-128) { int n = p.get(); n |= p.get()<<8; n -= 256; DEBUGVAR(n); return n; }
-    else if(c==-127) { int n = p.get(); n |= p.get()<<8; n |= p.get()<<16; n |= (p.get()<<24); DEBUGVAR(n); return n; }
+    else if(c==-127) { uint n = p.get(); n |= uint(p.get())<<8; n |= uint(p.get())<<16; n |= uint(p.get())<<24; DEBUGVAR((int)n); return (int)n; }
     else
     {
         DEBUGVAR(c);
@@ -106,7 +106,7 @@ int getuint(ucharbuf &p)
 template<class T>
 static inline void putfloat_(T &p, float f)
 {
-    lilswap(&f, 1);
+    lilswap_if(&f, 1);   // floats travel as their little-endian 32-bit pattern
     p.put((uchar *)&f, sizeof(float));
 }
 void putfloat(ucharbuf &p, float f) { putfloat_(p, f); }
@@ -117,7 +117,14 @@ float getfloat(ucharbuf &p)
 {
     float f;
     p.get((uchar *)&f, sizeof(float));
-    return lilswap(f);
+    return endianswapping() ? endianswap(f) : f;
+}
+
+// demo file header: little-endian on disk, like every other AC format (see docs/endian-audit.md).
+// magic/desc/plist are char arrays, so version and protocol are the only fields to convert.
+void demoheader_lilswap(struct demoheader *h)
+{
+    lilswap_if(&h->version, 2);   // version, protocol
 }
 
 template<class T>
@@ -162,7 +169,7 @@ void putip4(vector<uchar> &p, enet_uint32 ip) { putip4_(p, ip); }
 
 enet_uint32 getip4(ucharbuf &p)
 {
-    enet_uint32 ip = p.get() | (p.get()<<8) | (p.get()<<16) | (p.get()<<24);
+    enet_uint32 ip = p.get() | (p.get()<<8) | (p.get()<<16) | (uint(p.get())<<24);   // explicit little-endian
     DEBUGCODE(string IP; iptoa(ip, IP));
     DEBUGVAR(IP);
     return ip;
@@ -181,7 +188,7 @@ void putuintn(vector<uchar> &p, uint64_t val, int n) { putuintn_(p, val, n); }
 uint64_t getuintn(ucharbuf &p, int n)
 {
     uint64_t val = 0;
-    loopi(n) val |= p.get() << (8 * i);
+    loopi(n) val |= uint64_t(p.get()) << (8 * i);   // little-endian byte order, defined for n up to 8
     DEBUGVAR(val);
     return val;
 }

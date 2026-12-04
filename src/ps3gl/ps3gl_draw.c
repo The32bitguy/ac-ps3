@@ -1,0 +1,334 @@
+/* ps3gl_draw.c -- GL-to-RSX: draw submission.
+ *
+ * Two entry shapes, one emitter:
+ *   immediate mode  -> ps3gl_flush_imm() -> ps3gl_draw_vertices()
+ *   client arrays   -> glDrawElements/glDrawArrays/glMultiDraw* -> expand into
+ *                      the ring -> ps3gl_submit()
+ *
+ * Both end in exactly one rsxDrawVertexArray per batch after the state, matrix,
+ * texture and program groups have been applied. Indexed draws are expanded to
+ * un-indexed vertices on the PPE: AC's indexed geometry is model triangles from
+ * vertmodel.h (a few thousand verts per batch), and skipping index staging keeps
+ * the ring free of a second allocation pattern -- see the perf note in
+ * docs/renderer-architecture.md.
+ */
+
+#include "ps3gl.h"
+
+/* ---------------------------------------------------------------- */
+/* Emitter                                                          */
+/* ---------------------------------------------------------------- */
+
+/* verts already live in the ring at `offset`; just bind, state, draw. */
+void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenum prim)
+{
+    gcmContextData *ctx = ps3gl_get_ctx();
+    uint32_t gcm_prim;
+    uint16_t stride = PS3GL_VERTEX_SIZE;
+
+    (void)verts;
+
+    if (count <= 0)
+        return;
+
+    ps3gl_apply_states();
+    ps3gl_apply_matrices();
+    ps3gl_apply_textures();
+    ps3gl_apply_shader();
+
+    ps3gl.stats.verts += (uint32_t)count;
+    if ((uint32_t)count > ps3gl.stats.max_batch_verts)
+        ps3gl.stats.max_batch_verts = (uint32_t)count;
+
+    gcm_prim = ps3gl_gl_to_gcm_prim(prim);
+
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_POS, 0,
+                             offset + PS3GL_VATTR_POS_OFF, stride, GCM_VERTEX_TYPE_F32, 3);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_COLOR0, 0,
+                             offset + PS3GL_VATTR_COLOR_OFF, stride, GCM_VERTEX_TYPE_BE32, 4);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX0, 0,
+                             offset + PS3GL_VATTR_TC0_OFF, stride, GCM_VERTEX_TYPE_F32, 2);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX1, 0,
+                             offset + PS3GL_VATTR_TC1_OFF, stride, GCM_VERTEX_TYPE_F32, 2);
+
+    rsxDrawVertexArray(ctx, gcm_prim, 0, (uint32_t)count);
+}
+
+void ps3gl_draw_vertices(const ps3gl_vertex_t *verts, int count, GLenum prim)
+{
+    uint32_t offset = 0;
+    ps3gl_vertex_t *dst;
+
+    if (count <= 0)
+        return;
+
+    dst = ps3gl_vring_alloc(count, &offset);
+    if (!dst) {
+        ps3gl_log("[ps3gl] WARNING: vertex ring full, dropped %d verts (mode 0x%x)\n",
+                  count, (unsigned)prim);
+        return;
+    }
+
+    memcpy(dst, verts, (size_t)count * PS3GL_VERTEX_SIZE);
+    ps3gl.stats.flushes++;
+    ps3gl_submit(dst, offset, count, prim);
+}
+
+void ps3gl_flush_imm(void)
+{
+    if (!ps3gl_ptr || !ps3gl.imm.count)
+        return;
+
+    ps3gl_draw_vertices(ps3gl.imm.buf, ps3gl.imm.count, ps3gl.imm.prim);
+    ps3gl.imm.count = 0;
+}
+
+/* ---------------------------------------------------------------- */
+/* Client arrays                                                    */
+/* ---------------------------------------------------------------- */
+
+void glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *ptr)
+{
+    if (!ps3gl_ptr) return;
+    ps3gl.va_vertex.ptr = ptr;
+    ps3gl.va_vertex.size = size;
+    ps3gl.va_vertex.type = type;
+    ps3gl.va_vertex.stride = stride;
+}
+
+void glColorPointer(GLint size, GLenum type, GLsizei stride, const void *ptr)
+{
+    if (!ps3gl_ptr) return;
+    ps3gl.va_color.ptr = ptr;
+    ps3gl.va_color.size = size;
+    ps3gl.va_color.type = type;
+    ps3gl.va_color.stride = stride;
+}
+
+void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const void *ptr)
+{
+    ps3gl_array_ptr_t *a;
+    if (!ps3gl_ptr) return;
+    a = &ps3gl.va_texcoord[ps3gl.client_active_tmu < PS3GL_MAX_TMUS
+                           ? ps3gl.client_active_tmu : 0];
+    a->ptr = ptr;
+    a->size = size;
+    a->type = type;
+    a->stride = stride;
+}
+
+void glEnableClientState(GLenum cap)
+{
+    if (!ps3gl_ptr) return;
+    switch (cap) {
+    case GL_VERTEX_ARRAY:        ps3gl.client_state |= PS3GL_CS_VERTEX; break;
+    case GL_COLOR_ARRAY:         ps3gl.client_state |= PS3GL_CS_COLOR; break;
+    case GL_TEXTURE_COORD_ARRAY: ps3gl.client_state |= ps3gl.client_active_tmu == 0
+                                                        ? PS3GL_CS_TEX0 : PS3GL_CS_TEX1;
+                                 break;
+    default: break;
+    }
+}
+
+void glDisableClientState(GLenum cap)
+{
+    if (!ps3gl_ptr) return;
+    switch (cap) {
+    case GL_VERTEX_ARRAY:        ps3gl.client_state &= ~PS3GL_CS_VERTEX; break;
+    case GL_COLOR_ARRAY:         ps3gl.client_state &= ~PS3GL_CS_COLOR; break;
+    case GL_TEXTURE_COORD_ARRAY: ps3gl.client_state &= ps3gl.client_active_tmu == 0
+                                                        ? ~PS3GL_CS_TEX0 : ~PS3GL_CS_TEX1;
+                                 break;
+    default: break;
+    }
+}
+
+void glClientActiveTexture(GLenum texture)
+{
+    int tmu;
+    if (!ps3gl_ptr) return;
+    tmu = (int)(texture - GL_TEXTURE0_ARB);
+    if (tmu >= 0 && tmu < PS3GL_MAX_TMUS)
+        ps3gl.client_active_tmu = tmu;
+}
+
+void glClientActiveTextureARB(GLenum texture)
+{
+    glClientActiveTexture(texture);
+}
+
+void glActiveTexture(GLenum texture)
+{
+    int tmu;
+    if (!ps3gl_ptr) return;
+    tmu = (int)(texture - GL_TEXTURE0_ARB);
+    if (tmu >= 0 && tmu < PS3GL_MAX_TMUS)
+        ps3gl.active_tmu = tmu;
+}
+
+void glActiveTextureARB(GLenum texture)
+{
+    glActiveTexture(texture);
+}
+
+/* Expand the bound client arrays into ps3gl_vertex_t.
+ * `indices` != NULL selects indexed mode; `first` is the base vertex otherwise.
+ * Returns the vertex count written, or -1 if it would not fit in max_out. */
+int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
+                               const void *indices, GLint first,
+                               ps3gl_vertex_t *out, int max_out)
+{
+    const uint8_t *vptr = (const uint8_t *)ps3gl.va_vertex.ptr;
+    const uint8_t *cptr = (const uint8_t *)ps3gl.va_color.ptr;
+    const uint8_t *t0ptr = (const uint8_t *)ps3gl.va_texcoord[0].ptr;
+    const uint8_t *t1ptr = (const uint8_t *)ps3gl.va_texcoord[1].ptr;
+    int vstride = ps3gl.va_vertex.stride;
+    int vcount;
+    int i;
+    float overbright = ps3gl_rs_scale_rgb();
+
+    (void)mode;
+
+    if (!vptr || count <= 0 || count > max_out)
+        return -1;
+
+    vcount = ps3gl.va_vertex.size <= 0 ? 3 : ps3gl.va_vertex.size;
+    if (vstride <= 0)
+        vstride = vcount * 4;
+
+    for (i = 0; i < count; i++) {
+        int idx = first + i;
+        const float *v;
+        ps3gl_vertex_t *o = &out[i];
+
+        if (indices) {
+            switch (type) {
+            case GL_UNSIGNED_SHORT: idx = (int)((const uint16_t *)indices)[i]; break;
+            case GL_UNSIGNED_INT:   idx = (int)((const uint32_t *)indices)[i]; break;
+            case GL_UNSIGNED_BYTE:  idx = (int)((const uint8_t *)indices)[i]; break;
+            default: return -1;
+            }
+        }
+
+        v = (const float *)(vptr + (size_t)idx * (size_t)vstride);
+        o->x = v[0];
+        o->y = v[1];
+        o->z = vcount > 2 ? v[2] : 0.0f;
+        o->w = 1.0f;
+
+        o->u0 = o->v0 = 0.0f;
+        if (t0ptr && (ps3gl.client_state & PS3GL_CS_TEX0)) {
+            const uint8_t *t = t0ptr + (size_t)idx *
+                (ps3gl.va_texcoord[0].stride > 0 ? ps3gl.va_texcoord[0].stride : 8);
+            o->u0 = ((const float *)t)[0];
+            o->v0 = ((const float *)t)[1];
+        }
+        o->u1 = o->v1 = 0.0f;
+        if (t1ptr && (ps3gl.client_state & PS3GL_CS_TEX1)) {
+            const uint8_t *t = t1ptr + (size_t)idx *
+                (ps3gl.va_texcoord[1].stride > 0 ? ps3gl.va_texcoord[1].stride : 8);
+            o->u1 = ((const float *)t)[0];
+            o->v1 = ((const float *)t)[1];
+        }
+
+        if (cptr && (ps3gl.client_state & PS3GL_CS_COLOR)) {
+            int cstride = ps3gl.va_color.stride;
+            const uint8_t *c = cptr + (size_t)idx * (size_t)(cstride > 0 ? cstride : 4);
+            if (ps3gl.va_color.type == GL_UNSIGNED_BYTE) {
+                o->color = ps3gl_pack_color_ub(c[0], c[1], c[2],
+                                               ps3gl.va_color.size > 3 ? c[3] : 255);
+            } else {
+                const float *cf = (const float *)c;
+                o->color = ps3gl_pack_color(cf[0], cf[1], cf[2],
+                                            ps3gl.va_color.size > 3 ? cf[3] : 1.0f);
+            }
+        } else {
+            o->color = ps3gl.imm.color;
+        }
+
+        /* AC's overbright pass: see ps3gl_shaders.c:ps3gl_rs_scale_rgb(). */
+        o->color = ps3gl_scale_color(o->color, overbright);
+    }
+
+    return count;
+}
+
+/* One client-array draw: expand straight into the ring, then submit. */
+static void draw_client_geometry(GLenum mode, GLsizei count, GLenum type,
+                                 const void *indices, GLint first)
+{
+    uint32_t offset = 0;
+    ps3gl_vertex_t *dst;
+    int n;
+
+    if (!ps3gl_ptr || count <= 0)
+        return;
+
+    /* Inside glNewList/glEndList a draw is recorded, not executed. */
+    if (ps3gl.list.compiling) {
+        ps3gl_record_draw(mode, count, type, indices, first);
+        return;
+    }
+
+    if (!(ps3gl.client_state & PS3GL_CS_VERTEX)) {
+        ps3gl_log("[ps3gl] WARNING: draw with no GL_VERTEX_ARRAY\n");
+        return;
+    }
+
+    dst = ps3gl_vring_alloc(count, &offset);
+    if (!dst) {
+        ps3gl_log("[ps3gl] WARNING: vertex ring full, dropped %d verts\n", (int)count);
+        return;
+    }
+
+    n = ps3gl_expand_client_arrays(mode, count, type, indices, first, dst, count);
+    if (n <= 0) {
+        ps3gl_log("[ps3gl] WARNING: unsupported vertex array format\n");
+        return;
+    }
+
+    ps3gl.stats.array_draws++;
+    ps3gl_submit(dst, offset, n, mode);
+}
+
+void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
+{
+    draw_client_geometry(mode, count, type, indices, 0);
+}
+
+void glDrawArrays(GLenum mode, GLint first, GLsizei count)
+{
+    draw_client_geometry(mode, count, 0, NULL, first);
+}
+
+/* The [start,end] hint only lets a driver pre-transform a sub-range; ps3gl walks
+ * the index list anyway, so this is exactly the unextended fallback. */
+void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count,
+                         GLenum type, const void *indices)
+{
+    (void)start; (void)end;
+    glDrawElements(mode, count, type, indices);
+}
+
+void glMultiDrawArraysEXT(GLenum mode, const GLint *first, const GLsizei *count,
+                          GLsizei primcount)
+{
+    GLsizei i;
+    if (!first || !count) return;
+    for (i = 0; i < primcount; i++)
+        if (count[i] > 0)
+            glDrawArrays(mode, first[i], count[i]);
+}
+
+void glMultiDrawElementsEXT(GLenum mode, const GLsizei *count, GLenum type,
+                            const void *const *indices, GLsizei primcount)
+{
+    GLsizei i;
+    if (!count || !indices) return;
+    for (i = 0; i < primcount; i++)
+        if (count[i] > 0)
+            glDrawElements(mode, count[i], type, indices[i]);
+}
+
+/* AC never enables these; kept for link completeness (varray.h references
+ * GL_NORMAL_ARRAY on some paths). */

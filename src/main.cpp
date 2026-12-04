@@ -1207,6 +1207,12 @@ void sanitychecks()
 
 int main(int argc, char **argv)
 {
+#ifdef PS3
+    // There is no shell to set a working directory and no OS to reap the
+    // process on the console, so the platform layer comes up before anything
+    // opens a file, reads the clock or creates a socket (src/ps3platform.h).
+    acps3_platform_init();
+#endif
     DEBUGCODE(sanitychecks());
     extern struct servercommandline scl;
     #ifdef WIN32
@@ -1597,6 +1603,9 @@ int main(int argc, char **argv)
     }
 
     quit();
+#ifdef PS3
+    acps3_platform_shutdown();
+#endif
     return EXIT_SUCCESS;
 
 #if defined(WIN32) && !defined(_DEBUG) && !defined(__GNUC__)

@@ -1,0 +1,253 @@
+/*
+ps3platform.h - PS3 (PSL1GHT / CFW-HEN) platform layer for the AC-PS3 port.
+
+Design notes
+------------
+The engine was written for a desktop OS: it opens files with paths relative to
+the game directory ("packages/maps/ac_desert.cgz", "config/maps.cfg",
+"logs/..."), it calls clock_gettime()/usleep(), it uses pthreads or SDL threads,
+and it assumes a process that can be killed from outside.  The PS3 has none of
+those conveniences: there is no shell, no writable "current directory" that the
+launcher sets, and PSL1GHT's newlib has no clock_gettime() at all.
+
+This layer isolates all of that:
+
+  * init/teardown           acps3_platform_init() / acps3_platform_shutdown()
+                            (also run automatically from a constructor, so that
+                            src/server.cpp's own main() -- which the dedicated
+                            server uses and which we do not own -- runs on an
+                            initialised platform)
+  * filesystem root         acps3_root() + acps3_resolve_path(): every relative
+                            engine path is rooted at the install directory
+                            (default /dev_hdd0/game/ACPS300001/USRDIR with an
+                            /app_home fallback).  ACPS3_PATH_WRAP additionally
+                            rewrites the stdio/dirent call sites so unmodified
+                            engine code ("packages/...") just works.
+  * time                    acps3_microseconds()/acps3_millis()/acps3_sleep()
+                            over the PPU timebase (__gettime).
+  * logging                 printf + optional debugnet; a UDP debug sink is
+                            also available for bring-up without debugnet.
+  * fatal / exit            acps3_fatal(), acps3_exit() through sys_process_exit.
+  * networking              acps3_net_init(): sysModuleLoad(SYSMODULE_NET) +
+                            netInitialize(), the prerequisite for ENet's BSD
+                            sockets on PSL1GHT.
+  * POSIX gaps              clock_gettime(), sem_timedwait(), pthread_setname_np()
+                            shims, which src/tools.cpp needs and newlib-ps3
+                            does not provide.
+
+Proven patterns are taken from the reference ports under
+vendor/samples/xash3d-platform-ps3/ (sys_ps3.c: SYS_PROCESS_PARAM, the NET
+module load order, the sysutil exit callback, the "no netDeinitialize" finding)
+and vendor/samples/halo-ps3-port/ (ps3_host.c: timebase arithmetic, a
+clock_gettime() built on sysGetCurrentTime, root-directory probing;
+ps3_system.c: candidate data roots, "net module before netInitialize").
+
+Everything here is behind PS3 (defined by build/Makefile.ps3); without it this
+header is never included by the engine's platform.h, so the host build is
+byte-for-byte unaffected.  The file itself also compiles on a normal host in
+"host check" mode (-DACPS3_HOSTCHECK), which is how tools/ verifies the path
+resolution logic off-console.
+*/
+
+#ifndef ACPS3_PLATFORM_H
+#define ACPS3_PLATFORM_H
+
+#ifdef PS3
+    #include <stdio.h>
+    #include <stdarg.h>
+    #include <string.h>
+    #include <stdlib.h>
+    #include <sys/types.h>
+    #include <sys/stat.h>
+    #include <dirent.h>
+    #ifdef __cplusplus
+    extern "C" {
+    #endif
+#else
+    #include <stdio.h>
+    #include <stdarg.h>
+    #include <string.h>
+    #include <stdlib.h>
+    #include <sys/types.h>
+    #include <sys/stat.h>
+    #include <dirent.h>
+    #ifdef __cplusplus
+    extern "C" {
+    #endif
+#endif
+
+/* Default install directory of the game data on the console (see
+   docs/packaging.md).  The engine-only .self lives in USRDIR next to the user's
+   own AssaultCube 1.3.0.2 data, mirroring the AC3DS port. */
+#define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS300001/USRDIR"
+
+/* Where to look for that data, in order.  "/app_home" is what PSL1GHT mounts
+   the running application's own directory as, so a self-contained package
+   (data copied next to the .self) works without the HDD path. */
+#define ACPS3_ROOT_CANDIDATES 2
+
+/* marker directories probed to decide whether a candidate root is really an
+   AssaultCube installation; AC always ships its config/ and packages/ dirs. */
+#define ACPS3_ROOT_MARKER_1 "config"
+#define ACPS3_ROOT_MARKER_2 "packages"
+
+/* Longest path this layer will build.  AC's own MAXSTRLEN is 260; the extra
+   room is for the install root prefix. */
+#define ACPS3_MAXPATH 384
+
+/* ------------------------------------------------------------------------- */
+/* lifecycle                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* Initialise the platform layer.  Idempotent and safe to call from a
+   constructor: it does the lv2/PSL1GHT bring-up in the right order (sysutil
+   callback -> filesystem root probe -> timebase -> net module) and logs what it
+   did.  Returns true once the layer is usable. */
+extern bool acps3_platform_init(void);
+
+/* Undo acps3_platform_init().  Called from atexit() and from acps3_exit();
+   never unloads the NET module (vendor/samples/xash3d-platform-ps3/sys_ps3.c
+   documents a shutdown freeze caused by netDeinitialize()). */
+extern void acps3_platform_shutdown(void);
+
+/* True between init and shutdown. */
+extern bool acps3_platform_ready(void);
+
+/* "PS3 (PSL1GHT)" on the console, "host check" off-console.  For the boot log. */
+extern const char *acps3_platform_name(void);
+
+/* ------------------------------------------------------------------------- */
+/* filesystem                                                                 */
+/* ------------------------------------------------------------------------- */
+
+/* The directory every relative engine path is rooted at, with a trailing "/".
+   Never NULL; falls back to ACPS3_DEFAULT_ROOT even if nothing was found. */
+extern const char *acps3_root(void);
+
+/* Override the root (used by the boot sequence, tests, and any future launcher
+   argument).  A trailing "/" is added if missing.  Returns the stored value. */
+extern const char *acps3_set_root(const char *root);
+
+/* True for "/..." paths and for the pseudo-schemes the engine passes through
+   unmodified ("zip://...", "<decal>..." handled by path()). */
+extern bool acps3_is_absolute_path(const char *path);
+
+/* Translate an engine path into a console path.
+   - absolute paths and zip:// are copied unchanged;
+   - "./foo", "foo/bar" become "<root>/foo", "<root>/foo/bar";
+   - ".." components are NOT collapsed (path() in stream.cpp already does that
+     for engine paths; the install root is trusted).
+   Returns out.  On overflow, out is truncated, NUL-terminated, and a warning is
+   logged once.  out must be at least ACPS3_MAXPATH bytes for engine paths. */
+extern char *acps3_resolve_path(const char *path, char *out, int outsize);
+
+/* Path-translating wrappers around the libc calls the engine makes with
+   relative paths.  ACPS3_PATH_WRAP renames the libc functions to these (see the
+   macro block at the bottom of this header), so engine code keeps calling
+   fopen()/opendir()/... and gets rooted paths for free. */
+extern FILE *acps3_fopen(const char *path, const char *mode);
+extern DIR *acps3_opendir(const char *path);
+extern int acps3_mkdir(const char *path, int mode);
+extern int acps3_rename(const char *from, const char *to);
+extern int acps3_stat(const char *path, struct stat *st);
+extern int acps3_lstat(const char *path, struct stat *st);
+/* access() and remove() cannot be macro-rewritten: the engine has members of
+   those names (hashtable::access, vector::remove), so a macro would break
+   compilation.  Call these explicitly from any new code that needs them. */
+extern int acps3_access(const char *path, int mode);
+extern int acps3_remove(const char *path);
+
+/* True if the path exists (replaces the engine's fileexists() host-specific
+   branches for code that wants a portable answer). */
+extern bool acps3_file_exists(const char *path);
+
+/* ------------------------------------------------------------------------- */
+/* timing                                                                     */
+/* ------------------------------------------------------------------------- */
+
+/* Monotonic microseconds since boot (PPU timebase, one mftb: no syscall on the
+   hot path).  Wraps after ~584 000 years. */
+extern unsigned long long acps3_microseconds(void);
+
+/* Free running millisecond counter (the SDL_GetTicks() AC uses on desktop). */
+extern unsigned int acps3_millis(void);
+
+/* Sleep, in milliseconds.  usleep() on PSL1GHT, Sleep() in host-check mode. */
+extern void acps3_sleep(int ms);
+
+/* ------------------------------------------------------------------------- */
+/* logging / diagnostics                                                      */
+/* ------------------------------------------------------------------------- */
+
+/* acps3_log_init(true) also tries to bring up the debugnet / UDP debug sink. */
+extern void acps3_log_init(bool debugnet);
+extern void acps3_log(const char *fmt, ...);
+/* Only emitted when acps3_log_init(true) succeeded or ACPS3_DIAG is defined;
+   cheap enough to leave in frame code. */
+extern void acps3_diag_log(const char *fmt, ...);
+extern void acps3_log_shutdown(void);
+
+/* ------------------------------------------------------------------------- */
+/* fatal errors, exit                                                         */
+/* ------------------------------------------------------------------------- */
+
+/* Print, flush, close the log, sys_process_exit(EXIT_FAILURE).  Never returns.
+   The engine's fatal() calls exit(), which runs this via atexit(). */
+extern void acps3_fatal(const char *msg);
+
+/* Flush logs and terminate the process through lv2 (sys_process_exit), so the
+   XMB gets the process back instead of showing a hung game. */
+extern void acps3_exit(int code);
+
+/* ------------------------------------------------------------------------- */
+/* networking                                                                 */
+/* ------------------------------------------------------------------------- */
+
+/* Load SYSMODULE_NET and netInitialize(); MUST run before ENet creates its
+   first socket (see ENet section of docs/server-port.md).  Returns 0 on
+   success, the lv2/net error code otherwise.  Idempotent. */
+extern int acps3_net_init(void);
+extern void acps3_net_shutdown(void);
+
+/* ------------------------------------------------------------------------- */
+/* sysutil / XMB                                                              */
+/* ------------------------------------------------------------------------- */
+
+/* Pump the sysutil callback queue.  On the console, XMB "quit" delivers
+   SYSUTIL_EXIT_GAME; without a pump the game never sees it and lv2 hangs
+   waiting for the event to drain (vendor/samples/xash3d-platform-ps3/sys_ps3.c).
+   Call once per frame from any place that is already frame-paced. */
+extern void acps3_check_exit_requested(void);
+extern bool acps3_exit_was_requested(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* path wrapping                                                              */
+/* ------------------------------------------------------------------------- */
+/*
+ACPS3_PATH_WRAP makes the engine's relative-path libc calls go through this
+layer.  It is defined by build/Makefile.ps3 and never set for the host build.
+Function-like macros only (so that "struct stat s;" and other declarations are
+not rewritten) and only names the engine is known not to use as members or
+local variables (checked against the whole tree: hashtable::access and
+vector::remove are the reason access()/remove() are left out).
+
+The headers those functions come from are included ABOVE the macros, so the
+engine's own later #include <sys/stat.h> etc. are guarded no-ops and cannot be
+re-expanded inside declarations.
+*/
+#if defined(PS3) && defined(ACPS3_PATH_WRAP) && !defined(ACPS3_NO_PATH_WRAP)
+
+    #define fopen(p, m)      acps3_fopen((p), (m))
+    #define opendir(p)       acps3_opendir((p))
+    #define mkdir(p, m)      acps3_mkdir((p), (m))
+    #define rename(a, b)     acps3_rename((a), (b))
+    #define stat(p, s)       acps3_stat((p), (s))
+    #define lstat(p, s)      acps3_lstat((p), (s))
+
+#endif // PS3 && ACPS3_PATH_WRAP
+
+#endif // ACPS3_PLATFORM_H

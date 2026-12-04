@@ -784,9 +784,8 @@ void save_world(char *mname, bool skipoptimise, bool addcomfort)
     if(hx.maxlen) tmp.headersize += writeextra = clamp(hx.maxlen, 0, MAXHEADEREXTRA);
     tmp.maprevision += advancemaprevision;
     DEBUG("version " << tmp.version << " headersize " << tmp.headersize << " entities " << tmp.numents << " factor " << tmp.sfactor << " revision " << tmp.maprevision);
-    lilswap(&tmp.version, 4); // version, headersize, sfactor, numents
-    lilswap(&tmp.waterlevel, 1);
-    lilswap(&tmp.maprevision, 4); // maprevision, ambient, flags, timestamp
+    mapheader_lilswap_base(&tmp); // version, headersize, sfactor, numents
+    mapheader_lilswap_tail(&tmp); // waterlevel, maprevision, ambient, flags, timestamp (+reserved)
     f->write(&tmp, sizeof(header));
     if(writeextra) f->write(hx.buf, writeextra);
     delete[] hx.buf;
@@ -796,8 +795,7 @@ void save_world(char *mname, bool skipoptimise, bool addcomfort)
     {
         persistent_entity &tmp = sortedents[i].e;
         clampentityattributes(tmp);
-        lilswap((short *)&tmp, 4);
-        lilswap(&tmp.attr5, 1);
+        entity_lilswap(&tmp);
         f->write(&tmp, sizeof(persistent_entity));
     }
 
@@ -866,9 +864,8 @@ void save_world9(char *mname)
     tmp.maprevision += advancemaprevision;
     tmp.flags = 0;
     tmp.waterlevel /= WATERLEVELSCALING;
-    lilswap(&tmp.version, 4); // version, headersize, sfactor, numents
-    lilswap(&tmp.waterlevel, 1);
-    lilswap(&tmp.maprevision, 4); // maprevision, ambient, flags, timestamp
+    mapheader_lilswap_base(&tmp); // version, headersize, sfactor, numents
+    mapheader_lilswap_tail(&tmp); // waterlevel, maprevision, ambient, flags, timestamp (+reserved)
     f->write(&tmp, sizeof(header));
     int ne = hdr.numents, ec = 0;
     loopv(ents)
@@ -883,7 +880,7 @@ void save_world9(char *mname)
             tmp.attr3 /= entscale[tmp.type][2];
             tmp.attr4 /= entscale[tmp.type][3];
             if(tmp.attr5 || tmp.attr6 || tmp.attr7) conoutf("\f3lost some attributes for entity #%d (%d)", i, ++ec);
-            lilswap((short *)&tmp, 4);
+            entity_lilswap(&tmp);
             f->write(&tmp, 12);
         }
     }
@@ -954,7 +951,7 @@ int load_world(char *mname)        // still supports all map formats that have e
     memset(&tmp, 0, sizeof_header);
     if(f->read(&tmp, sizeof_baseheader) != sizeof_baseheader ||
        (strncmp(tmp.head, "CUBE", 4)!=0 && strncmp(tmp.head, "ACMP",4)!=0)) { conoutf("\f3while reading map: header malformatted (1)"); delete f; return -3; }
-    lilswap(&tmp.version, 4); // version, headersize, sfactor, numents
+    mapheader_lilswap_base(&tmp); // version, headersize, sfactor, numents
     if(tmp.version > MAPVERSION) { conoutf("\f3this map requires a newer version of AssaultCube"); delete f; return -4; }
     if(tmp.sfactor<SMALLEST_FACTOR || tmp.sfactor>LARGEST_FACTOR || tmp.numents > MAXENTITIES) { conoutf("\f3illegal map size"); delete f; return -5; }
     tmp.headersize = fixmapheadersize(tmp.version, tmp.headersize);
@@ -984,9 +981,8 @@ int load_world(char *mname)        // still supports all map formats that have e
     int res = 0;
     if(hdr.version>=4)
     {
-        lilswap(&hdr.waterlevel, 1);
+        mapheader_lilswap_tail(&hdr); // waterlevel, maprevision, ambient, flags, timestamp (+reserved)
         if(!hdr.watercolor[3]) setwatercolor();
-        lilswap(&hdr.maprevision, 4); // maprevision, ambient, flags, timestamp
         curmaprevision = hdr.maprevision;
     }
     else
@@ -1010,9 +1006,8 @@ int load_world(char *mname)        // still supports all map formats that have e
     {
         persistent_entity &e = tempents[i];
         f->read(&e, oldentityformat ? 12 : sizeof(persistent_entity));
-        lilswap((short *)&e, 4);
+        entity_lilswap(&e);
         if(oldentityformat) e.attr5 = e.attr6 = e.attr7 = 0;
-        else lilswap(&e.attr5, 1);
         if(e.type == LIGHT && e.attr1 >= 0)
         {
             if(!e.attr2) e.attr2 = 255; // needed for MAPVERSION<=2
@@ -1201,8 +1196,7 @@ char *getfiledesc(const char *dir, const char *name, const char *ext) // extract
         demoheader hdr;
         if(f->read(&hdr, sizeof(demoheader))!=sizeof(demoheader) || memcmp(hdr.magic, DEMO_MAGIC, sizeof(hdr.magic))) { delete f; return NULL; }
         delete f;
-        lilswap(&hdr.version, 1);
-        lilswap(&hdr.protocol, 1);
+        demoheader_lilswap(&hdr);
         const char *tag = "(incompatible file) ";
         if(hdr.version == DEMO_VERSION)
         {
@@ -1229,7 +1223,7 @@ char *getfiledesc(const char *dir, const char *name, const char *ext) // extract
         header hdr;
         if(f->read(&hdr, sizeof(header))!=sizeof(header) || (strncmp(hdr.head, "CUBE", 4) && strncmp(hdr.head, "ACMP",4))) { delete f; return NULL; }
         delete f;
-        lilswap(&hdr.version, 1);
+        mapheader_lilswap_base(&hdr);
         filtertext(hdr.maptitle, hdr.maptitle, FTXT__MAPMSG, 127);
         formatstring(text)("%s%s", (hdr.version>MAPVERSION) ? "(incompatible file) " : "", hdr.maptitle);
         text[DHDR_DESCCHARS - 1] = '\0';

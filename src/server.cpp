@@ -895,7 +895,7 @@ int demoworkerthread(void *logfileprefix) // demo worker thread: compress demo d
                 defformatstring(text)("SERVDEMOEND<%s>", msg);
                 ed25519_sign((uchar*)msg, NULL, (uchar*)text, strlen(text), ssk);
                 int stamp[3] = { -1, -1, TIGERHASHSIZE + 64 };
-                lilswap(stamp, 3);
+                lilswap_if(stamp, 3); // end-of-demo record, little-endian like all demo records
                 s.gz->write(stamp, sizeof(stamp));
                 s.gz->write(s.tiger, TIGERHASHSIZE);
                 s.gz->write(msg, 64);
@@ -957,7 +957,7 @@ void writedemo(int chan, void *data, int len)
     int stamp[3] = { sg->gamemillis, chan, len };
     if(demorecord->rb->maxsize() - demorecord->rb->length() > int(sizeof(stamp)) + len)
     {
-        lilswap(stamp, 3);
+        lilswap_if(stamp, 3);
         demorecord->rb->add((uchar *)stamp, sizeof(stamp));
         tigerhash_add(demorecord->tiger, (uchar *)stamp, sizeof(stamp), demorecord->tigerstate);
         demorecord->rb->add((uchar *)data, len);
@@ -1053,8 +1053,7 @@ void setupdemorecord()
     memcpy(hdr.magic, DEMO_MAGIC, sizeof(hdr.magic));
     hdr.version = DEMO_VERSION;
     hdr.protocol = SERVER_PROTOCOL_VERSION;
-    lilswap(&hdr.version, 1);
-    lilswap(&hdr.protocol, 1);
+    demoheader_lilswap(&hdr); // .dmo is little-endian on disk, always
     defformatstring(desc)("%s, %s, %s %s", modestr(gamemode, false), behindpath(sg->smapname), asctimestr(), sg->servdesc_current);
     if(strlen(desc) > DHDR_DESCCHARS)
         formatstring(desc)("%s, %s, %s %s", modestr(gamemode, true), behindpath(sg->smapname), asctimestr(), sg->servdesc_current);
@@ -1227,8 +1226,7 @@ void setupdemoplayback()
         formatstring(msg)("\"%s\" is not a demo file", file);
     else
     {
-        lilswap(&hdr.version, 1);
-        lilswap(&hdr.protocol, 1);
+        demoheader_lilswap(&hdr);
         if(hdr.version!=DEMO_VERSION) formatstring(msg)("demo \"%s\" requires an %s version of AssaultCube", file, hdr.version<DEMO_VERSION ? "older" : "newer");
         else if(hdr.protocol != PROTOCOL_VERSION && !(hdr.protocol < 0 && hdr.protocol == -PROTOCOL_VERSION)) formatstring(msg)("demo \"%s\" requires an %s version of AssaultCube", file, hdr.protocol<PROTOCOL_VERSION ? "older" : "newer");
         demoprotocol = hdr.protocol;
@@ -1250,7 +1248,7 @@ void setupdemoplayback()
         enddemoplayback();
         return;
     }
-    lilswap(&nextplayback, 1);
+    lilswap_if(&nextplayback, 1);
 }
 
 void readdemo()
@@ -1265,8 +1263,8 @@ void readdemo()
             enddemoplayback();
             return;
         }
-        lilswap(&chan, 1);
-        lilswap(&len, 1);
+        lilswap_if(&chan, 1);
+        lilswap_if(&len, 1);
         ENetPacket *packet = enet_packet_create(NULL, len, 0);
         if(!packet || demoplayback->read(packet->data, len)!=len)
         {
@@ -1281,7 +1279,7 @@ void readdemo()
             enddemoplayback();
             return;
         }
-        lilswap(&nextplayback, 1);
+        lilswap_if(&nextplayback, 1);
     }
 }
 

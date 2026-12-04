@@ -1,0 +1,344 @@
+/* ps3gl_vertices.c -- GL-to-RSX: the vertex ring in RSX memory and the
+ * immediate-mode accumulator.
+ *
+ * AC's world/HUD/model geometry arrives through client arrays (rendercubes.cpp
+ * fills a vertex[] and calls glMultiDrawArrays; vertmodel.h calls
+ * glDrawElements), while text, particles, the HUD and the editor use
+ * glBegin/glEnd. Both paths converge on ps3gl_draw_vertices(), which is the
+ * only place that speaks RSX draw commands.
+ */
+
+#include "ps3gl.h"
+
+/* ---------------------------------------------------------------- */
+/* Ring buffer                                                      */
+/* ---------------------------------------------------------------- */
+
+void ps3gl_vring_init(void)
+{
+    static const int seg_labels[PS3GL_VRING_SEGMENTS] = {
+        PS3GL_LABEL_VRING_SEG0, PS3GL_LABEL_VRING_SEG1
+    };
+    int i;
+
+    ps3gl.vring.seg_capacity = PS3GL_VRING_SIZE / PS3GL_VRING_SEGMENTS;
+    ps3gl.vring.base = (uint8_t *)rsxMemalign(128, PS3GL_VRING_SIZE);
+    if (!ps3gl.vring.base) {
+        ps3gl_log("[ps3gl] FATAL: vertex ring allocation failed (%u bytes)\n",
+                  (unsigned)PS3GL_VRING_SIZE);
+        return;
+    }
+    rsxAddressToOffset(ps3gl.vring.base, &ps3gl.vring.base_off);
+    ps3gl.vring.head = 0;
+    ps3gl.vring.cur_seg = 0;
+
+    /* One backend label per segment. begin_frame waits for the label written by
+     * the frame that used this segment two frames ago before reusing it. */
+    for (i = 0; i < PS3GL_VRING_SEGMENTS; i++) {
+        ps3gl.vring.fence_label[i] =
+            (uint32_t *)gcmGetLabelAddress((u8)seg_labels[i]);
+        ps3gl.vring.fence_val[i] = 0;
+        if (ps3gl.vring.fence_label[i])
+            *ps3gl.vring.fence_label[i] = 0;
+    }
+
+    ps3gl_log("[ps3gl] vertex ring: %u bytes (%d x %u)\n",
+              (unsigned)PS3GL_VRING_SIZE, PS3GL_VRING_SEGMENTS,
+              (unsigned)ps3gl.vring.seg_capacity);
+}
+
+void ps3gl_vring_shutdown(void)
+{
+    if (ps3gl.vring.base) {
+        rsxFree(ps3gl.vring.base);
+        ps3gl.vring.base = NULL;
+    }
+}
+
+void *ps3gl_vring_alloc_raw(uint32_t bytes, uint32_t *out_offset)
+{
+    uint32_t head;
+
+    if (!ps3gl.vring.base || !bytes)
+        return NULL;
+
+    head = ps3gl.vring.head;
+    if (head + bytes > ps3gl.vring.seg_capacity) {
+        /* Never wrap mid-frame: a segment holds a whole frame, and a short one
+         * loses this draw (counted) instead of overwriting in-flight data. */
+        ps3gl.vring.drops++;
+        return NULL;
+    }
+
+    ps3gl.vring.head = (head + bytes + 127u) & ~127u;
+    ps3gl.stats.vring_bytes += bytes;
+
+    if (out_offset)
+        *out_offset = ps3gl.vring.base_off
+                    + (uint32_t)ps3gl.vring.cur_seg * ps3gl.vring.seg_capacity
+                    + head;
+    return ps3gl.vring.base
+         + (uint32_t)ps3gl.vring.cur_seg * ps3gl.vring.seg_capacity
+         + head;
+}
+
+ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset)
+{
+    uint32_t bytes = (uint32_t)count * PS3GL_VERTEX_SIZE;
+    return (ps3gl_vertex_t *)ps3gl_vring_alloc_raw(bytes, out_offset);
+}
+
+void ps3gl_wait_idle(gcmContextData *ctx)
+{
+    if (!ctx || !ps3gl_ptr)
+        return;
+#ifdef PS3GL_HOST_NULL
+    /* No GPU to drain: the label would never be written, so the poll below
+     * would spin forever. The fence bookkeeping still runs. */
+    (void)ctx;
+#else
+    {
+        static volatile uint32_t *label = NULL;
+        static uint32_t value = 0;
+        int waited = 0;
+
+        ps3gl_flush_imm();
+
+        if (!label) {
+            label = (volatile uint32_t *)gcmGetLabelAddress(PS3GL_LABEL_WAIT_IDLE);
+            if (!label) { rsxFlushBuffer(ctx); return; }
+            *label = 0;
+        }
+        value++;
+        rsxSetWriteBackendLabel(ctx, PS3GL_LABEL_WAIT_IDLE, value);
+        rsxFlushBuffer(ctx);
+        while (*label != value && waited < 20000) {
+            usleep(10);
+            waited++;
+        }
+        if (*label != value)
+            ps3gl_log("[ps3gl] WARNING: wait-idle fence timed out (%u/%u)\n",
+                      (unsigned)value, (unsigned)*label);
+    }
+#endif
+}
+
+/* GL primitive -> GCM primitive. The RSX understands strips, fans, quads and
+ * line loops natively, so nothing is expanded on the CPU. */
+uint32_t ps3gl_gl_to_gcm_prim(GLenum mode)
+{
+    switch (mode) {
+    case GL_POINTS:         return GCM_TYPE_POINTS;
+    case GL_LINES:          return GCM_TYPE_LINES;
+    case GL_LINE_LOOP:      return GCM_TYPE_LINE_LOOP;
+    case GL_LINE_STRIP:     return GCM_TYPE_LINE_STRIP;
+    case GL_TRIANGLES:      return GCM_TYPE_TRIANGLES;
+    case GL_TRIANGLE_STRIP: return GCM_TYPE_TRIANGLE_STRIP;
+    case GL_TRIANGLE_FAN:   return GCM_TYPE_TRIANGLE_FAN;
+    case GL_QUADS:
+    case GL_QUAD_STRIP:     return GCM_TYPE_QUADS;
+    case GL_POLYGON:        return GCM_TYPE_TRIANGLE_FAN;
+    default:                return GCM_TYPE_TRIANGLES;
+    }
+}
+
+/* ---------------------------------------------------------------- */
+/* Immediate mode                                                   */
+/* ---------------------------------------------------------------- */
+
+/* Texture matrix: AC's water reflection pass loads a projective matrix into
+ * GL_TEXTURE and then supplies object-space texcoords. The shared q3 vertex
+ * program has no texture-matrix input, so the transform (and the projective
+ * divide) happens here, per vertex. */
+static void apply_texmat(int tmu, float *u, float *v)
+{
+    const ps3gl_matstack_t *s = &ps3gl.tex[tmu];
+    const float *m = s->stack[s->depth];
+    float in_u, in_v, o[4];
+
+    if (s->identity)
+        return;
+
+    in_u = *u;
+    in_v = *v;
+
+    o[0] = m[0] * in_u + m[4] * in_v + m[12];
+    o[1] = m[1] * in_u + m[5] * in_v + m[13];
+    o[2] = m[2] * in_u + m[6] * in_v + m[14];
+    o[3] = m[3] * in_u + m[7] * in_v + m[15];
+
+    if (o[3] > 1e-6f || o[3] < -1e-6f) {
+        *u = o[0] / o[3];
+        *v = o[1] / o[3];
+    } else {
+        *u = o[0];
+        *v = o[1];
+    }
+}
+
+static void imm_emit(float x, float y, float z)
+{
+    ps3gl_vertex_t *v;
+    float u0, v0, u1, v1;
+
+    if (ps3gl.imm.count >= PS3GL_MAX_VERTS) {
+        /* A single glBegin block larger than the batch buffer: flush it and
+         * carry on (RSX topologies restart, so a strip/fan loses one primitive
+         * per overflow -- counted, never silent). */
+        ps3gl_log("[ps3gl] WARNING: immediate batch overflow at %d verts\n",
+                  ps3gl.imm.count);
+        ps3gl_flush_imm();
+    }
+
+    v = &ps3gl.imm.buf[ps3gl.imm.count++];
+    v->x = x; v->y = y; v->z = z; v->w = 1.0f;
+
+    u0 = ps3gl.imm.u0; v0 = ps3gl.imm.v0;
+    u1 = ps3gl.imm.u1; v1 = ps3gl.imm.v1;
+    apply_texmat(0, &u0, &v0);
+    apply_texmat(1, &u1, &v1);
+    v->u0 = u0; v->v0 = v0;
+    v->u1 = u1; v->v1 = v1;
+    v->color = ps3gl_scale_color(ps3gl.imm.color, ps3gl_rs_scale_rgb());
+}
+
+void glBegin(GLenum mode)
+{
+    if (!ps3gl_ptr) return;
+    if (ps3gl.imm.count)
+        ps3gl_flush_imm();
+    ps3gl.imm.prim = mode;
+    ps3gl.imm.count = 0;
+}
+
+void glEnd(void)
+{
+    if (!ps3gl_ptr) return;
+    if (ps3gl.imm.count)
+        ps3gl_flush_imm();
+}
+
+void glVertex2f(GLfloat x, GLfloat y) { imm_emit(x, y, 0.0f); }
+void glVertex2d(GLdouble x, GLdouble y) { imm_emit((float)x, (float)y, 0.0f); }
+void glVertex2i(GLint x, GLint y) { imm_emit((float)x, (float)y, 0.0f); }
+void glVertex3f(GLfloat x, GLfloat y, GLfloat z) { imm_emit(x, y, z); }
+void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) { (void)w; imm_emit(x, y, z); }
+
+void glVertex3fv(const GLfloat *v)
+{
+    if (!v) return;
+    imm_emit(v[0], v[1], v[2]);
+}
+
+void glTexCoord2f(GLfloat s, GLfloat t)
+{
+    if (!ps3gl_ptr) return;
+    ps3gl.imm.u0 = s;
+    ps3gl.imm.v0 = t;
+}
+
+void glTexCoord2i(GLint s, GLint t)
+{
+    glTexCoord2f((GLfloat)s, (GLfloat)t);
+}
+
+void glTexCoord2fv(const GLfloat *v)
+{
+    if (!v) return;
+    glTexCoord2f(v[0], v[1]);
+}
+
+void glTexCoord3f(GLfloat s, GLfloat t, GLfloat r)
+{
+    (void)r;
+    glTexCoord2f(s, t);
+}
+
+void glMultiTexCoord2fARB(GLenum target, GLfloat s, GLfloat t)
+{
+    int tmu;
+    if (!ps3gl_ptr) return;
+    tmu = (int)(target - GL_TEXTURE0_ARB);
+    if (tmu == 0) { ps3gl.imm.u0 = s; ps3gl.imm.v0 = t; }
+    else if (tmu == 1) { ps3gl.imm.u1 = s; ps3gl.imm.v1 = t; }
+}
+
+void glMultiTexCoord2f(GLenum target, GLfloat s, GLfloat t)
+{
+    glMultiTexCoord2fARB(target, s, t);
+}
+
+void glMultiTexCoord3fARB(GLenum target, GLfloat s, GLfloat t, GLfloat r)
+{
+    (void)r;
+    glMultiTexCoord2fARB(target, s, t);
+}
+
+void glMultiTexCoord3f(GLenum target, GLfloat s, GLfloat t, GLfloat r)
+{
+    (void)r;
+    glMultiTexCoord2fARB(target, s, t);
+}
+
+/* ---------------------------------------------------------------- */
+/* Colors                                                           */
+/* ---------------------------------------------------------------- */
+
+void glColor3f(GLfloat r, GLfloat g, GLfloat b)
+{
+    if (!ps3gl_ptr) return;
+    ps3gl.imm.color = ps3gl_pack_color(r, g, b, 1.0f);
+}
+
+void glColor3d(GLdouble r, GLdouble g, GLdouble b)
+{
+    glColor3f((GLfloat)r, (GLfloat)g, (GLfloat)b);
+}
+
+void glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+{
+    if (!ps3gl_ptr) return;
+    ps3gl.imm.color = ps3gl_pack_color(r, g, b, a);
+}
+
+void glColor3fv(const GLfloat *v)
+{
+    if (!v) return;
+    glColor3f(v[0], v[1], v[2]);
+}
+
+void glColor4fv(const GLfloat *v)
+{
+    if (!v) return;
+    glColor4f(v[0], v[1], v[2], v[3]);
+}
+
+void glColor3ubv(const GLubyte *v)
+{
+    if (!v) return;
+    if (ps3gl_ptr) ps3gl.imm.color = ps3gl_pack_color_ub(v[0], v[1], v[2], 255);
+}
+
+void glColor4ubv(const GLubyte *v)
+{
+    if (!v) return;
+    if (ps3gl_ptr) ps3gl.imm.color = ps3gl_pack_color_ub(v[0], v[1], v[2], v[3]);
+}
+
+void glColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
+{
+    if (!ps3gl_ptr) return;
+    ps3gl.imm.color = ps3gl_pack_color_ub(r, g, b, a);
+}
+
+/* ps3gl's vertex carries no normal: AC never enables GL_LIGHTING (all lighting is
+ * baked into vertex colors/lightmaps), so normals have no consumer. */
+void glNormal3fv(const GLfloat *v)
+{
+    (void)v;
+}
+
+void glNormalPointer(GLenum type, GLsizei stride, const void *ptr)
+{
+    (void)type; (void)stride; (void)ptr;
+}

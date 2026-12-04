@@ -460,7 +460,7 @@ enet_uint32 adler(unsigned char *data, size_t len)
 
 bool isbigendian()
 {
-    return !*(const uchar *)&islittleendian;
+    return endianswapping();   // endian layer (tools.h): host detection, overridable by endianswapforcetest()
 }
 
 void strtoupper(char *t, const char *s)

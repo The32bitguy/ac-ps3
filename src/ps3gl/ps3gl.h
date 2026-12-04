@@ -1,0 +1,530 @@
+/*
+ * ps3gl.h -- OpenGL 1.1 (+ selected ARB/EXT) fixed-function subset implemented
+ * directly on RSX/GCM, adapted for AssaultCube from the xash3d PS3 port's ps3gl.
+ *
+ * Design in one paragraph: the RSX has no fixed-function pipeline, so ps3gl
+ * keeps the entire GL 1.x state machine on the PPE (matrix stacks, texenv
+ * combine, enables, client arrays), expands immediate-mode and client-array
+ * draws into one interleaved 36-byte vertex, writes those into a ring buffer in
+ * RSX memory, and issues one rsxDrawVertexArray per batch with the states
+ * applied and a fragment program selected by the texenv state. The vertex
+ * program is shared; only the fragment program changes.
+ *
+ * Build modes:
+ *   -DPS3GL_HOST_NULL   desktop build: rsx/gcm entry points are neutralized
+ *                       (src/ps3gl/host/), everything else -- state, matrices,
+ *                       batching, texenv selection, display lists -- runs and is
+ *                       asserted by tools/tests/glshim_test.c.
+ *   (default)           PS3: PSL1GHT <ppu-types.h>, <rsx/rsx.h>, real GCM.
+ */
+
+#ifndef PS3GL_H
+#define PS3GL_H
+
+#include <stdint.h>
+#include <string.h>
+
+#ifdef PS3GL_HOST_NULL
+#include <rsx/rsx.h>
+#else
+/* PSL1GHT's rsx headers declare foo() instead of foo(void); same vendor-header
+ * wrap as the samples (io/pad.h, net/net.h, sys/thread.h). */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstrict-prototypes"
+#pragma GCC diagnostic ignored "-Wold-style-definition"
+#include <ppu-types.h>
+#include <rsx/rsx.h>
+#include <rsx/gcm_sys.h>
+#pragma GCC diagnostic pop
+#endif
+
+#include <GL/gl.h>
+
+/* ---------------------------------------------------------------- */
+/* Limits                                                           */
+/* ---------------------------------------------------------------- */
+#define PS3GL_MAX_TMUS          2       /* AC uses at most TMU0+TMU1 */
+#define PS3GL_MAX_MATRIX_STACK  32
+#define PS3GL_MAX_TEXTURES      2048
+#define PS3GL_MAX_VERTS         16384   /* immediate-mode batch size */
+/* Two segments, never wrapped mid-frame: one segment must hold a whole frame's
+ * vertices (36 B each). Sized from the xash port's measurement that 1 MB
+ * overflowed at 1080p and 16 MB holds ~466k verts -- AC's worst case (a big map
+ * with models and shadows) stays well under 200k. */
+#define PS3GL_VRING_SIZE        (32 * 1024 * 1024)
+#define PS3GL_VRING_SEGMENTS    2
+#define PS3GL_MAX_PROGRAMS      12      /* texenv -> fragment program slots */
+#define PS3GL_PROGRAM_COUNT     10      /* semantic keys: see ps3gl_shaders.c */
+#define PS3GL_MAX_LISTS         512
+#define PS3GL_MAX_LIST_CMDS     8192
+
+/* Hardware fence label indices (16 are reserved by the system). */
+#define PS3GL_LABEL_VRING_SEG0  64
+#define PS3GL_LABEL_VRING_SEG1  66
+#define PS3GL_LABEL_WAIT_IDLE   67
+
+/* Dirty state groups, applied once per batch by ps3gl_apply_states(). */
+#define PS3GL_DIRTY_BLEND       0x0001u
+#define PS3GL_DIRTY_ALPHA       0x0002u
+#define PS3GL_DIRTY_DEPTH       0x0004u
+#define PS3GL_DIRTY_STENCIL     0x0008u
+#define PS3GL_DIRTY_VIEWPORT    0x0010u
+#define PS3GL_DIRTY_CULL        0x0020u
+#define PS3GL_DIRTY_SCISSOR     0x0040u
+#define PS3GL_DIRTY_COLORMASK   0x0080u
+#define PS3GL_DIRTY_POLYOFFSET  0x0100u
+#define PS3GL_DIRTY_SHADE       0x0200u
+#define PS3GL_DIRTY_ALL         0xFFFFu
+
+/* ARGB remap: identity. PSL1GHT spells this GCM_TEXTURE_REMAP_REMAP << 14 etc;
+ * keep the local constant so the host mirror and the console agree. */
+#define PS3GL_TEX_REMAP_IDENTITY 0x00AAE4u
+
+/* ---------------------------------------------------------------- */
+/* Vertex format                                                    */
+/* ---------------------------------------------------------------- */
+/* 36-byte interleaved vertex: pos(16) + tc0(8) + tc1(8) + color(4).
+ * The q3 VP/FP pair shipped in shaders/ consumes exactly these attributes
+ * (ATTR0 pos, ATTR3 color, ATTR8 tc0, ATTR9 tc1), which is why the format is
+ * kept byte-identical to the xash variant. */
+#pragma pack(push, 1)
+typedef struct {
+    float    x, y, z, w;
+    float    u0, v0;
+    float    u1, v1;
+    uint32_t color;        /* A8R8G8B8, big-endian byte order */
+} ps3gl_vertex_t;
+#pragma pack(pop)
+
+#define PS3GL_VERTEX_SIZE       36
+#define PS3GL_VATTR_POS_OFF     0
+#define PS3GL_VATTR_TC0_OFF     16
+#define PS3GL_VATTR_TC1_OFF     24
+#define PS3GL_VATTR_COLOR_OFF   32
+
+/* ---------------------------------------------------------------- */
+/* Texenv combine state                                             */
+/* ---------------------------------------------------------------- */
+/* Normalized codes, used both by the shader-key lookup and by the null build's
+ * assertions. Anything else maps to PS3GL_TEX_UNKNOWN and the draw falls back
+ * to the plain modulate program. */
+#define PS3GL_TEX_UNKNOWN       0xFF
+
+#define PS3GL_TEXSRC_TEXTURE    0
+#define PS3GL_TEXSRC_PREVIOUS   1
+#define PS3GL_TEXSRC_CONSTANT   2
+#define PS3GL_TEXSRC_PRIMARY    3
+
+#define PS3GL_TEXOP_SRC_COLOR           0
+#define PS3GL_TEXOP_ONE_MINUS_SRC_COLOR 1
+#define PS3GL_TEXOP_SRC_ALPHA           2
+#define PS3GL_TEXOP_ONE_MINUS_SRC_ALPHA 3
+
+#define PS3GL_COMBINE_REPLACE     0
+#define PS3GL_COMBINE_MODULATE    1
+#define PS3GL_COMBINE_ADD         2
+#define PS3GL_COMBINE_INTERPOLATE 3
+#define PS3GL_COMBINE_SUBTRACT    4
+#define PS3GL_COMBINE_DOT3        5
+
+typedef struct {
+    GLenum combine;
+    GLenum src[3];
+    GLenum op[3];
+    GLint  scale;
+} ps3gl_texfunc_t;
+
+typedef struct {
+    GLenum          mode;       /* GL_MODULATE / GL_REPLACE / ... / GL_COMBINE_ARB */
+    ps3gl_texfunc_t rgb;
+    ps3gl_texfunc_t alpha;
+    float           color[4];   /* GL_TEXTURE_ENV_COLOR */
+} ps3gl_texenv_t;
+
+/* ---------------------------------------------------------------- */
+/* Objects and stacks                                               */
+/* ---------------------------------------------------------------- */
+typedef struct {
+    int      glname;        /* -1 = free */
+    uint8_t *data;          /* CPU shadow, ARGB8, level 0 only (see KEEP_TEXEL_SHADOW) */
+    uint32_t offset;        /* RSX memory offset of the texel block */
+    uint16_t width, height;
+    uint8_t  bpp;           /* bytes per texel in `data` (4) */
+    uint8_t  num_levels;    /* levels uploaded so far */
+    uint8_t  has_alpha;
+    uint8_t  wrap_s, wrap_t, min_filter, mag_filter;
+    int      dirty;
+    int      content_dirty;
+    gcmTexture gcm_tex;
+} ps3gl_texture_t;
+
+typedef struct {
+    ps3gl_texture_t *bound;
+    int              enabled;
+    int              dirty;
+    ps3gl_texenv_t   env;
+} ps3gl_tmu_t;
+
+typedef struct {
+    float stack[PS3GL_MAX_MATRIX_STACK][16];
+    int   depth;
+    int   dirty;
+    int   identity;   /* top of stack == identity; the texture matrix checks this
+                       * per vertex, so it must not be a memcmp in the hot loop */
+} ps3gl_matstack_t;
+
+/* Client array pointer (GL's glVertexPointer & co) */
+typedef struct {
+    const void *ptr;
+    GLint       size;
+    GLenum      type;
+    GLsizei     stride;
+} ps3gl_array_ptr_t;
+
+/* Display-list command: a recorded draw with its client-array snapshot. AC's
+ * vertmodel.h compiles static mapmodel/playermodel draws once and replays them
+ * per frame; the client arrays stay valid for the life of the model. */
+typedef struct {
+    GLenum  mode;
+    GLsizei count;
+    GLenum  type;
+    uint16_t *indices;      /* private copy of the index data, NULL for DrawArrays */
+    GLint   first;
+    ps3gl_array_ptr_t va_vertex, va_color, va_texcoord[PS3GL_MAX_TMUS];
+    int     tmu_enable_bits;
+} ps3gl_list_cmd_t;
+
+typedef struct {
+    int                used;
+    int                valid;
+    int                ncmds;
+    ps3gl_list_cmd_t  *cmds;
+} ps3gl_list_t;
+
+/* Replay/compile bookkeeping */
+typedef struct {
+    int  compiling;         /* inside glNewList */
+    int  executing;         /* inside glCallList (recording suppressed) */
+    int  cur_list;          /* index into lists[] */
+    int  overflowed;
+} ps3gl_list_state_t;
+
+/* Per-frame and cumulative counters. Always maintained, in both build modes:
+ * this is what the host test asserts and what the on-console HUD prints. */
+typedef struct {
+    uint32_t frame;
+    uint32_t flushes;          /* immediate-mode -> RSX batches */
+    uint32_t array_draws;      /* glDrawElements/glDrawArrays -> batches */
+    uint32_t list_draws;
+    uint32_t clear_calls;
+    uint32_t verts;            /* vertices handed to RSX this frame */
+    uint32_t max_batch_verts;  /* high-water mark of one batch */
+    uint32_t vring_bytes;      /* ring bytes consumed this frame */
+    uint32_t texenv_unknown;   /* draws whose texenv had no program */
+    uint32_t texenv_keys[PS3GL_MAX_PROGRAMS];
+} ps3gl_stats_t;
+
+/* ---------------------------------------------------------------- */
+/* Global state                                                     */
+/* ---------------------------------------------------------------- */
+typedef struct {
+    gcmContextData *ctx;
+    uint32_t        screen_w, screen_h;
+
+    uint32_t        dirty;
+
+    struct {
+        int      blend_enable;
+        uint16_t blend_src, blend_dst;
+        int      alpha_test_enable;
+        uint32_t alpha_func, alpha_ref;
+        int      depth_test_enable;
+        int      depth_mask;
+        uint32_t depth_func;
+        int      cull_enable;
+        uint32_t cull_face, front_face;
+        int      scissor_enable;
+        int16_t  scissor_x, scissor_y;
+        uint16_t scissor_w, scissor_h;
+        int16_t  vp_x, vp_y;
+        uint16_t vp_w, vp_h;
+        int      color_mask_r, color_mask_g, color_mask_b, color_mask_a;
+        int      polyoffset_fill;
+        float    polyoffset_factor, polyoffset_units;
+        uint32_t shade_model;
+        float    line_width;
+        int      polygon_mode;          /* GL_FILL / GL_LINE */
+        int      stencil_enable;
+        int      stencil_twoside;
+        uint32_t stencil_write_mask;
+        struct {
+            uint32_t func, ref, mask;
+            uint32_t sfail, zfail, zpass;
+        } stencil[2];                   /* [0]=front [1]=back (separate/two-side) */
+        uint32_t clear_color;           /* packed ARGB */
+        float    clear_color_f[4];
+        float    clear_depth;
+        uint32_t clear_stencil;
+    } rs;
+
+    struct {
+        int    enabled;
+        GLenum mode;
+        float  density;
+        float  start, end;
+        float  color[4];
+    } fog;
+
+    int              active_tmu;
+    int              client_active_tmu;
+    ps3gl_tmu_t      tmu[PS3GL_MAX_TMUS];
+
+    GLenum           matrix_mode;
+    ps3gl_matstack_t mv;
+    ps3gl_matstack_t proj;
+    ps3gl_matstack_t tex[PS3GL_MAX_TMUS];
+
+    struct {
+        ps3gl_vertex_t buf[PS3GL_MAX_VERTS];
+        int            count;
+        GLenum         prim;
+        float          u0, v0;
+        float          u1, v1;
+        uint32_t       color;
+    } imm;
+
+    ps3gl_array_ptr_t va_vertex;
+    ps3gl_array_ptr_t va_color;
+    ps3gl_array_ptr_t va_texcoord[PS3GL_MAX_TMUS];
+    /* glEnableClientState bits */
+    int               client_state;
+
+#define PS3GL_CS_VERTEX   0x01
+#define PS3GL_CS_COLOR    0x02
+#define PS3GL_CS_TEX0     0x04
+#define PS3GL_CS_TEX1     0x08
+
+    /* Vertex ring in RSX memory (see ps3gl_vertices.c) */
+    struct {
+        uint8_t *base;
+        uint32_t base_off;
+        uint32_t seg_capacity;
+        uint32_t head;
+        int      cur_seg;
+        uint32_t peak_head;
+        uint32_t *fence_label[PS3GL_VRING_SEGMENTS];
+        uint32_t  fence_val[PS3GL_VRING_SEGMENTS];
+        uint32_t  drops;
+    } vring;
+
+    ps3gl_texture_t textures[PS3GL_MAX_TEXTURES];
+    GLuint          tex_next_name;
+
+    struct {
+        int           loaded;
+        int           key;
+        const char   *name;
+        rsxVertexProgram   *vp;
+        void               *vp_ucode;
+        uint32_t            vp_ucode_size;
+        rsxProgramConst    *mvp_const;
+        rsxFragmentProgram *fp;
+        void               *fp_ucode;
+        uint32_t            fp_ucode_size;
+        uint32_t            fp_offset;
+    } programs[PS3GL_MAX_PROGRAMS];
+    int  active_program;
+    int  shader_key;
+    const char *shader_name;
+    uint32_t mvp_uploaded_gen;   /* last generation patched into the VP constants */
+
+    ps3gl_list_t       lists[PS3GL_MAX_LISTS];
+    ps3gl_list_state_t list;
+
+    ps3gl_stats_t stats;
+
+    /* glPixelStorei: only the alignment matters for AC (texture.cpp sets
+     * UNPACK_ALIGNMENT=1, main.cpp sets PACK_ALIGNMENT=1 for screenshots). */
+    GLint pixel_pack, pixel_unpack;
+} ps3gl_state_t;
+
+extern ps3gl_state_t *ps3gl_ptr;
+#define ps3gl (*ps3gl_ptr)
+
+/* AC is C++ and links against ps3gl built as C. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---------------------------------------------------------------- */
+/* Module init / frame                                              */
+/* ---------------------------------------------------------------- */
+gcmContextData *ps3gl_get_ctx(void);
+void ps3gl_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+int  ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h);
+void ps3gl_shutdown(void);
+void ps3gl_begin_frame(void);
+void ps3gl_end_frame(void);
+
+void ps3gl_states_init(void);
+void ps3gl_matrices_init(void);
+void ps3gl_textures_init(void);
+void ps3gl_vring_init(void);
+void ps3gl_shaders_init(void);
+void ps3gl_lists_init(void);
+
+void ps3gl_states_shutdown(void);
+void ps3gl_textures_shutdown(void);
+void ps3gl_vring_shutdown(void);
+void ps3gl_shaders_shutdown(void);
+void ps3gl_lists_shutdown(void);
+
+/* State application, called once before each batch. */
+void ps3gl_apply_states(void);
+void ps3gl_apply_matrices(void);
+void ps3gl_apply_textures(void);
+void ps3gl_apply_shader(void);
+
+/* Vertex ring. Returns NULL when the current segment is full. */
+ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset);
+void           *ps3gl_vring_alloc_raw(uint32_t bytes, uint32_t *out_offset);
+void            ps3gl_wait_idle(gcmContextData *ctx);
+uint32_t        ps3gl_frame_index(void);
+uint32_t        ps3gl_gl_to_gcm_prim(GLenum mode);
+
+/* Draw paths */
+void ps3gl_draw_vertices(const ps3gl_vertex_t *verts, int count, GLenum prim);
+void ps3gl_flush_imm(void);
+int  ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
+                                const void *indices, GLint first,
+                                ps3gl_vertex_t *out, int max_out);
+void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenum prim);
+void ps3gl_record_draw(GLenum mode, GLsizei count, GLenum type,
+                       const void *indices, GLint first);
+
+/* Texture helpers */
+ps3gl_texture_t *ps3gl_texture_find(GLuint name);
+ps3gl_texture_t *ps3gl_texture_alloc(GLuint name);
+void             ps3gl_defer_texture_free(void *data);
+
+/* Colour-buffer accessor implemented in ps3gl_glapi.c: RSX A8R8G8B8 surface,
+ * row 0 at the top, or NULL when there is no surface (host null build). */
+const void *ps3gl_get_color_buffer(uint32_t *pitch, uint32_t *width, uint32_t *height);
+void             ps3gl_flush_deferred_texture_frees(void);
+
+/* RGB scale from the live TMU0 texenv (AC's overbright "x 2"): folded into the
+ * emitted vertex color because no shipped fragment program can scale. */
+float ps3gl_rs_scale_rgb(void);
+
+/* Texenv / program selection */
+int         ps3gl_shader_key(void);
+const char *ps3gl_shader_key_name(int key);
+void        ps3gl_shader_select(int key);
+uint64_t    ps3gl_texenv_signature(const ps3gl_texenv_t *env);
+
+/* Inspection hooks (host test + console HUD) */
+const ps3gl_stats_t *ps3gl_stats(void);
+void  ps3gl_stats_reset_frame(void);
+int   ps3gl_matrix_depth(GLenum mode);
+const float *ps3gl_matrix_current(GLenum mode);
+const float *ps3gl_get_mvp(void);
+uint32_t ps3gl_get_mvp_generation(void);
+int   ps3gl_shader_key_current(void);
+const char *ps3gl_shader_name_current(void);
+void *ps3gl_GetProcAddress(const char *name);
+
+#ifdef __cplusplus
+}
+#endif
+
+/* ---------------------------------------------------------------- */
+/* Inline helpers                                                   */
+/* ---------------------------------------------------------------- */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static inline uint32_t ps3gl_pack_color(float r, float g, float b, float a)
+{
+    uint32_t ri = (uint32_t)(r * 255.0f + 0.5f);
+    uint32_t gi = (uint32_t)(g * 255.0f + 0.5f);
+    uint32_t bi = (uint32_t)(b * 255.0f + 0.5f);
+    uint32_t ai = (uint32_t)(a * 255.0f + 0.5f);
+    if (ri > 255) ri = 255;
+    if (gi > 255) gi = 255;
+    if (bi > 255) bi = 255;
+    if (ai > 255) ai = 255;
+    return (ri << 24) | (gi << 16) | (bi << 8) | ai;
+}
+
+static inline uint32_t ps3gl_pack_color_ub(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | a;
+}
+
+/* Multiply the RGB channels of a packed A8R8G8B8 color by `scale`, clamped.
+ * Alpha is deliberately untouched: GL_RGB_SCALE_ARB affects RGB only (AC's
+ * overbright pass relies on that). */
+static inline uint32_t ps3gl_scale_color(uint32_t c, float scale)
+{
+    uint32_t r, g, b, a;
+    if (scale > 0.999f && scale < 1.001f)
+        return c;
+    r = (uint32_t)(((c >> 24) & 0xFF) * scale);
+    g = (uint32_t)(((c >> 16) & 0xFF) * scale);
+    b = (uint32_t)(((c >>  8) & 0xFF) * scale);
+    a = c & 0xFF;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return (r << 24) | (g << 16) | (b << 8) | a;
+}
+
+static inline int ps3gl_texsrc_code(GLenum src)
+{
+    switch (src) {
+    case GL_TEXTURE:         return PS3GL_TEXSRC_TEXTURE;
+    case GL_PREVIOUS_ARB:    return PS3GL_TEXSRC_PREVIOUS;
+    case GL_CONSTANT_ARB:    return PS3GL_TEXSRC_CONSTANT;
+    case GL_PRIMARY_COLOR_ARB: return PS3GL_TEXSRC_PRIMARY;
+    default:                 return PS3GL_TEX_UNKNOWN;
+    }
+}
+
+static inline int ps3gl_texop_code(GLenum op)
+{
+    switch (op) {
+    case GL_SRC_COLOR:              return PS3GL_TEXOP_SRC_COLOR;
+    case GL_ONE_MINUS_SRC_COLOR:    return PS3GL_TEXOP_ONE_MINUS_SRC_COLOR;
+    case GL_SRC_ALPHA:              return PS3GL_TEXOP_SRC_ALPHA;
+    case GL_ONE_MINUS_SRC_ALPHA:    return PS3GL_TEXOP_ONE_MINUS_SRC_ALPHA;
+    default:                        return PS3GL_TEX_UNKNOWN;
+    }
+}
+
+static inline int ps3gl_texcombine_code(GLenum c)
+{
+    switch (c) {
+    case GL_REPLACE:        return PS3GL_COMBINE_REPLACE;
+    case GL_MODULATE:       return PS3GL_COMBINE_MODULATE;
+    case GL_ADD:            return PS3GL_COMBINE_ADD;
+    case GL_INTERPOLATE_ARB: return PS3GL_COMBINE_INTERPOLATE;
+    case GL_SUBTRACT_ARB:    return PS3GL_COMBINE_SUBTRACT;
+    case GL_DOT3_RGB_ARB:    return PS3GL_COMBINE_DOT3;
+    default:                return PS3GL_TEX_UNKNOWN;
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+static const float ps3gl_identity[16] = {
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1
+};
+
+#endif /* PS3GL_H */
