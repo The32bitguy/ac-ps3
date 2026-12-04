@@ -1,0 +1,13 @@
+vendor/AC/
+build-ps3-logs/
+*.o
+*.obj
+*.a
+*.elf
+*.self
+*.iso
+*.iso.*
+build/out/
+tools/tests/bin/
+__pycache__/
+*.log
