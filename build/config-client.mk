@@ -1,0 +1,170 @@
+# build/config-client.mk - settings for the *client* PS3 build
+# (build/Makefile.ps3client).  The dedicated-server half lives in config.mk;
+# this file is self-contained so the two wave-2 builds cannot break each other.
+#
+# Everything is derived from the location of this file, so the makefile works
+# from the repository root (make -f build/Makefile.ps3client) and from
+# anywhere else with an explicit -f.
+
+# e.g. "build" when invoked as "make -f build/Makefile.ps3client"
+BUILD_DIR := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
+REPO_DIR  := $(BUILD_DIR)/..
+# Deliberately NOT build/out/ps3: that directory is shared with the wave-2
+# server build (build/Makefile.ps3), and its "clean" target empties it.  The
+# client keeps its own tree so the two builds cannot delete each other's
+# artefacts.
+OUT_DIR   := $(BUILD_DIR)/out/ps3client
+OBJ_DIR   := $(OUT_DIR)/obj
+SRC_DIR   := $(REPO_DIR)/src
+ENET_DIR  := $(REPO_DIR)/vendor/AC/source/enet
+ENET_COMPAT := $(REPO_DIR)/scripts/enet-ps3-compat
+
+# ---------------------------------------------------------------------------
+# Toolchain (the prebuilt ps3dev SDK, see docs/build-ps3.md)
+# ---------------------------------------------------------------------------
+# These are the paths "scripts/wsl.sh -c '...'" + scripts/ps3dev-env.sh
+# produce inside the ps3dev WSL distro.  Override on the command line when the
+# SDK lives elsewhere (PS3DEV=/usr/local/ps3dev ...).
+PS3DEV   ?= /opt/ps3dev
+PSL1GHT  ?= $(PS3DEV)
+PORTLIBS ?= $(PS3DEV)/portlibs/ppu
+
+PPU_BIN  ?= $(PS3DEV)/ppu/bin
+PPU_GXX  := $(PPU_BIN)/ppu-g++
+PPU_GCC  := $(PPU_BIN)/ppu-gcc
+PPU_AR   := $(PPU_BIN)/ppu-ar
+PPU_NM   := $(PPU_BIN)/ppu-nm
+PPU_OBJDUMP := $(PPU_BIN)/ppu-objdump
+MAKE_SELF   ?= $(PS3DEV)/bin/make_self
+FSELF       ?= $(PS3DEV)/bin/fself
+
+# PSL1GHT headers + libs
+PSL1GHT_INC := $(PSL1GHT)/ppu/include
+PSL1GHT_LIB := $(PSL1GHT)/ppu/lib
+# portlibs (ps3libraries): SDL2, SDL2_image, zlib, png, jpeg, vorbis, ogg...
+PORTLIBS_INC := $(PORTLIBS)/include
+PORTLIBS_LIB := $(PORTLIBS)/lib
+
+# ---------------------------------------------------------------------------
+# What the client is made of
+# ---------------------------------------------------------------------------
+# Upstream's CLIENT_OBJS list (vendor/AC/source/src/Makefile) -- the engine
+# minus nothing: the client links the server code too, because AssaultCube is
+# listen-server capable.  main() lives in main.cpp for this configuration.
+CLIENT_SRCS := \
+	crypto audiomanager autodownload client clientgame clients2c command \
+	console docs editing entities http log main menus oggstream openal \
+	packetqueue physics protocol \
+	rendercubes rendergl renderhud rendermodel renderparticles rendertext \
+	rndmap scoreboard serverms server serverbrowser shadow soundlocation \
+	soundscheduler stream texture tools water weapon wizard world worldio \
+	worldlight worldocull worldrender zip
+
+BOT_SRCS := bot botmanager bot_ai bot_util bot_waypoint ac_bot ac_bot_ai
+
+# ps3gl is C (the GL 1.1 subset on RSX/GCM); ps3video and ps3audio are C too,
+# ps3platform.cpp is the C++ platform layer.
+PS3GL_SRCS  := ps3gl_draw ps3gl_glapi ps3gl_list ps3gl_main ps3gl_matrices \
+               ps3gl_shaders ps3gl_states ps3gl_textures ps3gl_vertices
+PS3VIDEO_SRCS := ps3video
+PS3AUDIO_SRCS := ps3audio ps3audio_device
+PS3PLATFORM_SRCS := ps3platform
+
+ENET_SRCS := callbacks compress host list packet peer protocol unix win32
+# scripts/enet-ps3-compat/enet_host_backend.c -- the LV2 UDP back end ENet needs
+# (no getifaddrs/inet_pton on LV2, ioctl(FIONBIO) -> SO_NBIO).  Owned by W2-B,
+# compiled here so the client links the same back end as the server.
+ENET_BACKEND_SRC := $(ENET_COMPAT)/enet_host_backend.c
+
+CLIENT_OBJS   := $(addprefix $(OBJ_DIR)/client_,$(addsuffix .o,$(CLIENT_SRCS)))
+BOT_OBJS      := $(addprefix $(OBJ_DIR)/bot_,$(addsuffix .o,$(BOT_SRCS)))
+PS3GL_OBJS    := $(addprefix $(OBJ_DIR)/ps3gl_,$(addsuffix .o,$(PS3GL_SRCS)))
+PS3VIDEO_OBJS := $(addprefix $(OBJ_DIR)/ps3video_,$(addsuffix .o,$(PS3VIDEO_SRCS)))
+PS3AUDIO_OBJS := $(addprefix $(OBJ_DIR)/ps3audio_,$(addsuffix .o,$(PS3AUDIO_SRCS)))
+PS3PLAT_OBJS  := $(addprefix $(OBJ_DIR)/plat_,$(addsuffix .o,$(PS3PLATFORM_SRCS)))
+ENET_OBJS     := $(addprefix $(OBJ_DIR)/enet_,$(addsuffix .o,$(ENET_SRCS)))
+ENET_BACKEND_OBJ := $(OBJ_DIR)/enetbe_enet_host_backend.o
+
+ALL_OBJS := $(CLIENT_OBJS) $(BOT_OBJS) $(PS3GL_OBJS) $(PS3VIDEO_OBJS) \
+            $(PS3AUDIO_OBJS) $(PS3PLAT_OBJS) $(ENET_OBJS) $(ENET_BACKEND_OBJ)
+
+ENET_LIB := $(OUT_DIR)/libenet.a
+
+CLIENT_ELF  := $(OUT_DIR)/ac_client.elf
+CLIENT_SELF := $(OUT_DIR)/ac_client.self
+CLIENT_MAP  := $(OUT_DIR)/ac_client.elf.map
+
+# ---------------------------------------------------------------------------
+# Includes
+# ---------------------------------------------------------------------------
+# ORDER MATTERS: src/ps3gl/include comes first so that platform.h's
+#   #include <SDL_opengl.h>  -> src/ps3gl/include/SDL/SDL_opengl.h
+#   #include "GL/glext.h"    -> src/ps3gl/include/GL/glext.h
+# resolve to the ps3gl drop-in headers instead of any GL the SDK might carry.
+# $(BUILD_DIR)/ps3compat is LAST: it only fills the headers PSL1GHT's newlib
+# leaves out (syslog.h for src/log.cpp, sys/statvfs.h for src/stream.cpp), so it
+# can never shadow a real SDK header.
+# src/ps3gl/host must never appear here: it mirrors rsx/rsx.h for the desktop
+# null build and would shadow PSL1GHT's real headers.
+INCLUDES := \
+	-I$(SRC_DIR)/ps3gl/include \
+	-I$(SRC_DIR)/ps3gl \
+	-I$(SRC_DIR) \
+	-I$(SRC_DIR)/bot \
+	-I$(SRC_DIR)/ps3audio/include \
+	-I$(ENET_DIR)/include \
+	-I$(PORTLIBS_INC) \
+	-I$(PORTLIBS_INC)/SDL2 \
+	-I$(PSL1GHT_INC) \
+	-I$(PSL1GHT_INC)/simdmath \
+	-I$(BUILD_DIR)/ps3compat
+
+# ---------------------------------------------------------------------------
+# Defines / flags
+# ---------------------------------------------------------------------------
+# PS3                the platform switch every #ifdef in this tree keys on
+# ACPS3_PATH_WRAP    ps3platform.h rewrites the stdio call sites so AC's
+#                    relative "packages/..." paths land under the install root
+#                    (docs/server-port.md, decision A4)
+# HAS_SOCKLEN_T      PSL1GHT already defines socklen_t (ENet, docs/build-ps3.md)
+# SOMAXCONN          not in PSL1GHT's <net/socket.h>
+DEFINES := -DPS3 -DACPS3_PATH_WRAP -DHAS_SOCKLEN_T -DSOMAXCONN=128
+
+# Two symbols src/ps3platform.cpp (wave-2 W2-B, not this task's file) reaches for
+# that PSL1GHT does not declare under that name.  They are shimmed here rather
+# than edited there, so the two waves do not collide:
+#   sys_process_exit()  -> PSL1GHT spells it sysProcessExit()  (sys/process.h)
+# Both are listed as open items in docs/renderer-integration.md; delete the
+# -D line and the force-include when ps3platform.cpp grows its own spellings.
+# (ps3platform.h already macro-wraps lstat() to acps3_lstat(), so nothing is
+# needed for it here.)
+PLATFORM_COMPAT := -Dsys_process_exit=sysProcessExit
+
+# -fsigned-char: AC's char arithmetic and the wire protocol assume it.
+# -mcpu=cell -mhard-float: what ppu_rules would add for the PPU.
+# -fno-strict-aliasing: AC aliases freely (varray/vertex casts).
+PPU_ARCH  := -mcpu=cell -mhard-float
+OPT       ?= -O2
+WARN      := -Wall -Wno-unused-variable -Wno-unused-but-set-variable \
+             -Wno-format-zero-length -Wno-stringop-truncation -Wno-pointer-sign
+CXXFLAGS  := $(OPT) $(PPU_ARCH) $(WARN) -fsigned-char -fno-strict-aliasing
+CFLAGS    := $(OPT) $(PPU_ARCH) -w -fsigned-char -fno-strict-aliasing
+LDFLAGS   := $(PPU_ARCH) -Wl,-Map,$(CLIENT_MAP) -Wl,--gc-sections
+
+# ---------------------------------------------------------------------------
+# Libraries
+# ---------------------------------------------------------------------------
+# PSL1GHT: librsx + libgcm_sys (ps3gl/ps3video), sysutil/io (callbacks, pads),
+# lv2 + rt (syscalls/time), net (ENet's BSD sockets), audio (cellAudio for
+# src/ps3audio), sysmodule, pthread + m from newlib.
+PSL1GHT_LIBS := -lrsx -lgcm_sys -lsysutil -lio -lnet -laudio -lsysmodule -lsysfs \
+                -lrt -llv2 -lpthread -lm
+# portlibs: SDL2 for the window/event layer, SDL2_image for the UI art,
+# zlib/png/jpeg for the data formats, vorbis+ogg for the music stream.
+PORTLIBS_ORDER := -lSDL2_image -lSDL2 -lpng -ljpeg -lvorbisfile -lvorbis -logg -lz -lm
+# mbedtls: AC's crypto_tools/ge25519 glue links against it on the PS3 build
+# (portlibs has libmbedtls/libmbedcrypto/libmbedx509).
+MBED_LIBS := -lmbedtls -lmbedx509 -lmbedcrypto
+
+CLIENT_LIBS := $(ENET_LIB) -L$(PORTLIBS_LIB) $(PORTLIBS_ORDER) \
+               $(MBED_LIBS) -L$(PSL1GHT_LIB) $(PSL1GHT_LIBS)

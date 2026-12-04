@@ -224,7 +224,8 @@ public:
     bool isopen;
     vorbis_info *info;
     double totalseconds;
-    static const int BUFSIZE = 1024 * 512; // 512kb buffer
+    static const int BUFSIZE = 1024 * 512; // 512kb buffer, heap (see chunk below): it does not fit a PPU thread stack
+    char *chunk; // the BUFSIZE decode buffer, allocated on first use and freed with the stream
 
     // OpenAL resources
     ALuint bufferids[2];

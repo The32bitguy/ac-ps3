@@ -321,7 +321,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         t->content_dirty = 1;
         rsxAddressToOffset(t->data, &t->offset);
 
-        t->gcm_tex.format    = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_LN;
+        t->gcm_tex.format    = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN;
         t->gcm_tex.mipmap    = (uint8_t)levels;
         t->gcm_tex.dimension = GCM_TEXTURE_DIMS_2D;
         t->gcm_tex.cubemap   = GCM_FALSE;

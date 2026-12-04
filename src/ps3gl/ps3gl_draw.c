@@ -42,14 +42,24 @@ void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenu
 
     gcm_prim = ps3gl_gl_to_gcm_prim(prim);
 
+    /* Attribute layout as PSL1GHT's rsxBindVertexArrayAttrib expects it:
+     * (ctx, attr, frequency, offset, stride, elems, data-type, location).
+     * POS is bound with 3 elements: the RSX then supplies w = 1.0, which is
+     * what the shared vertex program's dp4 against mvp needs.
+     * COLOR0 is 4 x U8 in R,G,B,A memory order -- ps3gl_pack_color() stores the
+     * packed A8R8G8B8 word so that its big-endian bytes land in that order. */
     rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_POS, 0,
-                             offset + PS3GL_VATTR_POS_OFF, stride, GCM_VERTEX_TYPE_F32, 3);
+                             offset + PS3GL_VATTR_POS_OFF, stride, 3,
+                             GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_COLOR0, 0,
-                             offset + PS3GL_VATTR_COLOR_OFF, stride, GCM_VERTEX_TYPE_BE32, 4);
+                             offset + PS3GL_VATTR_COLOR_OFF, stride, 4,
+                             GCM_VERTEX_DATA_TYPE_U8, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX0, 0,
-                             offset + PS3GL_VATTR_TC0_OFF, stride, GCM_VERTEX_TYPE_F32, 2);
+                             offset + PS3GL_VATTR_TC0_OFF, stride, 2,
+                             GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX1, 0,
-                             offset + PS3GL_VATTR_TC1_OFF, stride, GCM_VERTEX_TYPE_F32, 2);
+                             offset + PS3GL_VATTR_TC1_OFF, stride, 2,
+                             GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
 
     rsxDrawVertexArray(ctx, gcm_prim, 0, (uint32_t)count);
 }

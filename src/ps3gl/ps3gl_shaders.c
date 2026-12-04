@@ -41,6 +41,9 @@
 #define PS3GL_PROG_DUAL_MODULATE  7   /* tex0 * tex1 */
 #define PS3GL_PROG_INTERP_CONST   8   /* water: interpolate with GL_CONSTANT */
 #define PS3GL_PROG_MOD_ALPHA      9   /* explosion: prev * tex.a x4 */
+#define PS3GL_PROG_INTERP_CONST_T0 10 /* water refract, TMU0 only */
+#define PS3GL_PROG_INTERP_REFL    11  /* water reflect, 2 TMUs */
+#define PS3GL_PROG_INTERP_REFL_T0 12  /* water reflect, TMU0 only */
 #define PS3GL_PROG_COUNT          PS3GL_PROGRAM_COUNT
 
 /* ---------------------------------------------------------------- */
@@ -182,13 +185,13 @@ static const ps3gl_texenv_program_t s_registry[] = {
 
     /* water.cpp:147  setuptmu(0,"K , T @ Ka") */
     { SIG(F(CM_INT, S_CONST, S_TEX, S_CONST, O_C, O_C, O_A, 1), SIG_ALPHA_DEFAULT),
-      0, PS3GL_PROG_INTERP_CONST, "ac.water_refract_tmu0",
+      0, PS3GL_PROG_INTERP_CONST_T0, "ac.water_refract_tmu0",
       "water.cpp setuptmu(0,\"K , T @ Ka\")" },
 
     /* water.cpp:167  setuptmu(0,"T , K @ Ca","Ka * P~a") */
     { SIG(F(CM_INT, S_TEX, S_CONST, S_PRIM, O_C, O_C, O_A, 1),
           F(CM_MOD, S_CONST, S_PREV, S_CONST, O_A, O_1MA, O_A, 1)),
-      0, PS3GL_PROG_INTERP_CONST, "ac.water_reflect_tmu0",
+      0, PS3GL_PROG_INTERP_REFL_T0, "ac.water_reflect_tmu0",
       "water.cpp setuptmu(0,\"T , K @ Ca\",\"Ka * P~a\")" },
 
     /* TMU0 + TMU1 --------------------------------------------------- */
@@ -216,7 +219,7 @@ static const ps3gl_texenv_program_t s_registry[] = {
     { SIG(F(CM_INT, S_TEX, S_CONST, S_PRIM, O_C, O_C, O_A, 1),
           F(CM_MOD, S_CONST, S_PREV, S_CONST, O_A, O_1MA, O_A, 1)),
       SIG(F(CM_INT, S_PREV, S_TEX, S_PRIM, O_C, O_C, O_1MA, 1), SIG_ALPHA_DEFAULT),
-      PS3GL_PROG_INTERP_CONST, "ac.water_reflect_pair",
+      PS3GL_PROG_INTERP_REFL, "ac.water_reflect_pair",
       "water.cpp setuptmu(0,\"T , K @ Ca\") + TMU1" },
 };
 
@@ -224,7 +227,8 @@ static const int s_registry_count = (int)(sizeof(s_registry) / sizeof(s_registry
 
 static const char *s_program_names[PS3GL_PROG_COUNT] = {
     "coloronly", "modulate", "overbright2x", "replace", "decal", "add", "blend",
-    "dual_modulate", "interp_const", "mod_alpha"
+    "dual_modulate", "interp_const", "mod_alpha", "interp_const_t0",
+    "interp_refl", "interp_refl_t0"
 };
 
 /* Fragment programs available per key. NULL = to be authored for Wave 2; the
@@ -239,14 +243,20 @@ typedef struct {
 static const ps3gl_fp_source_t s_fp_source[PS3GL_PROG_COUNT] = {
     { shader_fp_coloronly_data,  &shader_fp_coloronly_data_size,  "q3_fp_coloronly.fcg" },
     { shader_fp_modulate_data,   &shader_fp_modulate_data_size,   "q3_fp_modulate.fcg" },
-    { shader_fp_modulate_data,   &shader_fp_modulate_data_size,   "q3_fp_modulate.fcg (x2 folded into vertex color)" },
+    /* AC overbright: modulate with a `scale` uniform, so the x2 stays in
+     * HDR until the blend, like desktop GL (docs/renderer-integration.md R1).
+     * Falls back to the CPU fold if this blob is ever absent. */
+    { shader_fp_overbright_data, &shader_fp_overbright_data_size, "ac_fp_overbright.fcg" },
     { shader_fp_replace_data,    &shader_fp_replace_data_size,    "q3_fp_replace.fcg" },
     { shader_fp_decal_data,      &shader_fp_decal_data_size,      "q3_fp_decal.fcg" },
     { shader_fp_add_data,        &shader_fp_add_data_size,        "q3_fp_add.fcg" },
     { shader_fp_blend_data,      &shader_fp_blend_data_size,      "q3_fp_blend.fcg" },
     { shader_fp_modulate2_data,  &shader_fp_modulate2_data_size,  "q3_fp_modulate2.fcg" },
-    { NULL, NULL, "ac_fp_interp_const.fcg (TODO: water)" },
-    { NULL, NULL, "ac_fp_mod_alpha4.fcg (TODO: explosion)" },
+    { shader_fp_interp_const_data,    &shader_fp_interp_const_data_size,    "ac_fp_interp_const.fcg" },
+    { shader_fp_mod_alpha4_data,      &shader_fp_mod_alpha4_data_size,      "ac_fp_mod_alpha4.fcg" },
+    { shader_fp_interp_const_t0_data, &shader_fp_interp_const_t0_data_size, "ac_fp_interp_const_t0.fcg" },
+    { shader_fp_interp_refl_data,     &shader_fp_interp_refl_data_size,     "ac_fp_interp_refl.fcg" },
+    { shader_fp_interp_refl_t0_data,  &shader_fp_interp_refl_t0_data_size,  "ac_fp_interp_refl_t0.fcg" },
 };
 
 /* ---------------------------------------------------------------- */
@@ -267,6 +277,11 @@ void ps3gl_shaders_init(void)
         ps3gl.programs[i].fp = NULL;
         ps3gl.programs[i].fp_ucode = NULL;
         ps3gl.programs[i].mvp_const = NULL;
+        ps3gl.programs[i].env0_const = NULL;
+        ps3gl.programs[i].env1_const = NULL;
+        ps3gl.programs[i].scale_const = NULL;
+        ps3gl.programs[i].fog_color_const = NULL;
+        ps3gl.programs[i].fog_params_const = NULL;
 
 #if PS3GL_SHADERS_AVAILABLE
         {
@@ -297,6 +312,17 @@ void ps3gl_shaders_init(void)
                     }
                 }
             }
+            /* Uniform lookup by name: a program that does not declare one of
+             * these gets NULL, and ps3gl_apply_shader() then skips it. */
+            if (ps3gl.programs[i].fp) {
+                rsxFragmentProgram *fp = ps3gl.programs[i].fp;
+                ps3gl.programs[i].env0_const       = rsxFragmentProgramGetConst(fp, "env0");
+                ps3gl.programs[i].env1_const       = rsxFragmentProgramGetConst(fp, "env1");
+                ps3gl.programs[i].scale_const      = rsxFragmentProgramGetConst(fp, "scale");
+                ps3gl.programs[i].fog_color_const  = rsxFragmentProgramGetConst(fp, "fog_color");
+                ps3gl.programs[i].fog_params_const = rsxFragmentProgramGetConst(fp, "fog_params");
+            }
+
             ps3gl.programs[i].loaded = 1;
         }
 #endif
@@ -304,6 +330,23 @@ void ps3gl_shaders_init(void)
 
     ps3gl.active_program = -1;
     ps3gl.mvp_uploaded_gen = 0;
+
+    /* Overbright: with ac_fp_overbright.fcg loaded the x2 lives in the program's
+     * `scale` uniform, so the CPU stops folding it into the vertex colour.  If
+     * that blob is ever missing the old fold stays in place (visible, counted). */
+    ps3gl.overbright_in_shader =
+        (ps3gl.programs[PS3GL_PROG_MODULATE2X].fp != NULL &&
+         ps3gl.programs[PS3GL_PROG_MODULATE2X].scale_const != NULL);
+
+    /* Everything starts dirty so the first bind pushes the current values. */
+    ps3gl.tmu_env_dirty = (1u << PS3GL_MAX_TMUS) - 1u;
+    ps3gl.scale_dirty = 1;
+    ps3gl.fog_dirty = 1;
+
+    ps3gl_log("[ps3gl] overbright: %s; water programs: %s\n",
+              ps3gl.overbright_in_shader ? "scale uniform in ac_fp_overbright"
+                                         : "CPU fold (program missing)",
+              ps3gl.programs[PS3GL_PROG_INTERP_CONST].fp ? "loaded" : "missing");
 }
 
 void ps3gl_shaders_shutdown(void)
@@ -405,6 +448,10 @@ void ps3gl_apply_shader(void)
                                            GCM_LOCATION_CELL);
         ps3gl.active_program = bound;
         ps3gl.mvp_uploaded_gen = 0;
+        /* New program, new constant bank: re-send every uniform it declares. */
+        ps3gl.tmu_env_dirty = (1u << PS3GL_MAX_TMUS) - 1u;
+        ps3gl.scale_dirty = 1;
+        ps3gl.fog_dirty = 1;
     }
 
     mvp_gen = ps3gl_get_mvp_generation();
@@ -414,6 +461,73 @@ void ps3gl_apply_shader(void)
                                      ps3gl_get_mvp());
         ps3gl.mvp_uploaded_gen = mvp_gen;
     }
+
+    /* Fragment-program uniforms (docs/renderer-integration.md, "uniform
+     * upload").  A program only sees the constants it declares, and every
+     * program has its own constant bank, so a switch has to re-send them --
+     * which is why the dirty bits are set again when the program changes. */
+    if (ps3gl.programs[bound].fp) {
+        rsxFragmentProgram *fp = ps3gl.programs[bound].fp;
+
+        if (ps3gl.programs[bound].env0_const && (ps3gl.tmu_env_dirty & 1u)) {
+            rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].env0_const,
+                                           ps3gl.tmu[0].env.color,
+                                           ps3gl.programs[bound].fp_offset,
+                                           GCM_LOCATION_CELL);
+            ps3gl.tmu_env_dirty &= ~1u;
+        }
+        if (ps3gl.programs[bound].env1_const && (ps3gl.tmu_env_dirty & 2u)) {
+            rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].env1_const,
+                                           ps3gl.tmu[1].env.color,
+                                           ps3gl.programs[bound].fp_offset,
+                                           GCM_LOCATION_CELL);
+            ps3gl.tmu_env_dirty &= ~2u;
+        }
+        if (ps3gl.programs[bound].scale_const && ps3gl.scale_dirty) {
+            float scale[4];
+            scale[0] = (float)ps3gl.tmu[0].env.rgb.scale;
+            scale[1] = scale[0];
+            scale[2] = scale[0];
+            scale[3] = 1.0f;
+            rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].scale_const,
+                                           scale, ps3gl.programs[bound].fp_offset,
+                                           GCM_LOCATION_CELL);
+            ps3gl.scale_dirty = 0;
+        }
+        /* Fog: uploaded whenever the bound program declares the uniforms.  No
+         * shipped program does yet -- AC's fog needs a per-vertex fog factor
+         * out of the vertex program, see docs/renderer-integration.md ("fog"). */
+        if (ps3gl.programs[bound].fog_color_const && (ps3gl.fog_dirty & 1u)) {
+            rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].fog_color_const,
+                                           ps3gl.fog.color,
+                                           ps3gl.programs[bound].fp_offset,
+                                           GCM_LOCATION_CELL);
+            ps3gl.fog_dirty &= ~1u;
+        }
+        if (ps3gl.programs[bound].fog_params_const && (ps3gl.fog_dirty & 2u)) {
+            float params[4];
+            params[0] = ps3gl.fog.start;
+            params[1] = ps3gl.fog.end;
+            params[2] = ps3gl.fog.enabled ? 1.0f : 0.0f;
+            params[3] = 0.0f;
+            rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].fog_params_const,
+                                           params, ps3gl.programs[bound].fp_offset,
+                                           GCM_LOCATION_CELL);
+            ps3gl.fog_dirty &= ~2u;
+        }
+    }
+}
+
+/* True when every water program is present, i.e. AC may enable waterreflect /
+ * waterrefract (see the extension string in ps3gl_states.c). */
+int ps3gl_shaders_water_ready(void)
+{
+    if (!ps3gl_ptr)
+        return 0;
+    return ps3gl.programs[PS3GL_PROG_INTERP_CONST].fp != NULL &&
+           ps3gl.programs[PS3GL_PROG_INTERP_CONST_T0].fp != NULL &&
+           ps3gl.programs[PS3GL_PROG_INTERP_REFL].fp != NULL &&
+           ps3gl.programs[PS3GL_PROG_INTERP_REFL_T0].fp != NULL;
 }
 
 int ps3gl_shader_key_current(void)
@@ -446,7 +560,8 @@ void glTexEnvi(GLenum target, GLenum pname, GLint param)
     case GL_TEXTURE_ENV_MODE:       e->mode = (GLenum)param; break;
     case GL_COMBINE_RGB_ARB:        e->rgb.combine = (GLenum)param; break;
     case GL_COMBINE_ALPHA_ARB:      e->alpha.combine = (GLenum)param; break;
-    case GL_RGB_SCALE_ARB:          e->rgb.scale = param; break;
+    case GL_RGB_SCALE_ARB:          e->rgb.scale = param;
+                                    ps3gl.scale_dirty = 1; break;
     case GL_ALPHA_SCALE:            e->alpha.scale = param; break;
     default:
         if (pname >= GL_SOURCE0_RGB_ARB && pname <= GL_SOURCE2_RGB_ARB)
@@ -475,6 +590,7 @@ void glTexEnvfv(GLenum target, GLenum pname, const GLfloat *params)
     if (pname == GL_TEXTURE_ENV_COLOR) {
         for (i = 0; i < 4; i++)
             ps3gl.tmu[ps3gl.active_tmu].env.color[i] = params[i];
+        ps3gl.tmu_env_dirty |= 1u << ps3gl.active_tmu;
         return;
     }
     if (pname == GL_TEXTURE_ENV_MODE) {
@@ -492,6 +608,10 @@ void glTexEnvfv(GLenum target, GLenum pname, const GLfloat *params)
 float ps3gl_rs_scale_rgb(void)
 {
     if (!ps3gl_ptr) return 1.0f;
+    /* ac_fp_overbright multiplies by its `scale` uniform, so the CPU must not
+     * fold the factor in as well. */
+    if (ps3gl.overbright_in_shader)
+        return 1.0f;
     if (ps3gl.tmu[0].enabled && ps3gl.tmu[0].env.mode == GL_COMBINE_ARB)
         return (float)ps3gl.tmu[0].env.rgb.scale;
     return 1.0f;

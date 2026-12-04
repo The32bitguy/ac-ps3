@@ -1,0 +1,45 @@
+/*
+ * ac_fp_interp_refl.fcg -- Fragment program: AC's water reflection (two TMUs)
+ *
+ * water.cpp:165,157 (setupmultitexreflect + the TMU1 stage) sets:
+ *
+ *   TMU0  setuptmu(0, "T , K @ Ca", "Ka * P~a")
+ *         rgb   = INTERPOLATE(TEXTURE0, CONSTANT0, PRIMARY.a)
+ *         alpha = MODULATE(CONSTANT0.a, 1 - PRIMARY.a)
+ *   TMU1  setuptmu(1, "P , T @ C~a")
+ *         rgb   = INTERPOLATE(PREVIOUS, TEXTURE1, 1 - CONSTANT1.a)
+ *         alpha = MODULATE(TEXTURE1.a, PREVIOUS.a)
+ *
+ * water.cpp:168 pre-multiplies the water colour into CONSTANT0
+ * (colortmu(0, r*a, g*a, b*a, 1-a)), which is why CONSTANT0.a here is the
+ * "transparency" term rather than the raw water alpha.
+ *
+ * SLOT: PS3GL_PROG_INTERP_REFL ("interp_refl", registry row
+ * "ac.water_reflect_pair").
+ *
+ * Compiled with: cgc -profile fp40 ac_fp_interp_refl.fcg -o ...asm
+ *                cgcomp -a -f ...asm ac_fp_interp_refl.fpo
+ */
+
+void main(
+    float4 color : COLOR0,
+    float2 tc0   : TEXCOORD0,
+    float2 tc1   : TEXCOORD1,
+
+    uniform sampler2D tex0,
+    uniform sampler2D tex1,
+    uniform float4    env0,
+    uniform float4    env1,
+
+    out float4 oColor : COLOR
+)
+{
+    float4 t0 = tex2D(tex0, tc0);
+    float4 t1 = tex2D(tex1, tc1);
+
+    float3 rgb0 = lerp(t0.rgb, env0.rgb, color.a);
+    float  a0   = env0.a * (1.0f - color.a);
+    float3 rgb  = lerp(rgb0, t1.rgb, 1.0f - env1.a);
+
+    oColor = float4(rgb, t1.a * a0);
+}

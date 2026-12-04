@@ -67,8 +67,16 @@ if [ -z "$CGC" ]; then
     exit 1
 fi
 
+# cgcomp dlopen()s libCg for its assembler front end; the Ubuntu package
+# (nvidia-cg-toolkit) puts it in the multiarch directory, which is not always on
+# the default search path of a ps3dev binary.
+if [ -z "${LD_LIBRARY_PATH:-}" ] && [ -e /usr/lib/x86_64-linux-gnu/libCg.so ]; then
+    export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu
+fi
+
 echo "Using cgcomp: $CGCOMP"
 echo "Using cgc:    $CGC"
+echo "Using libCg:  ${LD_LIBRARY_PATH:-<system default>}"
 
 # ---------- Compile shaders: cgc -> assembly -> cgcomp -a -> binary ----------
 
@@ -101,12 +109,27 @@ compile_fp() {
 }
 
 echo ""
-echo "Compiling vertex program..."
-compile_vp q3_vp.vcg q3_vp.vpo
+# The vertex program is NOT rebuilt: q3_vp.vpo is the blob the two upstream
+# ports shipped and validated on hardware.  Recompiling it with Cg Toolkit
+# 3.1.0013 on Linux produces a *different* (but equivalent) register
+# allocation, and there is no reason to risk the one blob that is known good.
+# ps3gl_shader_data.h embeds the checked-in .vpo file verbatim.
+if [ ! -f q3_vp.vpo ]; then
+    echo "q3_vp.vpo missing -- rebuilding it (unvalidated, see the note above)"
+    compile_vp q3_vp.vcg q3_vp.vpo
+else
+    echo "Keeping the shipped q3_vp.vpo (validated blob, not recompiled)"
+fi
 
 echo ""
 echo "Compiling fragment programs..."
-for fp in q3_fp_coloronly q3_fp_modulate q3_fp_replace q3_fp_decal q3_fp_add q3_fp_blend q3_fp_modulate2; do
+# q3_fp_*  : the seven Q3/GL fixed-function modes (shipped)
+# ac_fp_*  : the AC-specific programs authored in wave 2
+#            (docs/renderer-integration.md, "shader gap resolution")
+for fp in q3_fp_coloronly q3_fp_modulate q3_fp_replace q3_fp_decal q3_fp_add \
+          q3_fp_blend q3_fp_modulate2 ac_fp_overbright ac_fp_mod_alpha4 \
+          ac_fp_interp_const ac_fp_interp_refl ac_fp_interp_const_t0 \
+          ac_fp_interp_refl_t0; do
     compile_fp ${fp}.fcg ${fp}.fpo
 done
 
@@ -126,6 +149,12 @@ files = [
     ("q3_fp_add.fpo",        "shader_fp_add_data"),
     ("q3_fp_blend.fpo",      "shader_fp_blend_data"),
     ("q3_fp_modulate2.fpo",  "shader_fp_modulate2_data"),
+    ("ac_fp_overbright.fpo",  "shader_fp_overbright_data"),
+    ("ac_fp_mod_alpha4.fpo",  "shader_fp_mod_alpha4_data"),
+    ("ac_fp_interp_const.fpo","shader_fp_interp_const_data"),
+    ("ac_fp_interp_refl.fpo", "shader_fp_interp_refl_data"),
+    ("ac_fp_interp_const_t0.fpo", "shader_fp_interp_const_t0_data"),
+    ("ac_fp_interp_refl_t0.fpo",  "shader_fp_interp_refl_t0_data"),
 ]
 lines = [
     "/*",

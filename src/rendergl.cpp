@@ -3,6 +3,14 @@
 #include "cube.h"
 #include "bot/bot.h"
 
+#ifdef PS3
+// ps3gl implements the GL 1.1 subset statically, so the ARB/EXT entry points
+// AC resolves here are real symbols instead of driver lookups.  The header is
+// the same drop-in one platform.h already reached through <SDL_opengl.h>
+// (src/ps3gl/include, first on the client build's include path).
+#include "ps3gl/ps3gl.h"
+#endif
+
 bool hasTE = false, hasMT = false, hasMDA = false, hasDRE = false, hasstencil = false, hasST2 = false, hasSTW = false, hasSTS = false, hasAF;
 
 // GL_ARB_multitexture
@@ -27,7 +35,15 @@ PFNGLSTENCILFUNCSEPARATEATIPROC glStencilFuncSeparate_ = NULL;
 
 void *getprocaddress(const char *name)
 {
+#ifdef PS3
+    // No loadable GL on the console: ps3gl answers the ten entry points
+    // gl_checkextensions() probes below and NULL for everything else (there is
+    // deliberately no SDL_GL_GetProcAddress fallback: SDL_PSL1GHT has no GL
+    // driver, and a NULL is what makes AC take its own fallback paths).
+    return ps3gl_GetProcAddress(name);
+#else
     return SDL_GL_GetProcAddress(name);
+#endif
 }
 
 bool hasext(const char *exts, const char *ext)

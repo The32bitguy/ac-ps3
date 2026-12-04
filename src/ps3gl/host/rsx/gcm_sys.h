@@ -46,7 +46,7 @@ typedef struct {
 #define GCM_TEXTURE_FORMAT_A8R8G8B8     0x99
 #define GCM_TEXTURE_FORMAT_ARGB8        GCM_TEXTURE_FORMAT_A8R8G8B8
 #define GCM_TEXTURE_DIMS_2D             0x02
-#define GCM_TEXTURE_LN                  0x20   /* linear, non-swizzled */
+#define GCM_TEXTURE_FORMAT_LIN                  0x20   /* linear, non-swizzled */
 #define GCM_TEXTURE_UN                  0x00   /* swizzled */
 
 /* Sampler / wrap modes */

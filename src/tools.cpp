@@ -716,7 +716,12 @@ bool glmatrixf::invert(const glmatrixf &m, float mindet)
 #else
     #include <pthread.h>
     #include <semaphore.h>
-    #include <sys/shm.h>
+    #ifndef PS3
+        // only the linux build ever used sysv shared memory and nothing in this file
+        // calls shm*(); PSL1GHT has no <sys/shm.h> at all, so the ps3 build skips it
+        // (see docs/server-port.md).
+        #include <sys/shm.h>
+    #endif
 #endif
 
 static int sl_sem_errorcountdummy = 0;

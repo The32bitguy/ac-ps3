@@ -1,0 +1,30 @@
+/*
+ * ac_fp_interp_refl_t0.fcg -- Single-TMU variant of ac_fp_interp_refl.fcg
+ *
+ * water.cpp:165 (setupmultitexreflect) with only TMU0 in use:
+ *
+ *   TMU0  setuptmu(0, "T , K @ Ca", "Ka * P~a")
+ *         rgb   = INTERPOLATE(TEXTURE0, CONSTANT0, PRIMARY.a)
+ *         alpha = MODULATE(CONSTANT0.a, 1 - PRIMARY.a)
+ *
+ * SLOT: PS3GL_PROG_INTERP_REFL_T0 (registry row "ac.water_reflect_tmu0").
+ *
+ * Compiled with: cgc -profile fp40 ac_fp_interp_refl_t0.fcg -o ...asm
+ *                cgcomp -a -f ...asm ac_fp_interp_refl_t0.fpo
+ */
+
+void main(
+    float4 color : COLOR0,
+    float2 tc0   : TEXCOORD0,
+
+    uniform sampler2D tex0,
+    uniform float4    env0,
+
+    out float4 oColor : COLOR
+)
+{
+    float4 t0 = tex2D(tex0, tc0);
+    float3 rgb = lerp(t0.rgb, env0.rgb, color.a);
+
+    oColor = float4(rgb, env0.a * (1.0f - color.a));
+}

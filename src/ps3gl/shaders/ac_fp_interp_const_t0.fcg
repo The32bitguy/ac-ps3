@@ -1,0 +1,31 @@
+/*
+ * ac_fp_interp_const_t0.fcg -- Single-TMU variant of ac_fp_interp_const.fcg
+ *
+ * water.cpp:145,157 with only TMU0 in use (AC's water path when the reflection
+ * texture is unavailable, e.g. waterreflect 0):
+ *
+ *   TMU0  setuptmu(0, "K , T @ Ka")
+ *         rgb   = INTERPOLATE(CONSTANT0, TEXTURE0, CONSTANT0.a)
+ *         alpha = MODULATE(TEXTURE0.a, PRIMARY.a)
+ *
+ * SLOT: PS3GL_PROG_INTERP_CONST_T0 (registry row "ac.water_refract_tmu0").
+ *
+ * Compiled with: cgc -profile fp40 ac_fp_interp_const_t0.fcg -o ...asm
+ *                cgcomp -a -f ...asm ac_fp_interp_const_t0.fpo
+ */
+
+void main(
+    float4 color : COLOR0,
+    float2 tc0   : TEXCOORD0,
+
+    uniform sampler2D tex0,
+    uniform float4    env0,
+
+    out float4 oColor : COLOR
+)
+{
+    float4 t0 = tex2D(tex0, tc0);
+    float3 rgb = lerp(env0.rgb, t0.rgb, env0.a);
+
+    oColor = float4(rgb, t0.a * color.a);
+}

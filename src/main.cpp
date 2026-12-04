@@ -2,6 +2,19 @@
 
 #include "cube.h"
 
+#ifdef PS3
+// ---------------------------------------------------------------------------
+// PS3 client: there is no SDL window and no desktop GL library.  src/ps3video
+// owns the RSX (TV mode selection, display + depth buffers, present/flip) and
+// src/ps3gl is the GL 1.1 implementation on top of the GCM context handed out
+// by it, so platform.h's <SDL_opengl.h> resolves to ps3gl's drop-in header
+// (build/Makefile.ps3client puts src/ps3gl/include first on the include path).
+// Both live in C translation units and keep their own headers.
+// ---------------------------------------------------------------------------
+#include "ps3video.h"
+#include "ps3gl/ps3gl.h"
+#endif
+
 void cleanup(char *msg)         // single program exit point;
 {
     if(clientlogfile) clientlogfile->fflush();
@@ -488,7 +501,14 @@ bool needsautoscreenshot = false;
 
 void updatescreensize()
 {
+#ifdef PS3
+    // No window to ask: the console's output mode decides the surface size
+    // (ps3video picked 720p, or the 1080/480 fallback).
+    screenw = (int)ps3video_width();
+    screenh = (int)ps3video_height();
+#else
     SDL_GetWindowSize(screen, &screenw, &screenh);
+#endif
     if(screenh < 1) screenh = 1;
     VIRTW = screenw * VIRTH / screenh;
     glViewport(0, 0, screenw, screenh);
@@ -557,6 +577,38 @@ COMMAND(getdisplayresolutions, "");
 
 void setupscreen(int &useddepthbits, int &usedfsaa)
 {
+#ifdef PS3
+    // RSX bring-up replaces SDL_GL_SetAttribute/SDL_CreateWindow/
+    // SDL_GL_CreateContext: ps3video allocates the display buffers, the Z24S8
+    // depth/stencil buffer and selects the TV mode (720p preferred, 1080/480
+    // fallback), then ps3gl becomes the GL implementation for that surface.
+    // The whole loop below (SDL_GL attributes, window configs, fsaa probing)
+    // stays as it is for the host build.
+    if(!ps3video_init(scr_w > 0 ? (uint32_t)scr_w : 1280u,
+                      scr_h > 0 ? (uint32_t)scr_h : 720u))
+        fatal("Unable to bring up the RSX (ps3video_init failed)");
+    if(!ps3gl_init((gcmContextData *)ps3video_context(),
+                   ps3video_width(), ps3video_height()))
+        fatal("ps3gl_init failed");
+
+    screenw = (int)ps3video_width();
+    screenh = (int)ps3video_height();
+    scr_w = screenw;
+    scr_h = screenh;
+    desktopw = screenw;
+    desktoph = screenh;
+
+    // The Z24S8 depth buffer always carries 8 stencil bits, and the RSX has no
+    // MSAA: report both to the engine so shadow.cpp takes the stencil path and
+    // the fsaa fallback messages stay quiet.
+    hasstencil = true;
+    useddepthbits = 24;
+    usedfsaa = 0;
+    conoutf("PS3 video: %s %dx%d (ps3gl on RSX/GCM)", ps3video_mode_name(), screenw, screenh);
+
+    inputgrab(grabinput = true);
+    return;
+#else
     if(glcontext)
     {
         SDL_GL_DeleteContext(glcontext);
@@ -653,6 +705,7 @@ void setupscreen(int &useddepthbits, int &usedfsaa)
 
     useddepthbits = config&1 ? depthbits : 0;
     usedfsaa = config&2 ? fsaa : 0;
+#endif // PS3
 }
 
 extern int hirestextures;
@@ -1575,8 +1628,17 @@ int main(int argc, char **argv)
         computeraytable(camera1->o.x, camera1->o.y, dynfov());
         if(frames>3 && !minimized)
         {
+#ifdef PS3
+            // One RSX frame: wait for a free display buffer + bind the surface
+            // + ps3gl_begin_frame(), draw everything unchanged, then
+            // ps3gl_end_frame() + gcmSetFlip + flush (ps3video.c).
+            ps3video_frame_begin();
+            gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
+            ps3video_present();
+#else
             gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
             if(frames>4) SDL_GL_SwapWindow(screen);
+#endif
         }
 
         if(needsautoscreenshot)
@@ -1586,7 +1648,16 @@ int main(int argc, char **argv)
             // in the screenshot regardless of which frame buffer is current
             if(!minimized)
             {
+#ifdef PS3
+                // Same bracket as above: the screenshot is read back through
+                // ps3gl's glReadPixels -> PS3_RSX_GetColorBuffer, which answers
+                // with the buffer being drawn into while a frame is open.
+                ps3video_frame_begin();
                 gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
+                ps3video_present();
+#else
+                gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
+#endif
             }
             addsleep(0, "screenshot");
             needsautoscreenshot = false;
@@ -1604,6 +1675,11 @@ int main(int argc, char **argv)
 
     quit();
 #ifdef PS3
+    // Renderer teardown order matters: ps3gl frees its vertex ring and shader
+    // copies out of RSX memory and waits for the GPU, so it has to go first;
+    // ps3video then finishes the FIFO and releases the display/depth buffers.
+    ps3gl_shutdown();
+    ps3video_shutdown();
     acps3_platform_shutdown();
 #endif
     return EXIT_SUCCESS;

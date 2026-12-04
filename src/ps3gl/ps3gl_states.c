@@ -16,52 +16,84 @@
 static uint16_t gcm_blend_factor(GLenum f)
 {
     switch (f) {
-    case GL_ZERO:                return GCM_BLEND_ZERO;
-    case GL_ONE:                 return GCM_BLEND_ONE;
-    case GL_SRC_COLOR:           return GCM_BLEND_SRC_COLOR;
-    case GL_ONE_MINUS_SRC_COLOR: return GCM_BLEND_ONE_MINUS_SRC_COLOR;
-    case GL_SRC_ALPHA:           return GCM_BLEND_SRC_ALPHA;
-    case GL_ONE_MINUS_SRC_ALPHA: return GCM_BLEND_ONE_MINUS_SRC_ALPHA;
-    case GL_DST_ALPHA:           return GCM_BLEND_DST_ALPHA;
-    case GL_ONE_MINUS_DST_ALPHA: return GCM_BLEND_ONE_MINUS_DST_ALPHA;
-    case GL_DST_COLOR:           return GCM_BLEND_DST_COLOR;
-    case GL_ONE_MINUS_DST_COLOR: return GCM_BLEND_ONE_MINUS_DST_COLOR;
-    default:                     return GCM_BLEND_ONE;
+    case GL_ZERO:                return GCM_ZERO;
+    case GL_ONE:                 return GCM_ONE;
+    case GL_SRC_COLOR:           return GCM_SRC_COLOR;
+    case GL_ONE_MINUS_SRC_COLOR: return GCM_ONE_MINUS_SRC_COLOR;
+    case GL_SRC_ALPHA:           return GCM_SRC_ALPHA;
+    case GL_ONE_MINUS_SRC_ALPHA: return GCM_ONE_MINUS_SRC_ALPHA;
+    case GL_DST_ALPHA:           return GCM_DST_ALPHA;
+    case GL_ONE_MINUS_DST_ALPHA: return GCM_ONE_MINUS_DST_ALPHA;
+    case GL_DST_COLOR:           return GCM_DST_COLOR;
+    case GL_ONE_MINUS_DST_COLOR: return GCM_ONE_MINUS_DST_COLOR;
+    default:                     return GCM_ONE;
     }
 }
 
 static uint16_t gcm_cmp_func(GLenum f)
 {
     switch (f) {
-    case GL_NEVER:    return GCM_FUNC_NEVER;
-    case GL_LESS:     return GCM_FUNC_LESS;
-    case GL_EQUAL:    return GCM_FUNC_EQUAL;
-    case GL_LEQUAL:   return GCM_FUNC_LEQUAL;
-    case GL_GREATER:  return GCM_FUNC_GREATER;
-    case GL_NOTEQUAL: return GCM_FUNC_NOTEQUAL;
-    case GL_GEQUAL:   return GCM_FUNC_GEQUAL;
-    default:          return GCM_FUNC_ALWAYS;
+    case GL_NEVER:    return GCM_NEVER;
+    case GL_LESS:     return GCM_LESS;
+    case GL_EQUAL:    return GCM_EQUAL;
+    case GL_LEQUAL:   return GCM_LEQUAL;
+    case GL_GREATER:  return GCM_GREATER;
+    case GL_NOTEQUAL: return GCM_NOTEQUAL;
+    case GL_GEQUAL:   return GCM_GEQUAL;
+    default:          return GCM_ALWAYS;
     }
 }
 
 static uint16_t gcm_stencil_op(GLenum op)
 {
     switch (op) {
-    case GL_KEEP:      return GCM_STENCIL_OP_KEEP;
-    case GL_ZERO:      return GCM_STENCIL_OP_ZERO;
-    case GL_REPLACE:   return GCM_STENCIL_OP_REPLACE;
-    case GL_INCR:      return GCM_STENCIL_OP_INCR;
-    case GL_DECR:      return GCM_STENCIL_OP_DECR;
-    case GL_INVERT:    return GCM_STENCIL_OP_INVERT;
-    case GL_INCR_WRAP: return GCM_STENCIL_OP_INCR_WRAP;
-    case GL_DECR_WRAP: return GCM_STENCIL_OP_DECR_WRAP;
-    default:           return GCM_STENCIL_OP_KEEP;
+    case GL_KEEP:      return GCM_KEEP;
+    case GL_ZERO:      return GCM_ZERO;
+    case GL_REPLACE:   return GCM_REPLACE;
+    case GL_INCR:      return GCM_INCR;
+    case GL_DECR:      return GCM_DECR;
+    case GL_INVERT:    return GCM_INVERT;
+    case GL_INCR_WRAP: return GCM_INCR_WRAP;
+    case GL_DECR_WRAP: return GCM_DECR_WRAP;
+    default:           return GCM_KEEP;
     }
 }
 
 /* ---------------------------------------------------------------- */
 /* Subsystem                                                        */
 /* ---------------------------------------------------------------- */
+
+/* The water programs live in ps3gl_shaders.c; this accessor answers whether the
+ * full set is loaded (declared in ps3gl.h so the two files stay decoupled). */
+int ps3gl_shaders_water_ready(void);
+
+/* Deliberately advertises only what ps3gl implements. AC's feature detection in
+ * rendergl.cpp:gl_checkextensions branches on these strings:
+ *   - texture_env_combine -> overbright lighting (sorted, T*P x2)
+ *   - multitexture        -> water refraction/reflection + explosion mtex
+ *   - multi_draw_arrays   -> rendercubes' per-texture batch dispatch
+ *   - draw_range_elements -> vertmodel's static-model index ranges
+ *   - stencil_wrap        -> INCR_WRAP/DECR_WRAP for shadow volumes
+ * GL_EXT_stencil_two_side and GL_ATI_separate_stencil are deliberately NOT
+ * advertised: the RSX has a single stencil unit, so a two-sided volume would
+ * need two passes anyway. Without them AC's shadow.cpp takes its two-pass
+ * glCullFace path, which uses only plain glStencilOp/glStencilFunc -- both
+ * fully supported. ps3gl still implements the _Separate/_ActiveStencilFace
+ * entry points (glapi) so a later single-pass RSX path can turn them on.
+ * GL_ARB_fragment_program is what AC's rendergl.cpp:127 tests to decide whether
+ * the card is "powerful enough" for water: it force-disables waterreflect and
+ * waterrefract when the extension is missing.  Wave 2 authored the four water
+ * programs (ac_fp_interp_const, _const_t0, _refl, _refl_t0), so it is
+ * advertised -- but only when those blobs really loaded, so a shader-less build
+ * still keeps water off instead of falling back to `modulate` for it.
+ */
+static char ps3gl_extension_string[256] =
+    "GL_ARB_multitexture "
+    "GL_ARB_texture_env_combine "
+    "GL_EXT_texture_env_combine "
+    "GL_EXT_multi_draw_arrays "
+    "GL_EXT_draw_range_elements "
+    "GL_EXT_stencil_wrap";
 
 void ps3gl_states_init(void)
 {
@@ -70,6 +102,17 @@ void ps3gl_states_init(void)
     ps3gl.rs.blend_dst = gcm_blend_factor(GL_ZERO);
     ps3gl.pixel_pack = 4;
     ps3gl.pixel_unpack = 4;
+
+    /* GL_ARB_fragment_program gates AC's water (rendergl.cpp:127).  It goes into
+     * the string only when the four water programs actually loaded, which is
+     * also what keeps a shader-less build from claiming support it lacks. */
+    if (ps3gl_shaders_water_ready()) {
+        strncat(ps3gl_extension_string, " GL_ARB_fragment_program",
+                sizeof(ps3gl_extension_string) - strlen(ps3gl_extension_string) - 1);
+        ps3gl_log("[ps3gl] extensions: ARB_fragment_program advertised (water on)\n");
+    } else {
+        ps3gl_log("[ps3gl] extensions: no ARB_fragment_program (water stays off)\n");
+    }
 }
 
 void ps3gl_states_shutdown(void)
@@ -89,7 +132,7 @@ void ps3gl_apply_states(void)
         rsxSetBlendEnable(ctx, ps3gl.rs.blend_enable ? GCM_TRUE : GCM_FALSE);
         if (ps3gl.rs.blend_enable) {
             rsxSetBlendFunc(ctx, ps3gl.rs.blend_src, ps3gl.rs.blend_dst, 0, 0);
-            rsxSetBlendEquation(ctx, GCM_BLEND_EQ_ADD, GCM_BLEND_EQ_ADD);
+            rsxSetBlendEquation(ctx, GCM_FUNC_ADD, GCM_FUNC_ADD);
         }
     }
     if (d & PS3GL_DIRTY_ALPHA) {
@@ -121,16 +164,30 @@ void ps3gl_apply_states(void)
         }
     }
     if (d & PS3GL_DIRTY_VIEWPORT) {
-        rsxSetViewport(ctx, ps3gl.rs.vp_x, ps3gl.rs.vp_y,
-                       ps3gl.rs.vp_w, ps3gl.rs.vp_h, 0.0f, 1.0f, 0.0f, 0.0f);
-        rsxSetViewportClip(ctx, ps3gl.rs.vp_w, ps3gl.rs.vp_h);
+        /* PSL1GHT: rsxSetViewport(ctx, x, y, w, h, zmin, zmax, scale[4],
+         * offset[4]) then rsxSetViewportClip(ctx, sel, w, h). The depth range
+         * is GL's default (0..1) and the scale/offset arrays the identity,
+         * which is what the two reference ports pass
+         * (ps3gl-xash/ps3gl_states.c:498, halo-ps3-port/src/ps3_gpu.c:682). */
+        static const float vp_scale[4]  = { 1.0f, 1.0f, 1.0f, 1.0f };
+        static const float vp_offset[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+        rsxSetViewport(ctx, (uint16_t)ps3gl.rs.vp_x, (uint16_t)ps3gl.rs.vp_y,
+                       ps3gl.rs.vp_w, ps3gl.rs.vp_h, 0.0f, 1.0f,
+                       vp_scale, vp_offset);
+        rsxSetViewportClip(ctx, 0, ps3gl.rs.vp_w, ps3gl.rs.vp_h);
     }
     if (d & PS3GL_DIRTY_COLORMASK) {
-        rsxSetColorMask(ctx,
-                        ps3gl.rs.color_mask_r ? GCM_TRUE : GCM_FALSE,
-                        ps3gl.rs.color_mask_g ? GCM_TRUE : GCM_FALSE,
-                        ps3gl.rs.color_mask_b ? GCM_TRUE : GCM_FALSE,
-                        ps3gl.rs.color_mask_a ? GCM_TRUE : GCM_FALSE);
+        /* One bitmask, not four booleans: GCM_COLOR_MASK_{B,G,R,A} are byte
+         * lanes (0x1 / 0x100 / 0x10000 / 0x1000000). */
+        {
+            uint32_t mask = 0;
+            if (ps3gl.rs.color_mask_r) mask |= GCM_COLOR_MASK_R;
+            if (ps3gl.rs.color_mask_g) mask |= GCM_COLOR_MASK_G;
+            if (ps3gl.rs.color_mask_b) mask |= GCM_COLOR_MASK_B;
+            if (ps3gl.rs.color_mask_a) mask |= GCM_COLOR_MASK_A;
+            rsxSetColorMask(ctx, mask);
+        }
     }
     if (d & PS3GL_DIRTY_POLYOFFSET) {
         rsxSetPolygonOffsetFillEnable(ctx, ps3gl.rs.polyoffset_fill ? GCM_TRUE : GCM_FALSE);
@@ -456,8 +513,11 @@ void glClear(GLbitfield mask)
     if (!ctx || !caps) return;
 
     rsxSetClearColor(ctx, ps3gl.rs.clear_color);
-    rsxSetClearDepthStencil(ctx, (uint32_t)(ps3gl.rs.clear_depth * 0xFFFFFF),
-                            ps3gl.rs.clear_stencil);
+    /* Z24S8 packed into one word: depth in the top 24 bits, stencil in the low
+     * 8 (halo-ps3-port/src/ps3_video.c:296 clears 0xffffff00). */
+    rsxSetClearDepthStencil(ctx,
+                            ((uint32_t)(ps3gl.rs.clear_depth * 0xFFFFFF) << 8)
+                            | (ps3gl.rs.clear_stencil & 0xFF));
     rsxClearSurface(ctx, caps);
 }
 
@@ -526,31 +586,6 @@ void glTexGeni(GLenum coord, GLenum pname, GLint param)
 /* ---------------------------------------------------------------- */
 /* Queries                                                          */
 /* ---------------------------------------------------------------- */
-
-/* Deliberately advertises only what ps3gl implements. AC's feature detection in
- * rendergl.cpp:gl_checkextensions branches on these strings:
- *   - texture_env_combine -> overbright lighting (sorted, T*P x2)
- *   - multitexture        -> water refraction/reflection + explosion mtex
- *   - multi_draw_arrays   -> rendercubes' per-texture batch dispatch
- *   - draw_range_elements -> vertmodel's static-model index ranges
- *   - stencil_wrap        -> INCR_WRAP/DECR_WRAP for shadow volumes
- * GL_EXT_stencil_two_side and GL_ATI_separate_stencil are deliberately NOT
- * advertised: the RSX has a single stencil unit, so a two-sided volume would
- * need two passes anyway. Without them AC's shadow.cpp takes its two-pass
- * glCullFace path, which uses only plain glStencilOp/glStencilFunc -- both
- * fully supported. ps3gl still implements the _Separate/_ActiveStencilFace
- * entry points (glapi) so a later single-pass RSX path can turn them on.
- * GL_ARB_fragment_program is NOT advertised either: AC then leaves
- * waterreflect/waterrefract at 0, because the projective texture-matrix water
- * shader is not authored yet (see docs/renderer-architecture.md, Wave 2).
- */
-static const char ps3gl_extension_string[] =
-    "GL_ARB_multitexture "
-    "GL_ARB_texture_env_combine "
-    "GL_EXT_texture_env_combine "
-    "GL_EXT_multi_draw_arrays "
-    "GL_EXT_draw_range_elements "
-    "GL_EXT_stencil_wrap";
 
 const GLubyte *glGetString(GLenum name)
 {

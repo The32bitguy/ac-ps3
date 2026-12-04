@@ -44,6 +44,18 @@
 
 #define OUT_RATE   ((float)PS3AUDIO_RATE)
 
+/* PCM byte order - the one assumption the mixer makes about it.
+
+   There is no conversion anywhere in this file: alBufferData() memcpy()s the
+   caller's 16-bit samples into a `short` array and the mixer reads them back as
+   `short`, so whatever order the producer used is the order that reaches
+   cellAudio. The producers are ov_read() in src/openal.cpp / src/oggstream.cpp,
+   both called with `bigendianp = isbigendian()`, i.e. native order - which is
+   exactly what a `short` is. So the assumption is only "a 16-bit sample is a
+   `short`", and it is checked here at compile time instead of surfacing as
+   noise out of the speakers. See docs/audio-port.md sections 4.2-4.3. */
+typedef char ps3audio_staticassert_s16_is_short[(sizeof(short) == 2 && sizeof(ALshort) == 2) ? 1 : -1];
+
 /* ---- object tables ---- */
 
 typedef struct

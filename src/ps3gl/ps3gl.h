@@ -53,8 +53,8 @@
  * with models and shadows) stays well under 200k. */
 #define PS3GL_VRING_SIZE        (32 * 1024 * 1024)
 #define PS3GL_VRING_SEGMENTS    2
-#define PS3GL_MAX_PROGRAMS      12      /* texenv -> fragment program slots */
-#define PS3GL_PROGRAM_COUNT     10      /* semantic keys: see ps3gl_shaders.c */
+#define PS3GL_MAX_PROGRAMS      16      /* texenv -> fragment program slots */
+#define PS3GL_PROGRAM_COUNT     13      /* semantic keys: see ps3gl_shaders.c */
 #define PS3GL_MAX_LISTS         512
 #define PS3GL_MAX_LIST_CMDS     8192
 
@@ -332,11 +332,27 @@ typedef struct {
         void               *fp_ucode;
         uint32_t            fp_ucode_size;
         uint32_t            fp_offset;
+        /* Fragment-program constants, looked up by name at load time
+         * (rsxFragmentProgramGetConst).  NULL means the program does not
+         * declare that uniform, which is how ps3gl knows what to upload. */
+        rsxProgramConst    *env0_const;
+        rsxProgramConst    *env1_const;
+        rsxProgramConst    *scale_const;
+        rsxProgramConst    *fog_color_const;
+        rsxProgramConst    *fog_params_const;
     } programs[PS3GL_MAX_PROGRAMS];
     int  active_program;
     int  shader_key;
     const char *shader_name;
     uint32_t mvp_uploaded_gen;   /* last generation patched into the VP constants */
+
+    /* Fragment-program uniform plumbing (uploaded by ps3gl_apply_shader).  One
+     * dirty bit per group, so a program switch does not re-send constants for
+     * every batch. */
+    uint32_t tmu_env_dirty;        /* bit i: ps3gl.tmu[i].env.color changed */
+    int      scale_dirty;          /* GL_RGB_SCALE_ARB changed */
+    uint32_t fog_dirty;            /* fog colour / params changed */
+    int      overbright_in_shader; /* ac_fp_overbright loaded => no CPU fold */
 
     ps3gl_list_t       lists[PS3GL_MAX_LISTS];
     ps3gl_list_state_t list;
@@ -413,8 +429,10 @@ void             ps3gl_defer_texture_free(void *data);
 const void *ps3gl_get_color_buffer(uint32_t *pitch, uint32_t *width, uint32_t *height);
 void             ps3gl_flush_deferred_texture_frees(void);
 
-/* RGB scale from the live TMU0 texenv (AC's overbright "x 2"): folded into the
- * emitted vertex color because no shipped fragment program can scale. */
+/* RGB scale from the live TMU0 texenv (AC's overbright "x 2").  Returns what the
+ * *CPU* has to fold into the vertex colour: 1.0 when ac_fp_overbright.fcg is
+ * loaded (the program multiplies by its `scale` uniform instead), otherwise the
+ * GL_RGB_SCALE value. */
 float ps3gl_rs_scale_rgb(void);
 
 /* Texenv / program selection */

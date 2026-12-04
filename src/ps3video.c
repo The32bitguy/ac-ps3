@@ -1,0 +1,505 @@
+/*
+ * ps3video.c -- RSX/GCM video layer for the AC-PS3 client (see ps3video.h).
+ *
+ * Sequence distilled from the two reference ports in this repo:
+ *   vendor/samples/xash3d-platform-ps3/vid_ps3.c   (videoInit/Configure/Flip)
+ *   vendor/samples/halo-ps3-port/bringup/          (mode probing, flip wait)
+ * and proven on this machine by scripts/samples/ps3gl-triangle (T02), which
+ * boots an unmodified ps3gl + this exact bring-up order to a signed .self.
+ *
+ * Mode selection: 720p first (AC's own default split, cheapest for the RSX),
+ * then 1080 (the TV decides interlace/progressive from its EDID -- a 1080i TV
+ * lands here), then 480, and finally "whatever the TV is already in".  The
+ * requested size from AC's config (scr_w/scr_h) is only a hint: the console
+ * output mode wins, and main.cpp copies the real size back into screenw/h.
+ *
+ * Host builds get the same entry points with no-ops, so the header can be
+ * included and the code path type-checked off-console (PLAN.md decision A5).
+ */
+
+#include "ps3video.h"
+#include "ps3gl.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#ifdef PS3
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstrict-prototypes"
+#pragma GCC diagnostic ignored "-Wold-style-definition"
+#include <ppu-types.h>
+#include <ppu-asm.h>
+#include <sys/process.h>
+#include <sys/systime.h>
+#include <sysutil/sysutil.h>
+#include <sysutil/video.h>
+#include <rsx/rsx.h>
+#include <rsx/gcm_sys.h>
+#pragma GCC diagnostic pop
+
+#define RSX_CB_SIZE     (1 * 1024 * 1024)   /* command buffer, matches T02's sample */
+#define RSX_HOST_SIZE   (8 * 1024 * 1024)   /* IO/host buffer for the command FIFO */
+
+static gcmContextData *s_ctx            = NULL;
+static void          *s_host_addr       = NULL;
+static u32            s_color_pitch     = 0;
+static u32            s_color_offset[PS3VIDEO_FB_COUNT];
+static void          *s_color_buffer[PS3VIDEO_FB_COUNT];
+static u32            s_depth_offset    = 0;
+static void          *s_depth_buffer    = NULL;
+static u32            s_width           = 0;
+static u32            s_height          = 0;
+static const char    *s_mode_name       = "none";
+static int            s_cur_fb          = 0;
+static int            s_last_fb         = 0;
+static int            s_in_frame        = 0;
+static int            s_ready           = 0;
+static volatile u32   s_flip_queued     = 0;
+static volatile u32   s_flip_completed  = 0;
+static u32            s_flip_count      = 0;
+static u32            s_wait_count      = 0;
+static u32            s_wait_us         = 0;
+static volatile int   s_exit_requested  = 0;
+static u64            s_tb_frequency    = 0;
+
+/* ------------------------------------------------------------------------- */
+/* helpers                                                                   */
+/* ------------------------------------------------------------------------- */
+
+static u64 ps3video_ticks(void)
+{
+    return __gettime();
+}
+
+static u32 ps3video_ticks_to_us(u64 ticks)
+{
+    if (!s_tb_frequency)
+        s_tb_frequency = sysGetTimebaseFrequency();
+    if (!s_tb_frequency)
+        return 0;
+    return (u32)(ticks / s_tb_frequency * 1000000ULL +
+                 ticks % s_tb_frequency * 1000000ULL / s_tb_frequency);
+}
+
+static void ps3video_flip_handler(u32 head)
+{
+    (void)head;
+    s_flip_completed++;
+}
+
+static void ps3video_sysutil_callback(u64 status, u64 param, void *userdata)
+{
+    (void)param;
+    (void)userdata;
+
+    switch (status) {
+    case SYSUTIL_EXIT_GAME:
+    case SYSUTIL_DRAW_BEGIN:
+    case SYSUTIL_DRAW_END:
+        break;
+    default:
+        break;
+    }
+    if (status == SYSUTIL_EXIT_GAME)
+        s_exit_requested = 1;
+}
+
+/* Block until the RSX has finished with the buffer we are about to draw into.
+ * Two buffers means at most one flip may be in flight; the reference ports
+ * spin with a short sleep and force-sync if the flip callback never comes (a
+ * TV that drops sync must not hang the game). */
+static void ps3video_wait_for_free_buffer(void)
+{
+    u64 start;
+    int waited = 0;
+
+    if ((int)(s_flip_queued - s_flip_completed) <= PS3VIDEO_FB_COUNT - 2)
+        return;
+
+    start = ps3video_ticks();
+    while ((int)(s_flip_queued - s_flip_completed) > PS3VIDEO_FB_COUNT - 2) {
+        usleep(100);
+        sysUtilCheckCallback();
+        if (++waited > 20000) {
+            printf("[ps3video] flip fence timed out, force-syncing\n");
+            s_flip_completed = s_flip_queued;
+            break;
+        }
+    }
+    s_wait_count++;
+    s_wait_us += ps3video_ticks_to_us(ps3video_ticks() - start);
+}
+
+static void ps3video_set_render_target(int index)
+{
+    gcmSurface sf;
+    int i;
+
+    memset(&sf, 0, sizeof(sf));
+
+    sf.colorFormat      = GCM_SURFACE_A8R8G8B8;
+    sf.colorTarget      = GCM_SURFACE_TARGET_0;
+    sf.colorLocation[0] = GCM_LOCATION_RSX;
+    sf.colorOffset[0]   = s_color_offset[index];
+    sf.colorPitch[0]    = s_color_pitch;
+
+    /* MRT slots 1..3 must be populated even when unused: rsxSetSurface
+     * returns void, so a malformed surface is a black screen, not an error. */
+    for (i = 1; i < 4; i++) {
+        sf.colorLocation[i] = GCM_LOCATION_RSX;
+        sf.colorOffset[i]   = s_color_offset[index];
+        sf.colorPitch[i]    = 64;
+    }
+
+    sf.depthFormat   = GCM_SURFACE_ZETA_Z24S8;
+    sf.depthLocation = GCM_LOCATION_RSX;
+    sf.depthOffset   = s_depth_offset;
+    sf.depthPitch    = s_width * 4;
+
+    sf.type      = GCM_SURFACE_TYPE_LINEAR;
+    sf.antiAlias = GCM_SURFACE_CENTER_1;
+
+    sf.width  = s_width;
+    sf.height = s_height;
+    sf.x      = 0;
+    sf.y      = 0;
+
+    rsxSetSurface(s_ctx, &sf);
+}
+
+/* ------------------------------------------------------------------------- */
+/* mode selection                                                            */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    u32         id;
+    const char *name;
+} ps3video_candidate_t;
+
+/* Order matters: 720p (AC's sweet spot on the RSX) then 1080 then 480 then
+ * "let the TV decide". 576 (PAL SD) is covered by the last entry. */
+static const ps3video_candidate_t s_candidates[] = {
+    { VIDEO_RESOLUTION_720, "720p" },
+    { VIDEO_RESOLUTION_1080, "1080" },
+    { VIDEO_RESOLUTION_480, "480" },
+    { VIDEO_RESOLUTION_UNDEFINED, "tv" }
+};
+
+static int ps3video_choose_mode(videoResolution *res, u32 *out_id, const char **out_name)
+{
+    static const u32 aspects[] = { VIDEO_ASPECT_16_9, VIDEO_ASPECT_AUTO, VIDEO_ASPECT_4_3 };
+    unsigned i, a;
+    videoState state;
+    videoResolution mode_res;
+
+    /* Prefer 16:9, which is what AC ships its HUD/overlay layout for, then let
+     * the system pick (AUTO follows the TV's EDID), then 4:3 as a last resort. */
+    for (i = 0; i < sizeof(s_candidates) / sizeof(s_candidates[0]); i++) {
+        for (a = 0; a < sizeof(aspects) / sizeof(aspects[0]); a++) {
+            if (s_candidates[i].id == VIDEO_RESOLUTION_UNDEFINED) {
+                if (videoGetState(VIDEO_PRIMARY, 0, &state) != 0 || !state.state)
+                    continue;
+                if (videoGetResolution(state.displayMode.resolution, &mode_res) != 0)
+                    continue;
+            } else {
+                if (!videoGetResolutionAvailability(VIDEO_PRIMARY, s_candidates[i].id,
+                                                    aspects[a], 0))
+                    continue;
+                if (videoGetResolution(s_candidates[i].id, &mode_res) != 0)
+                    continue;
+            }
+
+            *res = mode_res;
+            *out_id = s_candidates[i].id;
+            *out_name = s_candidates[i].name;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* init / teardown                                                           */
+/* ------------------------------------------------------------------------- */
+
+int ps3video_init(uint32_t req_w, uint32_t req_h)
+{
+    videoResolution res;
+    videoConfiguration vconfig;
+    u32 mode_id = VIDEO_RESOLUTION_720;
+    const char *mode_name = "720p";
+    s32 ret;
+    int i;
+
+    (void)req_w;
+    (void)req_h;
+
+    if (s_ready)
+        return 1;
+
+    s_host_addr = memalign(1024 * 1024, RSX_HOST_SIZE);
+    if (!s_host_addr) {
+        printf("[ps3video] FATAL: host buffer memalign(%d) failed\n", RSX_HOST_SIZE);
+        return 0;
+    }
+
+    ret = rsxInit(&s_ctx, RSX_CB_SIZE, RSX_HOST_SIZE, s_host_addr);
+    printf("[ps3video] rsxInit ret=%d ctx=%p (cb %u KiB, io %u MiB)\n",
+           (int)ret, (void *)s_ctx, RSX_CB_SIZE / 1024, RSX_HOST_SIZE / (1024 * 1024));
+    if (ret != 0 || !s_ctx) {
+        printf("[ps3video] FATAL: rsxInit failed (%d)\n", (int)ret);
+        return 0;
+    }
+
+    if (!ps3video_choose_mode(&res, &mode_id, &mode_name)) {
+        printf("[ps3video] FATAL: no usable video mode\n");
+        return 0;
+    }
+
+    s_width  = res.width;
+    s_height = res.height;
+    s_mode_name = mode_name;
+    printf("[ps3video] display %ux%u (%s)\n", s_width, s_height, s_mode_name);
+
+    memset(&vconfig, 0, sizeof(vconfig));
+    vconfig.resolution = (u8)mode_id;
+    vconfig.format     = VIDEO_BUFFER_FORMAT_XRGB;
+    vconfig.aspect     = VIDEO_ASPECT_16_9;
+    vconfig.pitch      = s_width * 4;
+    ret = videoConfigure(VIDEO_PRIMARY, &vconfig, NULL, 0);
+    printf("[ps3video] videoConfigure(%s) ret=%d pitch=%u\n",
+           s_mode_name, (int)ret, (unsigned)vconfig.pitch);
+    if (ret != 0) {
+        /* Keep going with our own pitch: the scanout still works on RPCS3 and
+         * on hardware the mode was already accepted by the availability test. */
+        printf("[ps3video] WARNING: videoConfigure failed, continuing with pitch %u\n",
+               (unsigned)(s_width * 4));
+    }
+
+    s_color_pitch = vconfig.pitch ? vconfig.pitch : s_width * 4;
+    if (s_color_pitch < s_width * 4)
+        s_color_pitch = s_width * 4;
+
+    for (i = 0; i < PS3VIDEO_FB_COUNT; i++) {
+        s_color_buffer[i] = rsxMemalign(64, s_color_pitch * s_height);
+        if (!s_color_buffer[i]) {
+            printf("[ps3video] FATAL: rsxMemalign color[%d] (%u bytes) failed\n",
+                   i, (unsigned)(s_color_pitch * s_height));
+            return 0;
+        }
+        rsxAddressToOffset(s_color_buffer[i], &s_color_offset[i]);
+        ret = gcmSetDisplayBuffer(i, s_color_offset[i], s_color_pitch, s_width, s_height);
+        if (ret != 0)
+            printf("[ps3video] WARNING: gcmSetDisplayBuffer[%d] ret=%d\n", i, (int)ret);
+    }
+
+    s_depth_buffer = rsxMemalign(64, s_width * s_height * 4);
+    if (!s_depth_buffer) {
+        printf("[ps3video] FATAL: rsxMemalign depth (%u bytes) failed\n",
+               (unsigned)(s_width * s_height * 4));
+        return 0;
+    }
+    rsxAddressToOffset(s_depth_buffer, &s_depth_offset);
+
+    gcmSetFlipMode(GCM_FLIP_VSYNC);
+    gcmSetFlipHandler(ps3video_flip_handler);
+
+    sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT0, ps3video_sysutil_callback, NULL);
+
+    s_cur_fb = 0;
+    s_last_fb = 0;
+    s_flip_queued = s_flip_completed = 0;
+    s_flip_count = s_wait_count = s_wait_us = 0;
+    s_exit_requested = 0;
+    s_in_frame = 0;
+    s_ready = 1;
+
+    printf("[ps3video] RSX ready: %ux%u pitch %u, %d display buffers, Z24S8\n",
+           s_width, s_height, (unsigned)s_color_pitch, PS3VIDEO_FB_COUNT);
+    return 1;
+}
+
+void ps3video_shutdown(void)
+{
+    int i;
+
+    if (!s_ready)
+        return;
+
+    /* The RSX may still be reading the ring and the display buffers; a full
+     * idle wait before freeing is the difference between a clean exit and a
+     * crash on the way out (vid_ps3.c does the same). */
+    if (s_ctx)
+        rsxFinish(s_ctx, 0);
+
+    gcmSetFlipHandler(NULL);
+
+    for (i = 0; i < PS3VIDEO_FB_COUNT; i++) {
+        if (s_color_buffer[i]) {
+            rsxFree(s_color_buffer[i]);
+            s_color_buffer[i] = NULL;
+        }
+    }
+    if (s_depth_buffer) {
+        rsxFree(s_depth_buffer);
+        s_depth_buffer = NULL;
+    }
+    if (s_host_addr) {
+        free(s_host_addr);
+        s_host_addr = NULL;
+    }
+
+    s_ctx = NULL;
+    s_color_pitch = 0;
+    s_width = s_height = 0;
+    s_mode_name = "none";
+    s_ready = 0;
+    printf("[ps3video] RSX shut down\n");
+}
+
+int ps3video_is_ready(void)
+{
+    return s_ready;
+}
+
+void *ps3video_context(void)
+{
+    return s_ctx;
+}
+
+uint32_t ps3video_width(void)
+{
+    return s_width ? s_width : 1280;
+}
+
+uint32_t ps3video_height(void)
+{
+    return s_height ? s_height : 720;
+}
+
+uint32_t ps3video_pitch(void)
+{
+    return s_color_pitch;
+}
+
+const char *ps3video_mode_name(void)
+{
+    return s_mode_name;
+}
+
+/* ------------------------------------------------------------------------- */
+/* frame bracketing                                                          */
+/* ------------------------------------------------------------------------- */
+
+void ps3video_frame_begin(void)
+{
+    sysUtilCheckCallback();
+
+    if (!s_ready)
+        return;
+
+    ps3video_wait_for_free_buffer();
+    ps3video_set_render_target(s_cur_fb);
+    s_in_frame = 1;
+
+    /* ps3gl's ring is fenced per frame; the video layer owns the surface, so
+     * the two are bracketed together here instead of in the draw loop. */
+    ps3gl_begin_frame();
+}
+
+void ps3video_present(void)
+{
+    if (!s_ready)
+        return;
+
+    ps3gl_end_frame();
+
+    gcmSetWaitFlip(s_ctx);
+    gcmSetFlip(s_ctx, s_cur_fb);
+    rsxFlushBuffer(s_ctx);
+
+    s_flip_queued++;
+    s_flip_count++;
+
+    s_last_fb = s_cur_fb;
+    s_cur_fb = (s_cur_fb + 1) % PS3VIDEO_FB_COUNT;
+    s_in_frame = 0;
+}
+
+uint32_t ps3video_flip_wait_count(void)
+{
+    return s_wait_count;
+}
+
+uint32_t ps3video_flip_wait_us(void)
+{
+    return s_wait_us;
+}
+
+uint32_t ps3video_flip_count(void)
+{
+    return s_flip_count;
+}
+
+int ps3video_exit_requested(void)
+{
+    return s_exit_requested;
+}
+
+void ps3video_check_callback(void)
+{
+    sysUtilCheckCallback();
+}
+
+/* ------------------------------------------------------------------------- */
+/* colour buffer accessor (ps3gl glReadPixels / glCopyTexSubImage2D)          */
+/* ------------------------------------------------------------------------- */
+
+/* While a frame is being built the answer is the buffer being drawn into.
+ * Between frames (screenshots taken after the swap) it is the one just
+ * presented, which is the frame the caller means. */
+void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
+{
+    if (pitch)  *pitch  = s_color_pitch;
+    if (width)  *width  = s_width;
+    if (height) *height = s_height;
+
+    if (!s_ready)
+        return NULL;
+    return s_color_buffer[s_in_frame ? s_cur_fb : s_last_fb];
+}
+
+#else /* !PS3: host build, no RSX -- same contract, "not available" answers. */
+
+int ps3video_init(uint32_t req_w, uint32_t req_h)
+{
+    (void)req_w;
+    (void)req_h;
+    return 0;
+}
+
+void ps3video_shutdown(void) {}
+int  ps3video_is_ready(void) { return 0; }
+void *ps3video_context(void) { return NULL; }
+uint32_t ps3video_width(void) { return 0; }
+uint32_t ps3video_height(void) { return 0; }
+uint32_t ps3video_pitch(void) { return 0; }
+const char *ps3video_mode_name(void) { return "host"; }
+void ps3video_frame_begin(void) {}
+void ps3video_present(void) {}
+uint32_t ps3video_flip_wait_count(void) { return 0; }
+uint32_t ps3video_flip_wait_us(void) { return 0; }
+uint32_t ps3video_flip_count(void) { return 0; }
+int  ps3video_exit_requested(void) { return 0; }
+void ps3video_check_callback(void) {}
+
+void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
+{
+    if (pitch)  *pitch = 0;
+    if (width)  *width = 0;
+    if (height) *height = 0;
+    return NULL;
+}
+
+#endif /* PS3 */

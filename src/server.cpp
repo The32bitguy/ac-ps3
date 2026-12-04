@@ -4802,8 +4802,14 @@ void extinfo_statsbuf(ucharbuf &p, int pid, int bpos, ENetSocket &pongsock, ENet
         putint(p,ismatch ? 0 : clients[i]->state.gunselect);  //Gun selected
         putint(p,clients[i]->role);             //Role
         putint(p,clients[i]->state.state);      //State (Alive,Dead,Spawning,Lagged,Editing)
-        uint ip = clients[i]->peer->address.host; // only 3 byte of the ip address (privacy protected)
-        p.put((uchar*)&ip,3);
+        // only 3 byte of the ip address (privacy protected).  ENet keeps address.host in network
+        // byte order, i.e. the first octet is the byte at the *lowest address* of the integer, so
+        // dumping the integer's own memory gives different bytes on a little- and a big-endian host
+        // (the PS3's PPU is big-endian).  Read it byte-order-defined and send the octets explicitly.
+        uint ip = getlil32((const uchar *)&clients[i]->peer->address.host); // octet1 | octet2<<8 | octet3<<16 | octet4<<24
+        p.put(uchar(ip));
+        p.put(uchar(ip>>8));
+        p.put(uchar(ip>>16));
         putint(p,ismatch ? 0 : clients[i]->state.damage); //Damage
         putint(p,ismatch ? 0 : clients[i]->state.shotdamage); //Shot with damage
 

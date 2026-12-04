@@ -1,103 +1,151 @@
-# build/Makefile.ps3 - PSL1GHT cross build of the AC dedicated server for
+# build/Makefile.ps3 -- PSL1GHT cross build of the AC dedicated server for
 # PS3 CFW/HEN.
 #
-#   make -f build/Makefile.ps3              # build build/out/ac_server.elf + .self
-#   make -f build/Makefile.ps3 elf          # ELF only (fast iteration in RPCS3)
+#   make -f build/Makefile.ps3            build/out/ps3/ac_server.elf + .self
+#   make -f build/Makefile.ps3 elf        ELF only (fast iteration)
+#   make -f build/Makefile.ps3 enet       just build/out/ps3/lib/libenet.a
+#   make -f build/Makefile.ps3 info       show the toolchain that will be used
 #   make -f build/Makefile.ps3 clean
 #
-# !!! STATUS: UNVERIFIED. !!!
-# The PSL1GHT toolchain is a separate work item (T02 / docs/build-ps3.md) and
-# was not installed on the machine where this file was written, so none of the
-# commands below have been executed.  Everything that *could* be checked
-# off-console was: the object list is the same one build/Makefile.host builds
-# and runs (see docs/server-port.md), and the source-level PS3 pieces are the
-# ones in src/ps3platform.*.
+# This build runs on Linux (the WSL2 distro `ps3dev`), so it is invoked from
+# Git Bash through the repo's wrapper:
 #
-# Differences from the host build that are NOT yet compiled anywhere:
+#   scripts/wsl.sh -c 'make -f build/Makefile.ps3 self'
+#
+# STATUS: VERIFIED -- links build/out/ps3/ac_server.elf and signs .self; see
+# docs/server-port.md §6 for the captured log, sizes and hashes.
+#
+# What this build differs in from the host build (build/Makefile.host):
+#
 #   * src/server.cpp is compiled with -Dmain=acps3_server_main, which renames
 #     its main() so that src/ps3platform.cpp can provide the real entry point
-#     (platform init first, see ACPS3_SERVER_MAIN there).  This is the only way
-#     to get in front of main() without editing server.cpp.
-#   * ENet 1.3.6 reaches for ioctl(FIONBIO); build/shim-ps3/sys/ioctl.h maps it
-#     to setsockopt(SO_NBIO).
-#   * src/tools.cpp's pthread branch includes <sys/shm.h>; build/shim-ps3/sys/
-#     shm.h is an empty stub (no shm* call exists in the engine).
+#     (platform init first, see ACPS3_SERVER_MAIN there).  The only way to get
+#     in front of main() without editing server.cpp.
+#   * ENet 1.3.6 is compiled against scripts/enet-ps3-compat: the LV2 socket
+#     layer spells sendmsg/recvmsg/close differently and needs sin_len set, so
+#     a few calls are redirected with -D to the wrappers in
+#     scripts/enet-ps3-compat/enet_host_backend.c.  See that file's header.
+#   * src/ps3platform.cpp is linked in for the entry point, the install-root
+#     file system, the NET module bring-up and the POSIX shims.
 
 include $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))/config.mk
 
-# The recipes below are POSIX shell; on Windows GNU make needs a real bash in
-# SHELL (see the same block in build/Makefile.host).  On a Linux build host this
-# is a no-op.
-ACPS3_BASH ?= $(firstword $(wildcard C:/PROGRA~1/Git/bin/bash.exe) $(wildcard /bin/bash.exe) $(wildcard /usr/bin/bash.exe))
-ifneq ($(ACPS3_BASH),)
-  SHELL := $(ACPS3_BASH)
-endif
-
 # ---------------------------------------------------------------------------
-# toolchain (PSL1GHT conventions: $PS3DEV, $PSL1GHT, $PS3LIB)
+# toolchain
 # ---------------------------------------------------------------------------
-CC   := $(PS3_PPU_GXX)
+CC   := $(PS3_PPU_GCC)
 CXX  := $(PS3_PPU_GXX)
 AR   := $(PS3_PPU_AR)
-FSELF ?= $(PS3DEV)/bin/make_fself
+FSELF ?= $(PS3_FSELF)
 
-PS3_SHIM := $(BUILD_DIR)/shim-ps3
+# PSL1GHT's own GCC specs and start files read $PSL1GHT (and $PS3DEV) from the
+# environment at link time: without it ppu-g++ stops with
+#   "fatal error: environment variable 'PSL1GHT' not defined"
+# Exporting them here makes the build work from a bare shell instead of
+# requiring `source scripts/ps3dev-env.sh` in the same process first.
+export PS3DEV
+export PSL1GHT
+export PS3LIBRARIES := $(PS3LIB)
 
-# Include order: the engine and ENet first, PSL1GHT and ps3libraries after, and
-# our compatibility stubs LAST (-idirafter) so that a real header always wins.
-PS3_INCLUDES := $(INCLUDES) \
+# ---------------------------------------------------------------------------
+# include path
+# ---------------------------------------------------------------------------
+# engine, then the SDK, then ps3libraries, then our stubs (-idirafter: a real
+# SDK header always wins over build/shim-ps3).
+PS3_INCLUDES := -I$(SRC_DIR) -I$(SRC_DIR)/bot -I$(ENET_DIR)/include \
                 -I$(PSL1GHT)/ppu/include \
-                -I$(PS3LIB)/ppu/include \
-                -I$(PS3DEV)/ppu/include \
-                -idirafter $(PS3_SHIM)
+                -I$(PS3LIB)/include \
+                -idirafter $(BUILD_DIR)/shim-ps3
 
-# -DPS3 selects every #ifdef PS3 block in the port.
-# -DSTANDALONE is the dedicated-server build (same as upstream's server target).
-# -DACPS3_PATH_WRAP roots the engine's relative file paths in the install dir.
-# -DACPS3_POSIX_SHIMS fills clock_gettime()/sem_timedwait()/pthread_setname_np().
-# -DACPS3_SERVER_MAIN gives src/ps3platform.cpp the entry point.
-# ACPS3_NO_DEBUGNET: debugnet is optional; the UDP debug sink is compile-time
-# only, e.g. -DACPS3_UDP_LOG_IP=\"192.168.1.10\" -DACPS3_UDP_LOG_PORT=18194.
-PS3_DEFINES := -DPS3 -DSTANDALONE -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DACPS3_SERVER_MAIN
+# ENet is compiled against the LV2 overlay *before* the SDK headers.
+ENET_INCLUDES := -I$(ENET_DIR)/include -I$(PS3_ENET_COMPAT) \
+                 -I$(PSL1GHT)/ppu/include -I$(PSL1GHT)/ppu/include/simdmath \
+                 -I$(PS3LIB)/include
 
-# -mminimal-toc is the PSL1GHT convention for programs with a large .data/.text
-# footprint; AC's static tables are big.
-PS3_OPT     := -O2
-PS3_CXXFLAGS := $(PS3_OPT) -mminimal-toc -m64 -Wall -fsigned-char -fno-strict-aliasing \
-                -fno-exceptions -fno-rtti -Wno-format-zero-length -Wno-stringop-truncation
-PS3_CFLAGS   := $(PS3_OPT) -mminimal-toc -m64 -w
+# ---------------------------------------------------------------------------
+# flags
+# ---------------------------------------------------------------------------
+# -m64 -mcpu=cell: the PPU is a 64-bit big-endian PowerPC (Cell PPE)
+# -mminimal-toc: PSL1GHT convention for programs with a large .data/.text
+#   footprint (AC's static tables); without it the TOC overflows the 16-bit
+#   displacement and the link fails with relocation overflow
+# -fsigned-char: upstream AC assumes signed char for its byte arithmetic
+# -fno-exceptions/-fno-rtti: PSL1GHT has no C++ runtime for them
+PS3_OPT       := -O2 -g
+PS3_ARCH      := -mcpu=cell -m64 -mminimal-toc
+PS3_WARN      := -Wall -Wno-stringop-truncation -Wno-format-zero-length \
+                 -Wno-unused-but-set-variable -Wno-deprecated-declarations
+# Dialect: the engine is C++03 with a few C++11 extensions in it (server.cpp
+# uses a non-static data member initializer), so gnu++11 is the smallest
+# dialect that compiles it without warnings; ppu-g++ 13 would otherwise default
+# to gnu++17, which rejects PSL1GHT's own ppu-asm.h (a 'register' variable in
+# __gettime()).  No C++11 library feature is used, so this changes no code
+# generation.  Same for the C side (ENet 1.3.6 is gnu99).
+PS3_STD       := -std=gnu++11 -Wno-register
+PS3_CXXFLAGS  := $(PS3_OPT) $(PS3_ARCH) $(PS3_STD) $(PS3_WARN) -fsigned-char -fno-strict-aliasing \
+                 -fno-exceptions -fno-rtti
+PS3_CFLAGS    := $(PS3_OPT) $(PS3_ARCH) -std=gnu99 -Wall -Wno-unused-but-set-variable
+
+# -DPS3          selects every #ifdef PS3 block in the port
+# -DSTANDALONE   the dedicated-server configuration (upstream's server target)
+# -DACPS3_PATH_WRAP    roots the engine's relative file paths in the install dir
+# -DACPS3_POSIX_SHIMS  fills clock_gettime()/sem_timedwait()/pthread_setname_np()
+# -DACPS3_SERVER_MAIN  src/ps3platform.cpp provides main()
+# -DACPS3_SYSLOG_STUBS src/log.cpp's unix branch needs openlog/syslog/closelog,
+#   which PSL1GHT has no header for and a console has no daemon for; the stubs
+#   in src/ps3platform.cpp (and build/shim-ps3/syslog.h) supply them
+# ACPS3_NO_DEBUGNET is *not* set: the UDP debug sink is compile-time only, i.e.
+#   -DACPS3_UDP_LOG_IP=\"192.168.1.10\" -DACPS3_UDP_LOG_PORT=18194
+PS3_DEFINES := -DPS3 -DSTANDALONE -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DACPS3_SERVER_MAIN -DACPS3_SYSLOG_STUBS
+
+# ENet on LV2.  Each -D names a call the overlay redirects (see
+# scripts/enet-ps3-compat/enet_host_backend.h for why):
+#   bind/connect/sendto/recvfrom/sendmsg  need sin_len in the sockaddr
+#   sendmsg/recvmsg                       are missing from libnet.a
+#   close                                 is netClose() (closesocket) on LV2
+ENET_REDIRECTS := -Dbind=enet_ps3_bind -Dconnect=enet_ps3_connect \
+                  -Daccept=enet_ps3_accept -Dsendto=enet_ps3_sendto \
+                  -Drecvfrom=enet_ps3_recvfrom -Dsendmsg=enet_ps3_sendmsg \
+                  -Drecvmsg=enet_ps3_recvmsg -Dgetsockname=enet_ps3_getsockname \
+                  -Dgetpeername=enet_ps3_getpeername -Dclose=enet_ps3_socketclose
+# HAS_SOCKLEN_T: PSL1GHT already typedefs socklen_t (u32)
+# SOMAXCONN: not in <net/socket.h>; only used by enet_socket_listen, which a
+#   datagram host never calls, but the constant has to exist
+ENET_DEFINES := -DHAS_SOCKLEN_T -DSOMAXCONN=128 $(ENET_REDIRECTS)
 
 # ---------------------------------------------------------------------------
 # libraries
 # ---------------------------------------------------------------------------
-# ps3libraries: zlib (gzip streams + crc32), libpng/libjpeg (textures; the
-# dedicated server does not touch them but stream.cpp links against the same
-# translation units as the client, so keep them for the shared build),
-# vorbis/ogg (client audio), mbedtls (AC's TLS/HTTP paths).
-# PSL1GHT: lv2 syscall wrappers, io, system modules, sysutil, net (BSD sockets
-# behind ENet), rt, m.
-# pthread-emb-ps3 provides the pthread.h/semaphore.h implementation used by
-# src/tools.cpp's non-SDL branch.
-PS3_LIBDIRS := -L$(PSL1GHT)/ppu/lib -L$(PS3LIB)/ppu/lib -L$(PS3DEV)/ppu/lib
-
-PS3_LIBS := $(PS3_LIBDIRS) \
-            -lz -lpng -ljpeg \
-            -lvorbisfile -lvorbis -logg \
-            -lmbedtls -lmbedcrypto -lmbedx509 \
-            -lpthread \
-            -lnet -lsysutil -lsysmodule -lio -llv2 -lrt -lm
+# Order matters with static libraries: libenet.a first (it needs net/netctl/
+# sysmodule/lv2), then the ps3libraries product the engine itself uses (zlib:
+# gzip packages + crc32), then PSL1GHT.  -Wl,--start-group is not needed but
+# --as-needed would break the sysmodule import stubs, so it stays off.
+#   net/netctl : LV2 BSD sockets (ENet) and the console's own address
+#   sysmodule  : sysModuleLoad (NET, NETCTL) in ps3platform.cpp
+#   sysutil    : the XMB quit callback and app exit
+#   io/lv2/rt/m: PSL1GHT basics (file I/O helpers, LV2 syscalls, time, math)
+#   pthread    : pthread-emb-ps3, used by src/tools.cpp's non-SDL branch
+PS3_LIBDIRS := -L$(PSL1GHT)/ppu/lib -L$(PS3LIB)/lib
+PS3_LIBS    := $(PS3_LIBDIRS) \
+               $(PS3_ENET_LIB) \
+               -lz \
+               -lpthread \
+               -lnetctl -lnet -lsysutil -lsysmodule -lio -llv2 -lrt -lm
 
 # ---------------------------------------------------------------------------
 # objects
 # ---------------------------------------------------------------------------
-# Same engine subset as the host build, plus the platform layer.
-PS3_OBJ_DIR := $(OUT_DIR)/ps3obj
-PS3_SRCS    := $(SERVER_SRCS) ps3platform
-PS3_OBJS    := $(addprefix $(PS3_OBJ_DIR)/,$(addsuffix .o,$(PS3_SRCS)))
+# The same eight engine translation units upstream's `make server` compiles,
+# plus the platform layer.  src/bot/*.cpp is NOT part of the dedicated server:
+# bot.h needs clientgame's botent, so it is client-only code (see
+# docs/server-port.md §5.1).
+PS3_SRCS     := $(SERVER_SRCS) ps3platform
+PS3_OBJS     := $(addprefix $(PS3_OBJ_DIR)/,$(addsuffix .o,$(PS3_SRCS)))
 PS3_ENET_OBJS := $(addprefix $(PS3_OBJ_DIR)/enet_,$(addsuffix .o,$(ENET_SRCS)))
-PS3_ALL_OBJS  := $(PS3_OBJS) $(PS3_ENET_OBJS)
+PS3_ENET_BACKEND_OBJ := $(PS3_OBJ_DIR)/enet_host_backend.o
+PS3_ALL_OBJS := $(PS3_OBJS) $(PS3_ENET_LIB)
 
-.PHONY: all elf self clean install-dir
+.PHONY: all elf self enet info clean install-dir hosttest compat-check botcheck
 
 all: self
 
@@ -105,28 +153,59 @@ elf: $(PS3_ELF)
 
 self: $(PS3_SELF)
 
+enet: $(PS3_ENET_LIB)
+
+# ---------------------------------------------------------------------------
+info:
+	@echo "PS3DEV   = $(PS3DEV)"
+	@echo "PSL1GHT  = $(PSL1GHT)"
+	@echo "PS3LIB   = $(PS3LIB)"
+	@echo "compilers= $(CXX) / $(CC)"
+	@$(CXX) --version | head -1
+	@echo "ELF      = $(PS3_ELF)"
+	@echo "SELF     = $(PS3_SELF)"
+
+# ---------------------------------------------------------------------------
+# link
+# ---------------------------------------------------------------------------
 $(PS3_ELF): $(PS3_ALL_OBJS)
-	@mkdir -p $(OUT_DIR)
-	$(CXX) $(PS3_CXXFLAGS) -o $@ $(PS3_ALL_OBJS) $(PS3_LIBS)
-	@echo "built $@ (UNVERIFIED: see the header of build/Makefile.ps3)"
+	@mkdir -p $(PS3_OUT_DIR)
+	$(CXX) $(PS3_CXXFLAGS) -o $@ $(PS3_OBJS) $(PS3_LIBS)
+	@echo "built $@"
+	@$(PS3_PPU_NM) -u $@ | sed 's/^/  undefined: /' || true
 
 # --- engine objects --------------------------------------------------------
-# Every engine TU gets the platform headers; server.cpp additionally gets its
-# main() renamed so src/ps3platform.cpp owns the entry point.
 $(filter-out $(PS3_OBJ_DIR)/server.o,$(PS3_OBJS)): $(PS3_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp
 	@mkdir -p $(PS3_OBJ_DIR)
 	$(CXX) $(PS3_CXXFLAGS) $(PS3_DEFINES) $(PS3_INCLUDES) -c -o $@ $<
 
+# server.cpp owns the dedicated server's main(); rename it so ps3platform.cpp
+# can run the platform init before it (see the file header).
 $(PS3_OBJ_DIR)/server.o: $(SRC_DIR)/server.cpp
 	@mkdir -p $(PS3_OBJ_DIR)
 	$(CXX) $(PS3_CXXFLAGS) $(PS3_DEFINES) -Dmain=acps3_server_main $(PS3_INCLUDES) -c -o $@ $<
 
-# --- ENet ------------------------------------------------------------------
+# --- ENet: objects, then the LV2 backend, then libenet.a -------------------
 $(PS3_ENET_OBJS): $(PS3_OBJ_DIR)/enet_%.o: $(ENET_DIR)/%.c
 	@mkdir -p $(PS3_OBJ_DIR)
-	$(CC) $(PS3_CFLAGS) -I$(ENET_DIR)/include -I$(PSL1GHT)/ppu/include -I$(PS3LIB)/ppu/include -idirafter $(PS3_SHIM) -c -o $@ $<
+	$(CC) $(PS3_CFLAGS) $(ENET_DEFINES) $(ENET_INCLUDES) -c -o $@ $<
+
+$(PS3_ENET_BACKEND_OBJ): $(PS3_ENET_COMPAT)/enet_host_backend.c
+	@mkdir -p $(PS3_OBJ_DIR)
+	$(CC) $(PS3_CFLAGS) -I$(PS3_ENET_COMPAT) $(ENET_INCLUDES) -c -o $@ $<
+
+# 'D' = deterministic archive (no member timestamps), so two builds of the same
+# tree produce the same libenet.a and a hash comparison means something.
+$(PS3_ENET_LIB): $(PS3_ENET_OBJS) $(PS3_ENET_BACKEND_OBJ)
+	@mkdir -p $(PS3_LIB_DIR)
+	@rm -f $@
+	$(AR) rcsD $@ $(PS3_ENET_OBJS) $(PS3_ENET_BACKEND_OBJ)
+	@echo "built $@"
 
 # --- ELF -> SELF -----------------------------------------------------------
+# fself writes an unsigned "fake" SELF, which is what CFW/HEN needs (docs/
+# build-ps3.md §4: the .self hash differs on every build because fself injects
+# fresh padding, the .elf hash is the reproducible one).
 $(PS3_SELF): $(PS3_ELF)
 	$(FSELF) $(PS3_ELF) $(PS3_SELF)
 	@echo "built $@"
@@ -138,12 +217,37 @@ $(PS3_SELF): $(PS3_ELF)
 # not, so this only creates the layout; the user copies config/, packages/ and
 # demos/ from their own official installation.
 install-dir: $(PS3_SELF)
-	@mkdir -p $(OUT_DIR)/pkg/usrdir
-	cp $(PS3_SELF) $(OUT_DIR)/pkg/usrdir/EBOOT.BIN
-	@echo "staged $(OUT_DIR)/pkg/usrdir/EBOOT.BIN"
+	@mkdir -p $(PS3_OUT_DIR)/pkg/usrdir
+	cp $(PS3_SELF) $(PS3_OUT_DIR)/pkg/usrdir/EBOOT.BIN
+	@echo "staged $(PS3_OUT_DIR)/pkg/usrdir/EBOOT.BIN"
 	@echo "now copy your own AssaultCube 1.3.0.2 config/ packages/ demos/ there, then"
 	@echo "  ftp  -> $(PS3_INSTALL_DIR)/ (see docs/packaging.md)"
 	@echo "or run the .self directly under RPCS3"
 
+# what the SDK actually provides (arpa/inet.h, sin_len, libnet.a symbols...)
+compat-check:
+	bash $(PS3_ENET_COMPAT)/check-headers.sh
+
+# the portable half of the ENet backend, on the host (needs no PS3 toolchain)
+hosttest:
+	bash $(PS3_ENET_COMPAT)/run-host-test.sh
+
+# ---------------------------------------------------------------------------
+# botcheck: compile-check the client-only translation units the *server* build
+# cannot include
+# ---------------------------------------------------------------------------
+# src/bot/*.cpp is host-side game code (bot.h needs clientgame's botent), so it
+# is not part of the dedicated server.  src/bot/bot_waypoint.cpp was changed for
+# big-endian waypoint files (lilswap, docs/endian-audit.md), and this target is
+# how that change is compiled with the real PPU compiler: the client
+# configuration (no -DSTANDALONE), with ps3gl's and ps3audio's headers standing
+# in for the desktop GL/AL ones.
+BOTCHECK_SRCS  := $(SRC_DIR)/bot/bot_waypoint.cpp
+BOTCHECK_INC   := -I$(SRC_DIR) -I$(SRC_DIR)/bot -I$(ENET_DIR)/include                   -I$(PS3_ENET_COMPAT)                   -I$(SRC_DIR)/ps3gl/include -I$(SRC_DIR)/ps3audio/include                   -I$(PSL1GHT)/ppu/include -I$(PSL1GHT)/ppu/include/simdmath                   -I$(PS3LIB)/include -I$(PS3LIB)/include/SDL2
+
+botcheck:
+	@for f in $(BOTCHECK_SRCS); do 	  echo "check $$f"; 	  $(CXX) -fsyntax-only $(PS3_CXXFLAGS) $(BOTCHECK_INC) $$f || exit 1; 	done
+	@echo "botcheck: client-only sources compile for the PPU"
+
 clean:
-	rm -rf $(OUT_DIR)/ps3obj $(PS3_ELF) $(PS3_SELF) $(OUT_DIR)/pkg
+	rm -rf $(PS3_OUT_DIR)

@@ -41,8 +41,8 @@ typedef struct _rsxProgramConst {
 #define GCM_VERTEX_ATTRIB_TEX1      9
 
 /* Attribute types */
-#define GCM_VERTEX_TYPE_F32         0x02
-#define GCM_VERTEX_TYPE_BE32        0x04  /* 4 packed bytes, big-endian A8R8G8B8 */
+#define GCM_VERTEX_DATA_TYPE_F32         0x02
+#define GCM_VERTEX_DATA_TYPE_U8        0x04  /* 4 packed bytes, big-endian A8R8G8B8 */
 
 /* Primitive types */
 #define GCM_TYPE_POINTS             1
@@ -54,40 +54,48 @@ typedef struct _rsxProgramConst {
 #define GCM_TYPE_TRIANGLE_FAN       7
 #define GCM_TYPE_QUADS              8
 
-#define GCM_BLEND_ZERO              0x00
-#define GCM_BLEND_ONE               0x01
-#define GCM_BLEND_SRC_COLOR         0x10
-#define GCM_BLEND_ONE_MINUS_SRC_COLOR 0x11
-#define GCM_BLEND_SRC_ALPHA         0x12
-#define GCM_BLEND_ONE_MINUS_SRC_ALPHA 0x13
-#define GCM_BLEND_DST_ALPHA         0x14
-#define GCM_BLEND_ONE_MINUS_DST_ALPHA 0x15
-#define GCM_BLEND_DST_COLOR         0x16
-#define GCM_BLEND_ONE_MINUS_DST_COLOR 0x17
+#define GCM_ZERO              0x00
+#define GCM_ONE               0x01
+#define GCM_SRC_COLOR         0x10
+#define GCM_ONE_MINUS_SRC_COLOR 0x11
+#define GCM_SRC_ALPHA         0x12
+#define GCM_ONE_MINUS_SRC_ALPHA 0x13
+#define GCM_DST_ALPHA         0x14
+#define GCM_ONE_MINUS_DST_ALPHA 0x15
+#define GCM_DST_COLOR         0x16
+#define GCM_ONE_MINUS_DST_COLOR 0x17
 
-#define GCM_BLEND_EQ_ADD            0x00
-#define GCM_BLEND_EQ_MIN            0x01
-#define GCM_BLEND_EQ_MAX            0x02
-#define GCM_BLEND_EQ_SUB            0x03
-#define GCM_BLEND_EQ_REV_SUB        0x04
+#define GCM_FUNC_ADD            0x00
+#define GCM_FUNC_MIN            0x01
+#define GCM_FUNC_MAX            0x02
+#define GCM_FUNC_SUBTRACT            0x03
+#define GCM_FUNC_REVERSE_SUBTRACT        0x04
 
-#define GCM_FUNC_NEVER              0x10
-#define GCM_FUNC_LESS               0x11
-#define GCM_FUNC_EQUAL              0x12
-#define GCM_FUNC_LEQUAL             0x13
-#define GCM_FUNC_GREATER            0x14
-#define GCM_FUNC_NOTEQUAL           0x15
-#define GCM_FUNC_GEQUAL             0x16
-#define GCM_FUNC_ALWAYS             0x17
+#define GCM_NEVER              0x10
+#define GCM_LESS               0x11
+#define GCM_EQUAL              0x12
+#define GCM_LEQUAL             0x13
+#define GCM_GREATER            0x14
+#define GCM_NOTEQUAL           0x15
+#define GCM_GEQUAL             0x16
+#define GCM_ALWAYS             0x17
 
-#define GCM_STENCIL_OP_KEEP         0x01
-#define GCM_STENCIL_OP_ZERO         0x02
-#define GCM_STENCIL_OP_REPLACE      0x03
-#define GCM_STENCIL_OP_INCR         0x04
-#define GCM_STENCIL_OP_DECR         0x05
-#define GCM_STENCIL_OP_INVERT       0x06
-#define GCM_STENCIL_OP_INCR_WRAP    0x07
-#define GCM_STENCIL_OP_DECR_WRAP    0x08
+/* Stencil ops. Note GCM_ZERO is shared with the blend factors above: PSL1GHT
+ * has one GCM_ZERO for both, which is why the two tables must not define it
+ * twice (the console header would reject the redefinition). */
+#define GCM_KEEP         0x01
+#define GCM_REPLACE      0x03
+#define GCM_INCR         0x04
+#define GCM_DECR         0x05
+#define GCM_INVERT       0x06
+#define GCM_INCR_WRAP    0x07
+#define GCM_DECR_WRAP    0x08
+
+/* Colour write mask: one bit per byte lane (gcm_sys.h). */
+#define GCM_COLOR_MASK_B            0x00000001
+#define GCM_COLOR_MASK_G            0x00000100
+#define GCM_COLOR_MASK_R            0x00010000
+#define GCM_COLOR_MASK_A            0x01000000
 
 #define GCM_SHADE_MODEL_FLAT        0x00
 #define GCM_SHADE_MODEL_SMOOTH      0x01
@@ -156,6 +164,26 @@ static inline void ps3gl_rsx_stub(void *ctx, ...)
 #define rsxLoadTexture                  ps3gl_rsx_stub
 #define rsxTextureFilter                ps3gl_rsx_stub
 #define rsxTextureWrapMode              ps3gl_rsx_stub
+
+/* Fragment-program constants.  The real ps3gl needs these to find and patch
+ * uniforms (env0/env1/scale/fog_*), so the host mirror declares them too: on the
+ * host there is no Cg reflection and no constant bank, so GetConst() answers
+ * NULL (ps3gl then skips the upload) and the setter is a no-op. */
+static inline rsxProgramConst *rsxFragmentProgramGetConst(const rsxFragmentProgram *fp,
+                                                         const char *name)
+{
+    (void)fp; (void)name;
+    return NULL;
+}
+
+static inline void rsxSetFragmentProgramParameter(gcmContextData *context,
+                                                  const rsxFragmentProgram *program,
+                                                  const rsxProgramConst *param,
+                                                  const f32 *value,
+                                                  u32 offset, u32 location)
+{
+    ps3gl_rsx_stub(context, program, param, value, offset, location);
+}
 
 /* The real ones. */
 static inline void *rsxMemalign(u32 align, u32 size)

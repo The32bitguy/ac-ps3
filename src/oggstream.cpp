@@ -34,9 +34,24 @@ static long oggcallbacktell(void *datasource)
 
 ov_callbacks oggcallbacks = { oggcallbackread, oggcallbackseek, oggcallbackclose, oggcallbacktell };
 
+// PCM byte order. ov_read() is asked for *native* order (`isbigendian()`), because
+// the mixer behind AL/al.h reads 16-bit samples as `short` - the type
+// alBufferData() is handed - so the decoder's output order and the platform's
+// order have to agree. Everything therefore rests on isbigendian() telling the
+// truth; if it ever did not (a newlib __BYTE_ORDER macro gone wrong, say), the
+// failure mode would be music that plays as noise rather than a clean error. So
+// it is checked once, against the actual memory layout of a 16-bit value, and a
+// lie is a refused file instead. See docs/audio-port.md §4.2.
+static bool oggnativeorder()
+{
+    const ushort probe = 0x0100;
+    const bool hostbig = *(const uchar *)&probe == uchar(1);
+    return isbigendian() ? hostbig : !hostbig;
+}
+
 // ogg audio streaming
 
-oggstream::oggstream() : valid(false), isopen(false), src(NULL)
+oggstream::oggstream() : valid(false), isopen(false), chunk(NULL), src(NULL)
 {
     reset();
 
@@ -75,6 +90,13 @@ oggstream::~oggstream()
         alDeleteBuffers(2, bufferids);
         ALERR;
     }
+
+    // the decode chunk is heap memory (see stream()): drop it with the stream
+    if(chunk)
+    {
+        free(chunk);
+        chunk = NULL;
+    }
 }
 
 void oggstream::reset()
@@ -108,6 +130,11 @@ bool oggstream::open(const char *f)
 {
     ASSERT(valid);
     if(!f) return false;
+    if(!oggnativeorder())
+    {
+        conoutf("\f3oggstream: isbigendian()=%d disagrees with this host's byte order, refusing to decode %s", isbigendian(), f);
+        return false;
+    }
     if(playing() || isopen) reset();
 
     const char *exts[] = { "", ".wav", ".ogg" };
@@ -151,9 +178,20 @@ bool oggstream::stream(ALuint bufid)
 {
     ASSERT(valid);
 
+    // BUFSIZE is 512 KB, which does not fit a PPU thread stack (the default is a
+    // few hundred KB, and this call runs inside updateaudio() on the main
+    // thread), so the chunk lives on the heap. Allocated once per stream and
+    // reused for every refill - no malloc per frame, no stack frame to blow.
+    // See docs/audio-port.md §4.3.
+    if(!chunk)
+    {
+        chunk = (char *)malloc(BUFSIZE);
+        if(!chunk) return false;
+    }
+
     loopi(2)
     {
-        char pcm[BUFSIZE];
+        char *pcm = chunk;
         ALsizei size = 0;
         int bitstream;
         while(size < BUFSIZE)

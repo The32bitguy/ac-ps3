@@ -43,15 +43,39 @@ PS3_TITLE_ID    ?= ACPS300001
 PS3_APP_ID      ?= ACPS30001
 PS3_INSTALL_DIR := /dev_hdd0/game/$(PS3_TITLE_ID)/USRDIR
 
-# PSL1GHT environment.  Override on the command line if the tree lives
-# elsewhere; the defaults are the ones docs/build-ps3.md installs.
-PS3DEV   ?= /c/ps3dev
-PSL1GHT  ?= $(PS3DEV)/psl1ght
-PS3LIB   ?= $(PS3DEV)/ps3libraries
+# ---------------------------------------------------------------------------
+# PSL1GHT environment
+# ---------------------------------------------------------------------------
+# The layout the prebuilt ps3dev SDK inside the WSL2 distro `ps3dev` actually
+# has (docs/build-ps3.md §3): PS3DEV is the install root, PSL1GHT lives in the
+# same prefix, and ps3libraries/portlibs are under $PS3DEV/portlibs/ppu.
+# Override on the command line for another tree:
+#
+#   make -f build/Makefile.ps3 PS3DEV=/usr/local/ps3dev \
+#        PSL1GHT=/usr/local/ps3dev PS3LIB=/usr/local/ps3dev/portlibs/ppu
+PS3DEV   ?= /opt/ps3dev
+PSL1GHT  ?= $(PS3DEV)
+PS3LIB   ?= $(PS3DEV)/portlibs/ppu
 PPU_PREFIX ?= $(PS3DEV)/ppu/bin/ppu-
 
+PS3_PPU_GCC  := $(PPU_PREFIX)gcc
 PS3_PPU_GXX  := $(PPU_PREFIX)g++
 PS3_PPU_AR   := $(PPU_PREFIX)ar
-PS3_PPU_OBJCOPY := $(PPU_PREFIX)objcopy
-PS3_ELF      := $(OUT_DIR)/ac_server.elf
-PS3_SELF     := $(OUT_DIR)/ac_server.self
+PS3_PPU_NM   := $(PPU_PREFIX)nm
+PS3_PPU_OBJDUMP := $(PPU_PREFIX)objdump
+PS3_FSELF    ?= $(PS3DEV)/bin/fself
+
+# Outputs: an ELF and its signed SELF, in their own directory so that the host
+# build's build/out/ac_server.exe is never confused with them.
+PS3_OUT_DIR  := $(OUT_DIR)/ps3
+PS3_OBJ_DIR  := $(PS3_OUT_DIR)/obj
+PS3_LIB_DIR  := $(PS3_OUT_DIR)/lib
+PS3_ELF      := $(PS3_OUT_DIR)/ac_server.elf
+PS3_SELF     := $(PS3_OUT_DIR)/ac_server.self
+PS3_ENET_LIB := $(PS3_LIB_DIR)/libenet.a
+
+# ENet-on-LV2 compatibility overlay (headers + the sin_len/sendmsg/close/errno
+# wrappers).  See scripts/enet-ps3-compat/README.md.
+PS3_ENET_COMPAT := $(REPO_DIR)/scripts/enet-ps3-compat
+
+SHA256 ?= sha256sum

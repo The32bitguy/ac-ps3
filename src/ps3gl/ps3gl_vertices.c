@@ -325,6 +325,12 @@ void glColor4ubv(const GLubyte *v)
     if (ps3gl_ptr) ps3gl.imm.color = ps3gl_pack_color_ub(v[0], v[1], v[2], v[3]);
 }
 
+void glColor3ub(GLubyte r, GLubyte g, GLubyte b)
+{
+    if (!ps3gl_ptr) return;
+    ps3gl.imm.color = ps3gl_pack_color_ub(r, g, b, 255);
+}
+
 void glColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
 {
     if (!ps3gl_ptr) return;

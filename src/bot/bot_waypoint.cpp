@@ -10,6 +10,30 @@
 #include "cube.h"
 #include "bot.h"
 
+///////////////////////// waypoint file endian layer ///////////////////////
+// Waypoint (.wpt) and waypoint experience (.exp) files are written by the PC build, so they are
+// little-endian on disk, while the PS3's PPU is big-endian.  Everything wider than a byte is
+// therefore converted through the endian layer in tools.h.  On a little-endian host not a single
+// byte is swapped, so the files stay byte-identical to unpatched AC.  See docs/endian-audit.md.
+
+// vec is three adjacent floats, so it swaps as one run
+static void wp_vec_lilswap(vec &v) { lilswap_if(&v.x, 3); }
+
+// the three ints of the file header; szFileType[] and szMapName[] are 8-bit
+static void wp_hdr_lilswap(waypoint_header_s &h)
+{
+     lilswap_if(&h.iFileVersion, 1);
+     lilswap_if(&h.iFileFlags, 1);
+     lilswap_if(&h.iWPCount, 1);
+}
+
+// version 1 waypoint record: iFlags + v_origin, followed by pointers that are never used
+static void wp_v1_lilswap(waypoint_version_1_s &w)
+{
+     lilswap_if(&w.iFlags, 1);
+     wp_vec_lilswap(w.v_origin);
+}
+
 vec v_debuggoal = g_vecZero;
 
 CACWaypointClass WaypointClass;
@@ -103,6 +127,7 @@ bool CWaypointClass::LoadWaypoints()
      if (bfp != NULL)
      {
           bfp->read(&header, sizeof(header));
+          wp_hdr_lilswap(header);
 
           header.szFileType[sizeof(header.szFileType)-1] = 0;
           if (strcmp(header.szFileType, "cube_bot") == 0)
@@ -125,6 +150,7 @@ bool CWaypointClass::LoadWaypoints()
                          for (i=0; i < header.iWPCount; i++)
                          {
                               bfp->read(&WPs[i], sizeof(WPs[0]));
+                              wp_v1_lilswap(WPs[i]);
                               WPs[i].ConnectedWPs.Reset(); // We get garbage when we read this from
                                                            // a file, so just clear it
 
@@ -143,6 +169,7 @@ bool CWaypointClass::LoadWaypoints()
                          {
                               // read the number of paths from this node...
                               bfp->read(&num, sizeof(num));
+                              lilswap_if(&num, 1);
 
                               // See which waypoint the current is
                               node_s *pCurrent = GetWaypointFromVec(WPs[i].v_origin);
@@ -156,6 +183,7 @@ bool CWaypointClass::LoadWaypoints()
                               for (j=0; j < num; j++)
                               {
                                    bfp->read(&path_index, sizeof(path_index));
+                                   lilswap_if(&path_index, 1);
 
                                    // See which waypoint this is
                                    node_s *pTo = GetWaypointFromVec(WPs[path_index].v_origin);
@@ -184,6 +212,10 @@ bool CWaypointClass::LoadWaypoints()
                               bfp->read(&flags, sizeof(flags)); // Read waypoint flags
                               bfp->read(&triggernr, sizeof(triggernr)); // Read trigger nr
                               bfp->read(&yaw, sizeof(yaw)); // Read target yaw
+                              wp_vec_lilswap(from);
+                              lilswap_if(&flags, 1);
+                              lilswap_if(&triggernr, 1);
+                              lilswap_if(&yaw, 1);
 
                               node_s *pNode = new node_s(from, flags, triggernr, yaw);
 
@@ -203,6 +235,8 @@ bool CWaypointClass::LoadWaypoints()
                               // read the number of paths from this node...
                               bfp->read(&num, sizeof(num));
                               bfp->read(&from, sizeof(from));
+                              lilswap_if(&num, 1);
+                              wp_vec_lilswap(from);
 
                               if (!num)
                                    continue;
@@ -213,13 +247,14 @@ bool CWaypointClass::LoadWaypoints()
                               {
                                    conoutf("Error: NULL path in waypoint file");
 
-                                   for(j=0;j<num;j++) bfp->read(&to, sizeof(to)); // Read rest of block
+                                   for(j=0;j<num;j++) bfp->read(&to, sizeof(to)); // Read rest of block (skipped, no swap needed)
                                    continue;
                               }
 
                               for (j=0; j < num; j++)
                               {
                                    bfp->read(&to, sizeof(to));
+                                   wp_vec_lilswap(to);
                                    node_s *p = GetWaypointFromVec(to);
                                    if (p)
                                         AddPath(pCurrent, p);
@@ -313,6 +348,7 @@ void CWaypointClass::SaveWaypoints()
      }
 
      // write the waypoint header to the file...
+     wp_hdr_lilswap(header);  // little-endian on disk, big-endian in memory on the PPU
      bfp->write(&header, sizeof(header));
 
      // write the waypoint data to the file...
@@ -323,10 +359,17 @@ void CWaypointClass::SaveWaypoints()
                TLinkedList<node_s *>::node_s *p = m_Waypoints[i][j].GetFirst();
                while(p)
                {
-                    bfp->write(&p->Entry->v_origin, sizeof(p->Entry->v_origin)); // Write origin
-                    bfp->write(&p->Entry->iFlags, sizeof(p->Entry->iFlags)); // Write waypoint flags
-                    bfp->write(&p->Entry->sTriggerNr, sizeof(p->Entry->sTriggerNr)); // Write trigger nr
-                    bfp->write(&p->Entry->sYaw, sizeof(p->Entry->sYaw)); // Write target yaw
+                    vec nodeorigin = p->Entry->v_origin;
+                    int nodeflags = p->Entry->iFlags;
+                    short nodetrigger = p->Entry->sTriggerNr, nodeyaw = p->Entry->sYaw;
+                    wp_vec_lilswap(nodeorigin);
+                    lilswap_if(&nodeflags, 1);
+                    lilswap_if(&nodetrigger, 1);
+                    lilswap_if(&nodeyaw, 1);
+                    bfp->write(&nodeorigin, sizeof(nodeorigin)); // Write origin
+                    bfp->write(&nodeflags, sizeof(nodeflags)); // Write waypoint flags
+                    bfp->write(&nodetrigger, sizeof(nodetrigger)); // Write trigger nr
+                    bfp->write(&nodeyaw, sizeof(nodeyaw)); // Write target yaw
 
                     p = p->next;
                }
@@ -346,13 +389,19 @@ void CWaypointClass::SaveWaypoints()
                     pPath = p->Entry->ConnectedWPs.GetFirst();
                     num = p->Entry->ConnectedWPs.NodeCount();
 
-                    bfp->write(&num, sizeof(num));  // write the count
-                    bfp->write(&p->Entry->v_origin, sizeof(p->Entry->v_origin)); // write the origin of this path
+                    short numswap = num;  // native -> little-endian
+                    lilswap_if(&numswap, 1);
+                    vec pathorigin = p->Entry->v_origin;
+                    wp_vec_lilswap(pathorigin);
+                    bfp->write(&numswap, sizeof(numswap));  // write the count
+                    bfp->write(&pathorigin, sizeof(pathorigin)); // write the origin of this path
 
                     // now write out each path...
                     while (pPath != NULL)
                     {
-                         bfp->write(&pPath->Entry->v_origin, sizeof(pPath->Entry->v_origin));
+                         vec towardsorigin = pPath->Entry->v_origin;
+                         wp_vec_lilswap(towardsorigin);
+                         bfp->write(&towardsorigin, sizeof(towardsorigin));
                          pPath = pPath->next;  // go to next node in linked list
                     }
                     p = p->next;
@@ -387,6 +436,7 @@ bool CWaypointClass::LoadWPExpFile()
      if (bfp != NULL)
      {
           fread(&header, sizeof(header), 1, bfp);
+          wp_hdr_lilswap(header);
 
           header.szFileType[sizeof(header.szFileType)-1] = 0;
           if (strcmp(header.szFileType, "cube_bot") == 0)
@@ -403,6 +453,8 @@ bool CWaypointClass::LoadWPExpFile()
                               // read the number of paths from this node...
                               fread(&num, sizeof(num), 1, bfp);
                               fread(&from, sizeof(vec), 1, bfp);
+                              lilswap_if(&num, 1);
+                              wp_vec_lilswap(from);
 
                               if (!num) continue;
 
@@ -417,6 +469,7 @@ bool CWaypointClass::LoadWPExpFile()
                               for (j=0; j < num; j++)
                               {
                                    fread(&to, sizeof(vec), 1, bfp);
+                                   wp_vec_lilswap(to);
                                    node_s *p = GetWaypointFromVec(to);
                                    if (p)
                                    {
@@ -506,6 +559,7 @@ void CWaypointClass::SaveWPExpFile()
      }
 
      // write the waypoint header to the file...
+     wp_hdr_lilswap(header);
      fwrite(&header, sizeof(header), 1, bfp);
 
      // save the waypoint experience data...
@@ -522,13 +576,19 @@ void CWaypointClass::SaveWPExpFile()
 
                     if (!num || !p2) continue;
 
-                    fwrite(&num, sizeof(num), 1, bfp);  // write the count
-                    fwrite(&p->Entry->v_origin, sizeof(vec), 1, bfp); // write the origin of this node
+                    short numswap = num;
+                    lilswap_if(&numswap, 1);
+                    vec nodeorigin = p->Entry->v_origin;
+                    wp_vec_lilswap(nodeorigin);
+                    fwrite(&numswap, sizeof(numswap), 1, bfp);  // write the count
+                    fwrite(&nodeorigin, sizeof(vec), 1, bfp); // write the origin of this node
 
                     while (p2 != NULL)
                     {
                          // Write out the node which a bot can't reach with the current node
-                         fwrite(&p2->Entry->v_origin, sizeof(vec), 1, bfp);
+                         vec failedorigin = p2->Entry->v_origin;
+                         wp_vec_lilswap(failedorigin);
+                         fwrite(&failedorigin, sizeof(vec), 1, bfp);
                          p2 = p2->next;  // go to next node in linked list
                     }
                     p = p->next;

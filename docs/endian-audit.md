@@ -344,8 +344,9 @@ $ /c/mingw64/bin/g++ -DSTANDALONE -std=gnu++03 -fsyntax-only -w -I src ... src/p
 
 ## 7. Open items (for other owners)
 
-* `src/serverfiles.h` (not T03) duplicates the map header/entity swaps — switch it to
-  `mapheader_lilswap_base/tail()` and `entity_lilswap()` so there is one field list for the format.
+* ~~`src/serverfiles.h` duplicates the map header/entity swaps~~ — **done in W2-B**
+  (see §8): the server's map loader now calls `mapheader_lilswap_base/tail()` and
+  `entity_lilswap()` from `world.h`, so the format has one field list.
 * `src/rendermodel.cpp`/`md2.h`/`md3.h`/`vertmodel.h` (not T03) are audited as correct; they still
   need visual verification on the PS3 (M2/M3 milestones).
 * T05 (`ps3audio`): consume **native-endian** 16-bit PCM (see §4 risk 6).
@@ -354,3 +355,121 @@ $ /c/mingw64/bin/g++ -DSTANDALONE -std=gnu++03 -fsyntax-only -w -I src ... src/p
 * Optional: a `tools/cgz*` converter is **not** needed — the loader converts on the fly (design
   decision A2); the test's `bin/endian_map_*.bin` files are raw (uncompressed) map blocks, meant for
   inspection, not for the game.
+
+## 8. Wave-2 additions (W2-B): the remaining defects from §4.9 and the PS3 build
+
+T03 left three defects open for other owners (§4.9) plus the PS3 toolchain check.
+All four are now closed, and the whole endian layer has been compiled by
+`ppu-g++` 13.2.0 as part of the dedicated server (see `docs/server-port.md` §6).
+
+### 8.1 `src/server.cpp:4806` — the 3-byte IP in extended server info
+
+Was:
+
+```c++
+uint ip = clients[i]->peer->address.host; // only 3 byte of the ip address (privacy protected)
+p.put((uchar*)&ip,3);
+```
+
+`ENetAddress.host` holds the address in **network byte order**, i.e. the first
+octet is the byte at the *lowest address* of the integer. Dumping the integer's
+memory therefore happens to work on a little-endian PC and — contrary to the
+wave-1 note, which called it "the HIGH 3 bytes on BE" — also on a big-endian
+host, because `host` is a bitwise copy of `s_addr`. It is still a bug of the
+wrong kind: it depends on an undocumented bit layout and would break the day
+ENet, or a replacement backend, stored `host` in host order.
+
+Now:
+
+```c++
+uint ip = getlil32((const uchar *)&clients[i]->peer->address.host); // octet1 | octet2<<8 | octet3<<16 | octet4<<24
+p.put(uchar(ip));
+p.put(uchar(ip>>8));
+p.put(uchar(ip>>16));
+```
+
+`getlil32()` (the layer in §1) reads the four bytes in a byte-order-defined way,
+so the three octets are the same on both hosts, and the wire bytes on a PC are
+**identical to before** (verified by the argument above and by the host server
+still loading and serving; the extinfo path needs a client to exercise fully).
+
+### 8.2 `src/bot/bot_waypoint.cpp` — waypoint files were never swapped
+
+The last file in the tree with raw `int`/`float` file I/O. `.wpt` and `.exp`
+files are written by the PC build, so they are little-endian, and a PS3 client
+would have mis-read every coordinate (and, worse, silently written garbage back
+with `wpsave`). Added at the top of the file:
+
+```c++
+static void wp_vec_lilswap(vec &v) { lilswap_if(&v.x, 3); }      // vec = 3 adjacent floats
+static void wp_hdr_lilswap(waypoint_header_s &h) { /* iFileVersion, iFileFlags, iWPCount */ }
+static void wp_v1_lilswap(waypoint_version_1_s &w) { /* iFlags + v_origin */ }
+```
+
+and applied at every site: header (`.wpt` read/write, `.exp` read/write),
+version-1 records, `num`/`path_index`, the version-2 `from`/`flags`/`triggernr`/
+`yaw` record, both path lists, and the experience file's `from`/`to`. On the
+**write** side the values are copied to a local first and swapped there, so the
+in-memory waypoint graph is never mutated (a `SaveWaypoints()` that swapped its
+own state would corrupt the running map). Nothing swaps on a little-endian host,
+so PC files stay byte-identical.
+
+Compile-checked against the real PPU compiler in the configuration it is built
+in — as client code, since `bot.h` needs `clientgame`'s `botent`:
+
+```
+$ scripts/wsl.sh -c 'make -f build/Makefile.ps3 botcheck'
+check build/../src/bot/bot_waypoint.cpp
+botcheck: client-only sources compile for the PPU
+```
+
+### 8.3 `src/serverfiles.h` — one field list for the map format
+
+The server's own map loader (`servermap::load`, §2 of this document lists the
+duplicated calls) had its own copies of the header/entity conversions:
+
+| was | now |
+|---|---|
+| `lilswap(&h->version, 4)` | `mapheader_lilswap_base(h)` |
+| `lilswap(&h->maprevision, 4); … lilswap(&h->waterlevel, 1)` | `mapheader_lilswap_tail(h)` |
+| `lilswap((short *)&e, 4); … else lilswap(&e.attr5, 1)` | `entity_lilswap(&e)` |
+
+Behaviour is unchanged (same fields, same order; `tail()` additionally converts
+`reserved[10]`, which only matters for a lossless save and is a no-op on zeroed
+data), and the server still reports **44 maps loaded** on the host — that log
+line is the regression test for this file, since every `.cgz` goes through it.
+
+### 8.4 `src/tools.cpp` — `<sys/shm.h>`
+
+Guarded with `#ifndef PS3`: PSL1GHT has no SysV shared memory and the branch
+never called a `shm*` function (checked: no `shmget/shmat/shmdt/shmctl` in the
+tree). `build/shim-ps3/sys/shm.h` is now dead weight.
+
+### 8.5 What the real compiler said about the layer itself
+
+The wave-1 open item asked for a `ppu-g++` compile of `tools.cpp`/`protocol.cpp`/
+`worldio.cpp`. With the dedicated server: `tools.cpp` and `protocol.cpp` are
+compiled for the PS3 and link into `ac_server.elf` (0 unresolved symbols), with
+`-fsigned-char` as upstream requires. The `__builtin_bswap16` hazard from §0
+point 1 does not bite: the guard now requires GCC ≥ 4.8 for bswap16, and
+`ppu-g++` 13.2.0 is far past that, so the builtins are used — and
+`tools/tests/run_endian_test.sh` still reports **393 checks, 0 failures** on the
+host after the `tools.cpp` change.
+
+`worldio.cpp` is client-only (not in the server's object list), so it is still
+only compile-checked on the host; the wave-2 client build is the place it gets
+its PPU compile.
+
+### 8.6 Still open after W2-B
+
+1. **`src/protocol.cpp:539`** — `delete buf` on a `new char[]` from
+   `newstring()`: ppu-g++ warns `-Wmismatched-new-delete`, the only warning the
+   PS3 build emits. A real (upstream) bug in the same file as the protocol
+   layer, for whoever owns `protocol.cpp`.
+2. **`src/worldio.cpp` / md2 / md3 / shadow cache on the PPU**: audited as
+   correct, still not compiled for the PS3 (client build).
+3. **Runtime confirmation of every swap**: no console and no working RPCS3 run
+   yet, so the BE paths are tested by the host test's forced-swap mode
+   (`endianswapforcetest(1)`) rather than by hardware. The forced mode covers
+   the conversion functions, not the call sites — the map loader's 44/44 map
+   load is the strongest evidence for the call sites we have.

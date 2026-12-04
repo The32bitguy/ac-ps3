@@ -451,6 +451,7 @@ void glColor3fv(const GLfloat *v);
 void glColor3ubv(const GLubyte *v);
 void glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
 void glColor4fv(const GLfloat *v);
+void glColor3ub(GLubyte r, GLubyte g, GLubyte b);
 void glColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a);
 void glColor4ubv(const GLubyte *v);
 void glNormal3fv(const GLfloat *v);

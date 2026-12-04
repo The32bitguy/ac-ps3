@@ -1,10 +1,22 @@
 # Audio: AssaultCube's OpenAL calls → `src/ps3audio` on cellAudio (T05)
 
-Status: **Wave 1 complete.** `src/ps3audio/` builds and runs on the host with the
-null backend, and `tools/tests/audio_test` passes all 46 checks. The PS3 branch
-(real cellAudio port + feeder thread) compiles clean against stub headers but has
-**not** been built with `ppu-gcc` or run on RPCS3/console yet — that is Wave 3,
-and it waits on the T02 toolchain.
+Status: **Wave 1 (the shim) and Wave 2 (the engine wiring) complete on the host.**
+
+* `src/ps3audio/` builds and runs on the host with the null backend;
+  `tools/tests/audio_test` passes all 46 checks (unchanged by Wave 2).
+* The engine's audio translation units now compile **against the shim** with
+  `-Wall` and 0 warnings, and are linked and driven by
+  `tools/tests/audio_integration_test` (27 checks, identical output at `-O0` and
+  `-O2`), which runs the real `audiomanager.cpp`, `openal.cpp`,
+  `oggstream.cpp`, `soundlocation.cpp` and `soundscheduler.cpp` over the
+  null-backend mixer (§4, §6.4).
+* Two Wave-2 engine fixes: the 512 KB `oggstream::stream()` stack buffer is now
+  a heap chunk (measured: 524448 → 160 bytes of stack, §4.3), and the decoder's
+  byte order is checked at run time against the host instead of assumed (§4.2).
+* Still PS3-only: `ppu-gcc` has not compiled this yet and nothing has been run
+  on RPCS3 or hardware, so the cellAudio port, the feeder thread and the audible
+  result are unverified (§4.6 records the exact command for the build owner,
+  §8 the boot sequence to check).
 
 Prompt premise corrected: there is no `src/sound.cpp`. AC 1.3.0.2 splits audio
 over five files — `src/audiomanager.cpp` (device/context, volume, per-frame
@@ -120,12 +132,16 @@ src/ps3audio/
   ps3audio_device.c      cellAudio port, feeder thread, int16 ring  [PS3 or null]
 tools/tests/audio_test.cpp   host test (null backend + capture tap)
 tools/tests/audio_test.sh    build + run the test
+tools/tests/audio_integration_test.cpp  host test linking AC's real audio TUs
+tools/tests/audio_integration_test.sh   compiles them, checks the PS3 branch, runs it
+tools/tests/ps3stub-audio/   stub PSL1GHT headers for that syntax check
 ```
 
 `AL/al.h` and `AL/alc.h` sit at exactly the path `src/platform.h:64–65` already
 includes, so integration needs **no edit to engine sources** — only
 `-Isrc/ps3audio/include` on the include path and the two C files in the link
-line (§10).
+line. That is what Wave 2 did and verified on the host (§4), and what the PS3
+build still has to do (§8.2 item 5).
 
 `ps3audio_device.c` is the only file that knows cellAudio exists. Everything the
 mixer does lives in `ps3audio.c`, which is plain C99 with no platform headers,
@@ -322,37 +338,151 @@ Ring/feeder (shim-private, used by the test and the feeder):
 
 ---
 
-## 4. Ogg streaming integration (Wave 2 — `oggstream.cpp` is not edited in this wave)
+## 4. Engine wiring: what was done, and what it proves (Wave 2)
 
-`oggstream.cpp` needs **no change** if the shim is correct: it is already a
-model streaming client of exactly the four calls the shim implements. What has
-to be true on the engine side, in order of risk:
+The engine needs **no `#ifdef PS3` in the audio path**: `src/platform.h:64-65`
+already includes `"AL/al.h"` / `"AL/alc.h"`, so putting
+`-Isrc/ps3audio/include` ahead of the SDK's `AL/` makes AC's own OpenAL calls
+resolve to the shim. That is the whole integration, and it is now verified by
+compiling and linking the engine's audio TUs, not just the shim (§4.1).
 
-1. **Include path** (`src/platform.h:64–65`, unchanged): `-Isrc/ps3audio/include`
-   before any OpenAL include directory makes `#include "AL/al.h"` +
-   `#include "AL/alc.h"` resolve to the shim. No `#ifdef` needed.
-2. **`ov_read` byte order** (`oggstream.cpp:161`, `openal.cpp:291`): AC passes
-   `isbigendian()` as the `bigendian` argument, which is `1` on the PPU, so
-   vorbis emits big-endian S16 — and our `alBufferData` keeps whatever the
-   platform gave it (native-endian S16, which on the PPU is the same thing
-   cellAudio and our mixer want). Nothing to change, but it is the one place a
-   byte-order mistake would show up as loud noise rather than as a bug in the
-   shim: verify with one music file on RPCS3 before touching anything else.
-3. **`SDL_LoadWAV_RW` / `f->rwops()`** (`openal.cpp:310`): the WAV fallback path
-   needs SDL2's RWops over AC's `stream`. ps3libraries ships SDL2, so this
-   should link; if it does not, the fallback can be replaced by a tiny RIFF
-   reader without touching the ogg path (AC's shipped audio is all ogg).
-4. **`BUFSIZE` = 512 KB per chunk** (`sound.h:227`, `oggstream.cpp:156–161`): the
-   stack frame in `oggstream::stream()` is 512 KB on a 256 KB-ish PPU thread
-   stack — this is a Wave-2 fix (heap or a smaller chunk, e.g. 64 KB). It is an
-   engine-source change, so it is deliberately *not* made here.
-5. **Feeder cadence**: `oggstream::update()` runs once per frame from
-   `audiomanager::updateaudio()`. With 2 queued buffers of up to 512 KB, the
-   queue is deep enough that the mixer never waits on vorbis; if music stutters
-   on the PPU, raise the queued buffer count (the shim allows 32) rather than
-   the mixahead.
+Four engine-side facts had to be true. Each is now checked, not assumed.
 
----
+### 4.1 Compile and link: the TUs AC actually has
+
+Correcting the task premise (again, see the note at the top of this page): there
+is **no `src/sound.cpp`**. AC 1.3.0.2 spreads audio over five files, and all five
+compile and link against the shim:
+
+| TU | Role | OpenAL calls |
+|----|------|--------------|
+| `src/audiomanager.cpp` | device/context bring-up, volumes, the per-frame `updateaudio()` | ALC device + listener + `alcProcessContext` |
+| `src/openal.cpp` | `class source` / `class sbuffer` wrappers, buffer loading, error queue | sources, buffers, queueing |
+| `src/oggstream.cpp` | music streaming | streaming source + `alBufferData` |
+| `src/soundlocation.cpp` | world emitter lifetime, gains, pitch, seek | via `openal.cpp` |
+| `src/soundscheduler.cpp` | voice allocation under load | `alGenSources`/`alDeleteSources` |
+
+What Wave 2 adds is that the *link* is proven and the code is *driven*:
+`tools/tests/audio_integration_test.cpp` links the real TUs against the real
+(null-backend) mixer and calls AC's entry points the way the game does —
+`audiomgr.initsound()`, `audiomgr.addsound()` (→ `sbuffer::load()`),
+`audiomgr.playsound()` (→ `location` → `sourcescheduler` → `alSourcePlay`),
+`audiomgr.music()` (→ `oggstream::open/playback/update`), and
+`audiomgr.updateaudio()` **itself** every frame. Only `libvorbis`, SDL's WAV
+loader and the client-side engine symbols those paths never reach are stubbed;
+each stub is marked in the test file.
+
+### 4.2 PCM byte order: resolution of endian-audit open item 5
+
+`docs/endian-audit.md` item 5 says `ov_read(..., isbigendian(), 2, 1, ...)`
+yields **native-order** PCM, which is what `AL_FORMAT_*16` expects. That is
+correct and needs no change — but it is also the one place where a mistake would
+sound like a fault rather than look like one, so the chain is now pinned down at
+both ends:
+
+1. **The shim converts nothing.** `alBufferData()` (`ps3audio.c`) `memcpy()`s
+   each 16-bit sample into a `short` array and the mixer reads them back as
+   `short` (`ps3_buffer.data`, "S16, native endian"). Producer order in =
+   cellAudio order out. The only assumption is "a 16-bit sample is a `short`",
+   and it now fails the build instead of the speakers:
+
+   ```c
+   typedef char ps3audio_staticassert_s16_is_short[
+       (sizeof(short) == 2 && sizeof(ALshort) == 2) ? 1 : -1];
+   ```
+2. **`oggstream.cpp` passes the truth, and says so when it cannot.**
+   `ov_read()` is still called with `isbigendian()` (`oggstream::stream()`), and
+   `oggstream::open()` now compares that claim against the actual memory layout
+   of a 16-bit value (`oggstream.cpp`: `oggnativeorder()`): disagree, and the
+   file is refused with a console message instead of being decoded into noise.
+   On the PPU the check is constant-true; anywhere else it costs one branch per
+   file.
+3. **The test proves the contract, and can see it break.** The fake decoder in
+   `audio_integration_test.cpp` stores its payload little-endian and rewrites
+   each sample into the byte order `ov_read()`'s caller asked for — exactly what
+   libvorbis does. So the 440 Hz test tone comes out as a 440 Hz tone whatever
+   the host order is (225 zero crossings where 225 are expected, §6.4); force
+   the decoder to hand out the *other* order and the same path yields 2471 zero
+   crossings, i.e. detectably not the tone; and with `isbigendian()` forced to
+   lie, `oggstream::open()` refuses the file. Three cases, one property.
+
+### 4.3 The 512 KB stack buffer is gone (`sound.h:227`, `oggstream::stream()`)
+
+`static const int BUFSIZE = 1024 * 512;` used to be a local array in
+`oggstream::stream()`, which runs inside `updateaudio()` on the main thread: a
+512 KB frame on a PPU thread stack that is a few hundred KB at most. It is now a
+`char *chunk` member of `oggstream`, allocated with `malloc()` on first use and
+freed with the stream:
+
+- allocated once per stream and reused for every refill — no `malloc` per frame;
+- `stream()` returns `false` if the allocation fails (music stops, the game keeps
+  running) instead of overflowing the stack;
+- the chunk size stays at 512 KB on purpose: that is upstream's queue depth (two
+  buffers ≈ 24 s of 22050 Hz mono), and the point of this fix is the stack, not
+  the buffer size. `BUFSIZE` is still one constant if it ever needs lowering.
+
+Measured with `-fstack-usage` on the same TU (x86-64, gcc 15.1, `-O2`):
+
+```
+before (git HEAD src/oggstream.cpp):  bool oggstream::stream(ALuint)  524448  static
+after  (this change):                 bool oggstream::stream(ALuint)     160  static
+```
+
+524448 = 512 KB + 160. Verified at run time too: the integration test streams
+1 MB (two 512 KB chunks) out of that chunk, stops the stream, opens a second one
+and plays it again from the same allocation (§6.4, section 6).
+
+### 4.4 The SDL WAV fallback (`openal.cpp:310`)
+
+`sbuffer::load()` falls back to `SDL_LoadWAV_RW(f->rwops(), ...)` for non-ogg
+media, which is why `stream::rwops()` and SDL2 have to link. AC's shipped audio
+is all ogg, so this path never runs in the game; on the PS3 build it depends on
+SDL2's RWops from ps3libraries, which is unverified here (it needs the real
+toolchain). Two notes for the build owner: the fallback is ~60 lines to replace
+with a RIFF reader if `rwops()` turns out not to link, and the host test stubs
+both `stream::rwops()` and `SDL_LoadWAV_RW()` so this open question cannot block
+the ogg path.
+
+### 4.5 Feeder cadence (unchanged)
+
+`oggstream::update()` still runs once per frame from
+`audiomanager::updateaudio()`. With two queued chunks of up to 512 KB the queue
+is ~24 s deep at 22050 Hz mono, so the mixer never waits on vorbis; if music ever
+stutters on the PPU, raise the queued-buffer count (the shim allows 32) rather
+than the mixahead. The integration test exercises the refill: it steps the frame
+loop until `AL_BUFFERS_PROCESSED` frees a chunk and `update()` decodes the next
+one (546 frames = 10.9 s of queued audio at 22050 Hz, §6.4).
+
+### 4.6 The command the PS3 build owner needs (documented, not run)
+
+Not run here: there is no `ppu-gcc` in this environment and Wave 2 does not touch
+`build/`. When T02/W2-A wire the client, the audio part is:
+
+```sh
+# 1. the two shim C files, compiled as C - and never with PS3AUDIO_HOST_NULL
+ppu-gcc -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter \
+    -I src/ps3audio -I src/ps3audio/include \
+    -c src/ps3audio/ps3audio.c        -o build/ps3/ps3audio.o
+ppu-gcc -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter \
+    -I src/ps3audio -I src/ps3audio/include \
+    -c src/ps3audio/ps3audio_device.c -o build/ps3/ps3audio_device.o
+
+# 2. the engine TUs: the shim's AL/ first on the include path, -lopenal dropped
+ppu-g++ -std=gnu++03 -O2 -Wall -fsigned-char -fno-strict-aliasing \
+    -DPS3 -I src/ps3audio/include -I src -I <ps3libraries>/include \
+    -c src/audiomanager.cpp src/openal.cpp src/oggstream.cpp \
+       src/soundlocation.cpp src/soundscheduler.cpp
+
+# 3. link: ps3audio.o + ps3audio_device.o in, -lopenal out, -laudio in
+#    (keep -lvorbisfile -lvorbis -logg -lm; cellAudio and sysModuleLoad come
+#     from ps3libraries' -laudio / -lsysmodule)
+```
+
+Two things this must *not* inherit from the host test: `-DPS3AUDIO_HOST_NULL`
+(that would silently make the console build a capture-only device) and the host's
+`-Wno-stringop-truncation` habit. `isbigendian()` must be `1` on the PPU — the
+run-time guard in `oggstream::open()` (§4.2) makes a mistake there visible in the
+console log instead of audible as noise.
 
 ## 5. Performance
 
@@ -494,20 +624,138 @@ $ comm -23 /tmp/used /tmp/defined
 
 ### 6.3 PS3 (non-null) branch
 
-Not compiled with `ppu-gcc` yet (T02). It *was* syntax-checked on the host
-against minimal stub headers for `sysmodule/sysmodule.h`, `sys/thread.h`,
-`sys/event_queue.h`, `audio/audio.h`, `sys/types.h`:
+Not compiled with `ppu-gcc` yet (T02). It is syntax-checked on the host against
+stub PSL1GHT headers that now live in the repository, so the check is
+reproducible instead of depending on someone's `/tmp` (it is step 3 of
+`tools/tests/audio_integration_test.sh`):
 
 ```
 $ gcc -std=c99 -Wall -Wextra -Wno-unused-parameter -fsyntax-only \
-      -I/tmp/ps3stubs -Isrc/ps3audio -Isrc/ps3audio/include src/ps3audio/ps3audio_device.c
-PS3 (non-null) path: syntax OK against stubs (0 warnings)
+      -I tools/tests/ps3stub-audio -I src/ps3audio -I src/ps3audio/include \
+      src/ps3audio/ps3audio_device.c
+   (no output: 0 warnings, 0 errors)
 ```
 
-That check found one real bug (`joinResult` declared in the wrong function) —
-it proves syntax and local code shape, **not** that the call signatures match
-PSL1GHT. Treat the PS3 branch as unverified until T02 lands and it is compiled
-with the real headers.
+`tools/tests/ps3stub-audio/` holds `audio/audio.h`, `sys/thread.h`,
+`sys/event_queue.h`, `sysmodule/sysmodule.h` and `ppu-types.h`, written against
+the API the two working references in `vendor/samples` use (including
+`AUDIO_PORT_INITLEVEL`, `AUDIO_BLOCK_8`, `SYSMODULE_AUDIO`, and `readIndex`
+treated as a `u64` pointer, the way `xash3d-platform-ps3/s_ps3.c` and
+`halo-ps3-port/src/ps3_audio.c` both do). It is deliberately self-contained
+rather than reusing `build/ps3stub/` (which only knows `SYSMODULE_NET`, and which
+Wave 2 must not edit).
+
+Wave 2 found no new error in the PS3 branch under this check - it is the same
+code that passed in Wave 1, now checkable by anyone. What it proves is syntax and
+local code shape, **not** that the signatures match the real PSL1GHT headers:
+treat the PS3 branch as unverified until it is compiled with the real toolchain
+(§4.6, §8.2).
+
+### 6.4 Engine integration: the real TUs, linked and driven (Wave 2)
+
+`tools/tests/audio_integration_test.sh` - one command, four steps: compile the
+engine TUs against the shim's headers, measure the `oggstream::stream()` stack
+frame, syntax-check the PS3 branch, then link and run the integration test.
+Captured on this machine (MinGW-w64 g++ 15.1.0, `-O2`, `-Wall`):
+
+```
+$ sh tools/tests/audio_integration_test.sh
+== 1. engine audio TUs against the ps3audio headers (15.1.0)
+   audiomanager.cpp   compiled, 0 warnings
+   openal.cpp         compiled, 0 warnings
+   oggstream.cpp      compiled, 0 warnings
+   soundlocation.cpp  compiled, 0 warnings
+   soundscheduler.cpp compiled, 0 warnings
+== 2. stack frame of oggstream::stream() after the 512 KB -> heap change
+   src/oggstream.cpp:177:6:bool oggstream::stream(ALuint)	160	static
+== 3. PS3 branch of ps3audio_device.c (stub PSL1GHT headers, syntax only)
+   cellAudio port + feeder thread: syntax OK, 0 warnings
+== 4. build and run the integration test
+
+=== running build/out/audio-integration/audio_integration_test ===
+audio integration test: AC's audio TUs over the ps3audio shim
+PS3AUDIO_HOST_NULL=1, host is little-endian
+
+1. audiomanager::initsound() - the device/context bring-up
+  [console] Audio devices: cellAudio
+  [console] Sound: cellAudio / PS3 PPU software mixer -> cellAudio (AC-PS3 (ps3audio over cellAudio))
+  [console] Driver: 1.1 (ps3audio subset)
+  [PASS] initsound() succeeded: addsound() registered a sample (nosound == false)
+  [PASS] sbuffer::load() created an AL buffer through the shim (openal.cpp -> alGenBuffers/alBufferData)
+  [PASS] sbuffer::load() decoded through ov_read() with word=2, sgned=1
+  [PASS] the .ogg extension probe reached the decoder more than once (32 KB chunks)
+
+2. positional play at distance 10, camera looking down -y, source at +x
+  [PASS] audiomanager::playsound() created a location (soundlocation.cpp)
+  [PASS] the location got a source from the scheduler and it is AL_PLAYING
+  [PASS] audiomgr.updateaudio() rendered frames into the ring
+  12288 frames rendered, 22050 Hz mono source resampled to the 48 kHz port
+  distance 10 at +x: left RMS 0.0, right RMS 4163.4, energy 4163.4
+  [PASS] the positionally played sound is audible (non-silent)
+  [PASS] constant-power pan puts it on the right channel (source at +x)
+  [PASS] right channel RMS matches gain x attenuation (0.9 x 0.4) (got 4163.4, want 3550.0..4800.0)
+
+3. same sound at distance 0: the inverse-distance-clamped model through AC
+  distance 0 at the listener: left RMS 7359.9, right RMS 7359.9, energy 10408.5
+  [PASS] a centred source is equally loud in both channels
+  [PASS] distance 10 is 0.4x of distance 0 (1/0.4 = 2.5x quieter) (got 2.5, want 2.2..2.8)
+
+4. the music stream: oggstream::open/playback/update over the shim
+  [PASS] audiomanager::music() opened the stream (oggstream::open -> ov_open_callbacks)
+  [PASS] oggstream::playback() queued two 512 KB chunks out of the heap buffer
+  music: 12288 frames, left RMS 4104.9, right RMS 4104.9
+  [PASS] menu music is audible
+  [PASS] music level matches musicvol 128/255 through the listener gain (got 4104.9, want 3500.0..4750.0)
+  [PASS] AL_SOURCE_RELATIVE music is not panned
+  [PASS] the 440 Hz tone survived 22050 -> 48000 resampling (zero crossings) (got 225.3, want 202.5..247.5)
+  [PASS] oggstream::update() decoded and requeued the next chunk (still playing)
+  546 steps (10.9 s) queued before the refill: 351424 more bytes decoded
+
+5. PCM byte order (T03 open item 5 / endian-audit §7.6)
+  [PASS] the decoder is still open from the music test
+  [PASS] isbigendian() (the value oggstream passes to ov_read) matches the hardware
+  forced byte swap: RMS 5488.4, 2471 zero crossings over 12288 frames
+  [PASS] a byte-swapped buffer is detectably not the tone (the mixer converts nothing)
+  [console] oggstream: isbigendian()=1 disagrees with this host's byte order, refusing to decode testtrack
+  [PASS] oggstream::open() refuses to decode when isbigendian() disagrees with the host
+
+6. the 256 KB vs 512 KB stack fix (oggstream::stream buffer)
+  [PASS] the 512 KB decode chunk was used for two queued buffers
+  [PASS] a second stream reuses the chunk and plays
+
+7. teardown (audiomgr.soundcleanup)
+  [PASS] sbuffer's AL buffer was deleted with the buffer pool
+  [PASS] the scheduler's sources were deleted
+
+ALL TESTS PASSED (0 failures)
+```
+
+Deterministic: ten consecutive runs produced byte-identical output, and the
+`-O0` run is byte-identical to the `-O2` run (the mixer's float math happens to
+agree exactly at both levels, which is why the assertions can pin RMS to a few
+percent). The existing `tools/tests/audio_test.sh` still passes its 46 checks
+afterwards, and
+`ps3audio.c` also compiles with the `PS3AUDIO_HOST_NULL` define removed (`gcc
+-fsyntax-only`), i.e. the static assert added in §4.2 does not depend on the
+null build.
+
+**Where the expected numbers come from** (derived, not copied from the run):
+
+| Quantity | Derivation | Measured |
+|---|---|---|
+| one centred tone, distance 0 | 0.5 FS × 32767 = 16383 peak; constant-power pan at `pan = 0` → ×0.7071 = 11585; `location::setvolume` = `cfg->vol/100 × gainscale/100` = 1.0 × 0.9; listener gain 1.0 (test sets `soundvol` 255) → 10427 peak, RMS 10427/√2 = 7373 | 7359.9 |
+| the same at distance 10 | × `ref/(ref + rolloff·(d−ref))` = 4/10 = 0.4, hard right (`pan = +1`) → right peak 5898, RMS 4170 | 4163.4 |
+| ratio | 1/0.4 = 2.5 | 2.5 |
+| music | relative mono, no pan: 16383 × 0.7071 × (musicvol 128/255) → RMS 4115 | 4104.9 |
+| pitch kept through 22050→48000 | 2 × 440 × frames / 48000 | 225 vs 225.3 expected |
+| byte-swapped | any mismatch destroys the waveform shape | 2471 zero crossings vs 225 |
+
+Two bugs were found by writing this test rather than by reading the code: a
+first draft of the forced-swap case wrote 16384 frames into a 4096-frame buffer
+(a test bug, caught because `-O0` and `-O2` disagreed), and the ring buffer
+carries leftover audio from the previous case into the next measurement unless
+the tap is flushed first - which is why `flushRing()` exists and why `-O0` and
+`-O2` now agree exactly.
 
 ---
 
@@ -519,30 +767,63 @@ with the real headers.
 | R2 | cellAudio signature/constant mismatch (`audioPortParam` field names, `AUDIO_BLOCK_8`, `SYSMODULE_AUDIO`) | the PS3 branch will not compile or the port opens with garbage params | both references agree on every field used; verify at T02 compile time before any runtime work |
 | R3 | ~90 ms default latency is too high for gunshots | game feels mushy | lower `PS3AUDIO_MIXAHEAD_FRAMES` (768 = 16 ms) and `PS3AUDIO_PORT_BLOCKS` (2); both are compile-time macros |
 | R4 | Underrun on long stalls (map load, RPCS3) | short click, then silence — never stale audio | zero-fill on starvation, `ps3audio_dev_stats()` counters, mixahead raise |
-| R5 | Big-endian S16 from `ov_read` mismatched with what the mixer expects | loud noise instead of music | `ov_read(bigendian = isbigendian())` matches native-endian S16; verify with one music file first (§4.2) |
+| R5 | Big-endian S16 from `ov_read` mismatched with what the mixer expects | loud noise instead of music | **checked in Wave 2**: the shim converts nothing, the static assert pins `short == 16 bit`, `oggstream::open()` refuses a file when `isbigendian()` disagrees with the host, and the host test proves a swapped buffer is detectably not the tone (§4.2, §6.4) |
 | R6 | Mixing on the main thread makes audio depend on frame rate | audio stops if `updateaudio` stops | AC calls it every frame; feeds the ring to the mixahead watermark. A worker thread would need a source snapshot (see §2.2 for the SPU plan) |
-| R7 | 512 KB stack frame in `oggstream::stream()` (`sound.h:227`) | stack overflow on the PPU with music | Wave-2 engine fix (§4.4), not in this wave |
+| R7 | 512 KB stack frame in `oggstream::stream()` (`sound.h:227`) | stack overflow on the PPU with music | **fixed in Wave 2**: heap chunk, frame measured at 160 bytes instead of 524448 (§4.3). Only the on-console stack margin of a *bigger* `BUFSIZE` remains hypothetical |
 | R8 | Voice cap 128 < `soundchannels` max 1024 | `alGenSources` returns `AL_OUT_OF_MEMORY`; `sourcescheduler::init` stops adding sources and keeps working (`soundscheduler.cpp:44–49`) | graceful; raise `PS3AUDIO_MAX_SOURCES` if the measurement justifies it |
 | R9 | Pan direction inverted relative to the game's yaw convention | left/right swapped | one cross-product in `listenerRight()`; check with a shot from the player's right on RPCS3 |
-| R10 | AC's `SDL_LoadWAV_RW` fallback path | no WAV sounds (ogg unaffected) | replace with a ~60-line RIFF reader in Wave 2 if SDL RWops do not link |
+| R10 | AC's `SDL_LoadWAV_RW` fallback path | no WAV sounds (ogg unaffected) | still open: it needs `stream::rwops()` + SDL2 to link on the PS3. The ogg path does not depend on it, and the host test stubs it (§4.4) |
+| R11 | `isbigendian()` wrong on the PPU (a newlib macro gone wrong) | music decodes to noise | `oggstream::open()` verifies the claim against the memory layout of a 16-bit value and refuses the file with a console message (§4.2) |
 
 ---
 
-## 8. Open items (Wave 2+)
+## 8. Open items
 
-1. **Compile with `ppu-gcc` + PSL1GHT headers, link into the PS3 client**, then
-   run on RPCS3: first ○ confirm the port opens (log line), then a 440 Hz tone,
-   then AC's music menu, then in-game sounds.
-2. **On-console profiling** of `ps3audio_render()` with 16 and 128 voices (the
-   host figure in §5 is not a PPU figure); decide PPU vs SPU from the numbers.
-3. **Latency tuning** (§2.6) on real hardware, and confirmation that the pan
-   direction (R9) and the `up = (0,0,-1)` convention are right in-game.
-4. **`oggstream.cpp` fixes that belong to the engine, not the shim**: 512 KB
-   stack buffer, SDL WAV fallback (§4.4–4.5). These are engine-source edits and
-   were deliberately left out of this wave.
-5. **Build wiring** (`build/Makefile.ps3`, `build/Makefile.host` — T06 owns
-   those): add `-Isrc/ps3audio/include` and the two C files; drop `-lopenal`;
-   do **not** add `-DPS3AUDIO_HOST_NULL` to a PS3 build.
+### 8.1 Closed in Wave 2
+
+1. ~~Compile AC's audio TUs against the shim~~ — done: five TUs, `-Wall`,
+   0 warnings, and linked into a test that drives them (§4.1, §6.4).
+2. ~~512 KB stack buffer in `oggstream::stream()`~~ — heap chunk, measured
+   524448 → 160 bytes (§4.3).
+3. ~~`ov_read` byte order unverified~~ — static assert in the shim, a run-time
+   guard in `oggstream::open()`, and a host test that can see a wrong order
+   (§4.2).
+4. ~~PS3 branch syntax check only reachable from a `/tmp` stub dir~~ — the stubs
+   now live in `tools/tests/ps3stub-audio/`, so step 3 of
+   `tools/tests/audio_integration_test.sh` reproduces the check (§6.3).
+
+### 8.2 Still open — all of it needs the console side
+
+1. **`ppu-gcc` + PSL1GHT headers, linked into the PS3 client** (W2-A/W2-B own the
+   build files; the audio part of the command is §4.6). What has to hold, in this
+   order, on RPCS3 first and then on hardware:
+   1. the console log prints `Sound: cellAudio / PS3 PPU software mixer ->
+      cellAudio (...)` and the mixer's per-frame `alcProcessContext()` pump does
+      not stall the frame loop;
+   2. a 440 Hz test tone (or the menu click) is audible: the port opened, the
+      feeder thread is being woken by the notify queue, S16→f32 conversion and
+      block indexing are right;
+   3. the menu music plays and keeps playing across a map load — this is the
+      first real `ov_read()` (no fake decoder) and the first real exercise of
+      "`isbigendian()` is 1 and vorbis honours it"; the console must *not* print
+      `oggstream: isbigendian()=... disagrees with this host's byte order`;
+   4. in-game sounds are positional and correctly sided (R9: a shot from the
+      player's right must come from the right channel), footsteps/loop sounds
+      start and stop with the player;
+   5. no `ps3audio_dev_stats()` starvation growth while standing still, and
+      `PS3AUDIO_MIXAHEAD_FRAMES`/`PS3AUDIO_PORT_BLOCKS` may be lowered for
+      gunshot latency (§2.6).
+2. **On-console profiling** of `ps3audio_render()` with 16 and 128 voices — the
+   host figure (§5) is not a PPU figure. Decide PPU vs SPU from the numbers.
+3. **Latency tuning** (§2.6) and the pan/up convention (R9).
+4. **`SDL_LoadWAV_RW` / `stream::rwops()` (R10)**: does it link on the PS3? If
+   not, replace the WAV fallback with a RIFF reader; AC's shipped media is all
+   ogg, so this never blocks the music path.
+5. **Build wiring** (`build/Makefile.ps3` + `build/Makefile.host`, T06/W2-A own
+   those files): `-Isrc/ps3audio/include` **before** the SDK's `AL/`, the two
+   shim C files in the link, `-lopenal` dropped, `-laudio`/`-lsysmodule` in, and
+   **no** `-DPS3AUDIO_HOST_NULL` in a PS3 build. The host Makefile can add the
+   integration test next to the existing `check` targets.
 
 ## 9. Config reference
 

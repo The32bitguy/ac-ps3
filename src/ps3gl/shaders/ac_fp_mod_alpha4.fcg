@@ -1,0 +1,40 @@
+/*
+ * ac_fp_mod_alpha4.fcg -- Fragment program: AC's explosion glow (two TMUs)
+ *
+ * renderparticles.cpp:115,121 set up a two-stage texenv chain:
+ *
+ *   TMU0  setuptmu(0, "C * T", "= Ca")      rgb = PRIMARY * TEXTURE0
+ *                                           alpha = REPLACE(PRIMARY.a)
+ *   TMU1  setuptmu(1, "P * Ta x 4", ...)    rgb = PREVIOUS * TEXTURE1.a * 4
+ *                                           alpha = PREVIOUS.a * TEXTURE1.a * 4
+ *
+ * GL_RGB_SCALE_ARB / GL_ALPHA_SCALE = 4 are part of the program (no uniform):
+ * the x4 result is meant to saturate into the additive blend AC sets for this
+ * pass, so nothing is clamped here -- the RSX saturates at the framebuffer
+ * write, which is exactly the GL behaviour for a scale > 1.
+ *
+ * SLOT: PS3GL_PROG_MOD_ALPHA ("mod_alpha", registry row "ac.particle_pair").
+ *
+ * Compiled with: cgc -profile fp40 ac_fp_mod_alpha4.fcg -o ac_fp_mod_alpha4.asm
+ *                cgcomp -a -f ac_fp_mod_alpha4.asm ac_fp_mod_alpha4.fpo
+ */
+
+void main(
+    float4 color : COLOR0,
+    float2 tc0   : TEXCOORD0,
+    float2 tc1   : TEXCOORD1,
+
+    uniform sampler2D tex0,
+    uniform sampler2D tex1,
+
+    out float4 oColor : COLOR
+)
+{
+    float4 t0 = tex2D(tex0, tc0);
+    float4 t1 = tex2D(tex1, tc1);
+
+    /* stage 0 (rgb = C * T, a = Ca) folded into stage 1. */
+    float  glow = t1.a * 4.0f;
+
+    oColor = float4(color.rgb * t0.rgb * glow, color.a * glow);
+}

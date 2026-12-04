@@ -47,6 +47,9 @@ includes ps3platform.h under #ifdef PS3.
     #include <ppu-types.h>
     #include <sys/systime.h>
     #include <sys/process.h>
+    #ifdef ACPS3_HAVE_FS_FREESIZE
+    #include <lv2/sysfs.h>      /* sysFsGetFreeSize(), see acps3_free_bytes() */
+    #endif
     #include <sysmodule/sysmodule.h>
     #include <sysutil/sysutil.h>
     #include <net/net.h>
@@ -200,16 +203,48 @@ char *acps3_resolve_path(const char *path, char *out, int outsize)
     return out;
 }
 
+/*
+File-system thread safety.
+src/server.cpp runs readmapsthread, readserverconfigsthread and
+demoworkerthread while the main thread is already serving, so these wrappers are
+entered from four threads at once.  newlib's stdio is not safe against
+concurrent *table* updates on PSL1GHT (vendor/samples/halo-ps3-port/ps3_host.c
+says so and moved to the lv2 sysFs* calls entirely), and a FILE is handed to the
+engine from inside the wrapper, so one mutex around the wrapper body is the
+cheapest thing that removes the hazard for the allocation/path-resolution state.
+
+What this does NOT cover, and docs/server-port.md says so: the engine's later
+read/write calls on a stdio FILE.  newlib gives each FILE its own lock, so
+concurrent I/O on *different* files is fine; the same FILE from two threads is
+not, and never was in upstream AC either.
+*/
+#ifdef PS3
+static pthread_mutex_t acps3_fs_mutex = PTHREAD_MUTEX_INITIALIZER;
+    #define ACPS3_FS_LOCK()   pthread_mutex_lock(&acps3_fs_mutex)
+    #define ACPS3_FS_UNLOCK() pthread_mutex_unlock(&acps3_fs_mutex)
+#else
+    #define ACPS3_FS_LOCK()   ((void)0)
+    #define ACPS3_FS_UNLOCK() ((void)0)
+#endif
+
 FILE *acps3_fopen(const char *path, const char *mode)
 {
     char resolved[ACPS3_MAXPATH];
-    return fopen(acps3_resolve_path(path, resolved, sizeof(resolved)), mode);
+    FILE *fp;
+    ACPS3_FS_LOCK();
+    fp = fopen(acps3_resolve_path(path, resolved, sizeof(resolved)), mode);
+    ACPS3_FS_UNLOCK();
+    return fp;
 }
 
 DIR *acps3_opendir(const char *path)
 {
     char resolved[ACPS3_MAXPATH];
-    return opendir(acps3_resolve_path(path, resolved, sizeof(resolved)));
+    DIR *d;
+    ACPS3_FS_LOCK();
+    d = opendir(acps3_resolve_path(path, resolved, sizeof(resolved)));
+    ACPS3_FS_UNLOCK();
+    return d;
 }
 
 #ifndef ACPS3_SYNTAX_ONLY
@@ -229,31 +264,52 @@ int acps3_mkdir(const char *path, int mode)
     (void)mode;
     return _mkdir(acps3_resolve_path(path, resolved, sizeof(resolved)));
 #else
-    return mkdir(acps3_resolve_path(path, resolved, sizeof(resolved)), mode);
+    int result;
+    ACPS3_FS_LOCK();
+    result = mkdir(acps3_resolve_path(path, resolved, sizeof(resolved)), mode);
+    ACPS3_FS_UNLOCK();
+    return result;
 #endif
 }
 
 int acps3_rename(const char *from, const char *to)
 {
     char resolved_from[ACPS3_MAXPATH], resolved_to[ACPS3_MAXPATH];
-    return rename(acps3_resolve_path(from, resolved_from, sizeof(resolved_from)),
-                  acps3_resolve_path(to, resolved_to, sizeof(resolved_to)));
+    int result;
+    ACPS3_FS_LOCK();
+    result = rename(acps3_resolve_path(from, resolved_from, sizeof(resolved_from)),
+                    acps3_resolve_path(to, resolved_to, sizeof(resolved_to)));
+    ACPS3_FS_UNLOCK();
+    return result;
 }
 
 int acps3_stat(const char *path, struct stat *st)
 {
     char resolved[ACPS3_MAXPATH];
-    return stat(acps3_resolve_path(path, resolved, sizeof(resolved)), st);
+    int result;
+    ACPS3_FS_LOCK();
+    result = stat(acps3_resolve_path(path, resolved, sizeof(resolved)), st);
+    ACPS3_FS_UNLOCK();
+    return result;
 }
 
 int acps3_lstat(const char *path, struct stat *st)
 {
     char resolved[ACPS3_MAXPATH];
-#if defined(_WIN32) && !defined(PS3)
-    /* no lstat() on the host; stat() is the same thing for our purpose */
-    return stat(acps3_resolve_path(path, resolved, sizeof(resolved)), st);
+    int result;
+#if defined(PS3) || defined(_WIN32)
+    /* no lstat() on the host and none in newlib on PSL1GHT either; for the
+       engine's purpose (does this path exist, is it a directory) stat() is the
+       same thing, and the console's file system has no symlinks to follow */
+    ACPS3_FS_LOCK();
+    result = stat(acps3_resolve_path(path, resolved, sizeof(resolved)), st);
+    ACPS3_FS_UNLOCK();
+    return result;
 #else
-    return lstat(acps3_resolve_path(path, resolved, sizeof(resolved)), st);
+    ACPS3_FS_LOCK();
+    result = lstat(acps3_resolve_path(path, resolved, sizeof(resolved)), st);
+    ACPS3_FS_UNLOCK();
+    return result;
 #endif
 }
 #endif // ACPS3_SYNTAX_ONLY
@@ -261,13 +317,21 @@ int acps3_lstat(const char *path, struct stat *st)
 int acps3_access(const char *path, int mode)
 {
     char resolved[ACPS3_MAXPATH];
-    return access(acps3_resolve_path(path, resolved, sizeof(resolved)), mode);
+    int result;
+    ACPS3_FS_LOCK();
+    result = access(acps3_resolve_path(path, resolved, sizeof(resolved)), mode);
+    ACPS3_FS_UNLOCK();
+    return result;
 }
 
 int acps3_remove(const char *path)
 {
     char resolved[ACPS3_MAXPATH];
-    return remove(acps3_resolve_path(path, resolved, sizeof(resolved)));
+    int result;
+    ACPS3_FS_LOCK();
+    result = remove(acps3_resolve_path(path, resolved, sizeof(resolved)));
+    ACPS3_FS_UNLOCK();
+    return result;
 }
 
 bool acps3_file_exists(const char *path)
@@ -276,6 +340,54 @@ bool acps3_file_exists(const char *path)
     if(acps3_stat(path, &st) != 0) return false;
     return S_ISREG(st.st_mode) != 0;
 }
+
+/*
+Free space check for src/stream.cpp.  AC refuses to open a file for writing on
+a full disk (filestream::open in src/stream.cpp: "MINFSSIZE" = 50 MB) and does
+it with fstatvfs(), which newlib on PSL1GHT does not have.  The lv2 call behind
+statvfs is sysFsGetFreeSize(), and it takes a *directory* path, so the directory
+part of the path is what is asked about.  Returns bytes available, or -1 when it
+cannot be determined (then the caller lets the open through: a full disk still
+fails on the write, and refusing to log would be worse than a failed log).
+*/
+#if defined(PS3) && defined(ACPS3_HAVE_FS_FREESIZE) && !defined(ACPS3_SYNTAX_ONLY)
+long long acps3_free_bytes(const char *path)
+{
+    char resolved[ACPS3_MAXPATH], directory[ACPS3_MAXPATH];
+    u32 blockSize = 0;
+    u64 freeBlocks = 0;
+    int len;
+
+    acps3_resolve_path(path, resolved, sizeof(resolved));
+
+    /* strip the file name: sysFsGetFreeSize() answers for a directory */
+    acps3_copy_string(directory, resolved, sizeof(directory));
+    len = (int)strlen(directory);
+    while(len > 1 && directory[len - 1] == '/') directory[--len] = '\0';
+    while(len > 1 && directory[len - 1] != '/') directory[--len] = '\0';
+    if(len > 1) directory[len - 1] = '\0';        /* drop the trailing '/' */
+    if(directory[0] == '\0') acps3_copy_string(directory, "/", sizeof(directory));
+
+    if(sysFsGetFreeSize(directory, &blockSize, &freeBlocks) != 0) return -1;
+    return (long long)blockSize * (long long)freeBlocks;
+}
+#else
+/*
+No free-space number on this build.  PSL1GHT's <lv2/sysfs.h> *declares*
+sysFsGetFreeSize(), but no library in the installed SDK implements it (checked:
+none of the ppu/lib archives defines or references it -- scripts/enet-ps3-compat/
+check-headers.sh prints the same list), and guessing the lv2 syscall number is
+not acceptable for a call that can take the whole process down.  So this returns
+-1 ("unknown") and src/stream.cpp lets the write through; a full disk still
+fails on the write.  Build with -DACPS3_HAVE_FS_FREESIZE once an SDK ships the
+function.
+*/
+long long acps3_free_bytes(const char *path)
+{
+    (void)path;
+    return -1;
+}
+#endif
 
 /* Directory probe used by the root search: never logs, never recurses. */
 static bool acps3_directory_exists(const char *directory)
@@ -538,7 +650,7 @@ void acps3_fatal(const char *msg)
     acps3_log_shutdown();
     acps3_platform_shutdown();
 #ifdef PS3
-    sys_process_exit(EXIT_FAILURE);
+    sysProcessExit(EXIT_FAILURE);   /* lv2/process.h, noreturn */
 #else
     exit(EXIT_FAILURE);
 #endif
@@ -550,7 +662,7 @@ void acps3_exit(int code)
     acps3_log_shutdown();
     acps3_platform_shutdown();
 #ifdef PS3
-    sys_process_exit(code == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    sysProcessExit(code == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
 #else
     exit(code);
 #endif
@@ -774,8 +886,61 @@ int pthread_setname_np(pthread_t thread, const char *name)
     (void)name;
     return 0;
 }
+
+int nanosleep(const struct timespec *req, struct timespec *rem)
+{
+    long long microseconds;
+
+    if(!req) return -1;
+    microseconds = (long long)req->tv_sec * 1000000LL + (long long)req->tv_nsec / 1000LL;
+    if(microseconds > 0) usleep((useconds_t)microseconds);   /* the sleep every reference port uses */
+    if(rem)
+    {
+        rem->tv_sec = 0;
+        rem->tv_nsec = 0;
+    }
+    return 0;
+}
 #endif // ACPS3_POSIX_SHIMS
 #endif // PS3
+
+/* ------------------------------------------------------------------------- */
+/* syslog: nothing to talk to on a console                                    */
+/* ------------------------------------------------------------------------- */
+#ifdef ACPS3_SYSLOG_STUBS
+/*
+src/log.cpp takes its unix branch on PS3 and calls openlog()/syslog()/closelog()
+(src/log.cpp:54,124,83).  PSL1GHT has no <syslog.h> (build/shim-ps3/syslog.h
+supplies the constants and the prototypes) and a console runs no syslogd, so
+these are the sinks.  The first call says so once, from the console target that
+does work, so a missing log is never a silent mystery; docs/server-port.md
+carries the same note.
+*/
+static int acps3_syslog_warned = 0;
+
+extern "C" void openlog(const char *ident, int option, int facility)
+{
+    (void)ident;
+    (void)option;
+    (void)facility;
+}
+
+extern "C" void closelog(void)
+{
+}
+
+extern "C" void syslog(int priority, const char *format, ...)
+{
+    (void)priority;
+    (void)format;
+    if(!acps3_syslog_warned)
+    {
+        acps3_syslog_warned = 1;
+        acps3_log("ACPS3: syslog output is discarded (a PS3 runs no syslogd) - "
+                  "use the console/file log targets or -DACPS3_UDP_LOG_IP");
+    }
+}
+#endif // ACPS3_SYSLOG_STUBS
 
 /* ------------------------------------------------------------------------- */
 /* dedicated-server entry point                                               */

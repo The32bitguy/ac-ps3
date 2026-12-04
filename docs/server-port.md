@@ -1,17 +1,33 @@
-# AC-PS3 server port: platform layer + dedicated server (T06)
+# AC-PS3 server port: platform layer + dedicated server
 
-Status: **host dedicated server builds, runs and speaks the AC 1300 protocol on
-this machine (verified, log below). The PS3 build is written and documented but
-not yet executed — the PSL1GHT toolchain was not installed here (T02).**
+Status (**M1 exit criterion met**): the dedicated server **cross-builds and links
+for the PS3** with `ppu-g++` 13.2.0 and signs to a SELF —
 
-* Owner: T06 (platform layer + dedicated server). Files: `docs/server-port.md`,
-  `src/ps3platform.h`, `src/ps3platform.cpp`, `src/platform.h` (one guarded
-  include), `src/main.cpp` (two guarded calls), `build/Makefile.host`,
-  `build/Makefile.ps3`, `build/config.mk`, plus host-build scaffolding in
-  `build/` (`zlib_compat.c`, `shim/`, `shim-ps3/`, `ps3stub/`,
-  `ps3platform_test.cpp`).
+```
+build/out/ps3/ac_server.elf    4 818 688 bytes   elf64-powerpc, 0 undefined symbols
+build/out/ps3/ac_server.self   4 821 120 bytes   "SCE\0" fake-signed SELF
+build/out/ps3/lib/libenet.a      391 420 bytes   ENet 1.3.6 + LV2 host layer
+```
+
+— and the host server still builds, runs, loads 44 maps and answers the AC 1300
+protocol. What has **not** been done: run the `.self` (RPCS3 bring-up is a
+separate work item, and the emulator is blocked on an unrelated
+`vcruntime140.dll` modal on this machine; hardware is not available). The boot
+log §6.3 predicts is the host log in §2.4 behind the platform lines.
+
+* Owners: T06 (wave 1: platform layer, host server) and W2-B (wave 2: the PS3
+  cross-build, the ENet LV2 host layer, the leftover endian/fs fixes).
+  Files: `docs/server-port.md`, `src/ps3platform.*`, `src/platform.h` (one
+  guarded include), `src/main.cpp` (two guarded calls), `build/Makefile.host`,
+  `build/Makefile.ps3`, `build/config.mk`, `build/shim-ps3/syslog.h`,
+  `scripts/enet-ps3-compat/**`, plus host-build scaffolding in `build/`
+  (`zlib_compat.c`, `shim/`, `ps3stub/`, `ps3platform_test.cpp`).
+  Wave-2 also touched four engine files to fix endian/portability bugs:
+  `src/tools.cpp`, `src/stream.cpp`, `src/server.cpp`,
+  `src/bot/bot_waypoint.cpp`, `src/serverfiles.h`.
 * Related: `docs/build-ps3.md` (toolchain), `docs/packaging.md` (install
-  layout), `docs/endian-audit.md` (wire/disk byte order).
+  layout), `docs/endian-audit.md` (wire/disk byte order, and the fixes appended
+  by W2-B), `scripts/enet-ps3-compat/README.md` (the ENet overlay).
 
 ## 1. Why the dedicated server first
 
@@ -285,11 +301,50 @@ guarded no-op and cannot be expanded inside a declaration.
 `access()` and `remove()` are deliberately **not** wrapped: the engine has
 members of those names (`hashtable::access` in `src/tools.cpp:961`,
 `vector::remove` throughout), and a 2-argument macro would turn
-`ht.access(l)` into a compile error. `acps3_access()`/`acps3_remove()` exist for
-new code, and the consequence is documented as an open item (§8).
+`ht.access(l)` into a compile error. Because those two *are* needed with rooted
+paths, `src/stream.cpp` now calls the wrappers through two aliases of its own
+instead of the macro layer:
 
-The wrappers' bodies are trivial pass-throughs to libc; the *mapping* is what
+```c++
+#ifdef PS3
+    #define acstream_access(p, m) acps3_access((p), (m))
+    #define acstream_remove(p)    acps3_remove((p))
+#else
+    #define acstream_access(p, m) access((p), (m))
+    #define acstream_remove(p)    remove((p))
+#endif
+```
+
+used at the four sites that need it — `fileexists()` (`stream.cpp:131`),
+`delfile()` (501), `backup()` (508) and `filerotate()` (1145). On the host the
+substitution is the plain libc call, so nothing changes off-console; the two
+vector-style uses of the same *names* (`subdirs.remove(i)`,
+`files.remove(i)`) are untouched, which is exactly why a macro could not be used.
+
+Paths are not the only thing `src/stream.cpp` wanted from POSIX: `filestream::open`
+refuses to open a file for writing when the volume has less than 50 MB free, via
+`fstatvfs()`, and **newlib on PSL1GHT has no `<sys/statvfs.h>`**. The PS3 branch
+asks the platform layer instead (`acps3_free_bytes()`); because the lv2 call
+behind statvfs (`sysFsGetFreeSize`) is declared by the SDK but implemented by
+**no library** in it, that helper currently answers "unknown" and the write is
+allowed (`docs/endian-audit.md` §A.4, open item 2).
+
+The wrappers' bodies are otherwise pass-throughs to libc; the *mapping* is what
 `make check` verifies for real.
+
+**Thread safety — decided and implemented.** `src/server.cpp` runs
+`readmapsthread`, `readserverconfigsthread` and `demoworkerthread` while the main
+thread is serving, so the wrappers are entered from four threads at once, and
+`vendor/samples/halo-ps3-port/src/ps3_host.c` records that newlib's file calls
+are not safe against concurrent *table* updates on PSL1GHT. One
+`pthread_mutex_t` (`acps3_fs_mutex`, `PTHREAD_MUTEX_INITIALIZER`, so no init
+order problem) now serialises each wrapper body. What that does **not** cover:
+the engine's own read/write calls on a `FILE *` it already holds. newlib locks
+per FILE, so different files from different threads are fine; the same `FILE`
+from two threads is not, and never was in upstream AC either. Moving to the lv2
+`sysFs*` family would remove the question entirely, at the cost of rewriting
+every stream in the engine — not warranted before the server has run on
+hardware.
 
 ### 3.4 Timing
 
@@ -341,86 +396,209 @@ branch, so the server needs `pthread-emb-ps3` (linked in `build/Makefile.ps3`)
 and **not** SDL. If SDL threads turn out to be the better trade on hardware, add
 `-DAC_FORCE_SDL_THREADS` and link SDL2 — no source change required.
 
-## 4. ENet on lv2 sockets
+## 4. ENet on LV2 sockets: what the bundled ENet actually needs
 
-ENet 1.3.6 (bundled, `vendor/AC/source/enet`) is portable C over BSD sockets and
-its wire format already uses `ENET_HOST_TO_NET_*`, so **nothing in ENet has to
-change** for the big-endian PPU. What it needs from the platform:
+ENet 1.3.6 (`vendor/AC/source/enet`, a copy that may not be edited) is portable C
+over BSD sockets, and its wire format already uses `ENET_HOST_TO_NET_*`, so
+**nothing in ENet changes** for the big-endian PPU. The assumptions behind that
+sentence were checked against the installed SDK rather than another port's
+notes, with `scripts/enet-ps3-compat/check-headers.sh`; the overlay that acts on
+them is `scripts/enet-ps3-compat/` (README there). `build/Makefile.ps3` compiles
+ENet with the overlay's include path first and with ten `-D` redirects, and
+archives the result as `build/out/ps3/lib/libenet.a`, which the server links.
+**ENet builds with zero warnings.**
 
-1. **`SYSMODULE_NET` + `netInitialize()` before the first `socket()`** — done in
-   `acps3_net_init()` (§3.1). `enet_initialize()` in `server.cpp`'s `main()`
-   runs after the platform layer's init, and it only zeroes a few counters; the
-   socket creation that matters (`enet_host_create` in `initserver`) comes much
-   later, so the ordering is safe even though `enet_initialize` is not the
-   place we hook.
-2. **`ioctl(FIONBIO)`** — used by `unix.c:223` to switch sockets to non-blocking.
-   PSL1GHT has no `ioctl`; the equivalent is `setsockopt(fd, SOL_SOCKET,
-   SO_NBIO, …)`. `build/shim-ps3/sys/ioctl.h` maps `FIONBIO` to `SO_NBIO` and
-   implements `ioctl()` as that `setsockopt` call, following
-   `xash3d-platform-ps3/net_ps3.h` ("PSL1GHT has no ioctl(); … exposes
-   FIONBIO as setsockopt(SO_NBIO) instead"). It is on the include path with
-   `-idirafter`, so a real SDK header wins if one appears.
-3. **`gethostbyname()`** — `unix.c` uses it for host resolution; newlib has it.
-   (The xash3d port had to shim `getaddrinfo()` because *its* net code called
-   it unconditionally; ENet 1.3.6 does not.) PSL1GHT is IPv4-only, and ENet's
-   `enet_address_set_host()` is only reached with a non-empty `-i` server IP, so
-   a DNS-less server is not a problem.
-4. **`select()`** — `enet_sockets_wait_events()` uses it; PSL1GHT's socket layer
-   provides `select()`. If it turns out to be missing, `enet_socket_wait()`
-   falls back to a poll loop.
-5. **`ENetSocket` type** — `int` on POSIX; the engine's `ENET_SOCKET_NULL`
-   checks and `ENET_SOCKETSET_*` macros are used as-is.
+What already works, contrary to the wave-1 estimate:
 
-Also relevant: AC's own "server info" sockets (`serverms.cpp`, ports 28762/28764)
-bypass ENet and call `enet_socket_create/bind/send/select` directly, so the same
-notes apply to them — that is exactly what the UDP probe in §2.5 exercised.
+| item | reality in `/opt/ps3dev` |
+|---|---|
+| `<arpa/inet.h>` | **exists**; declares `inet_addr/aton/ntoa/ntop/pton`, defines `htons/htonl/ntohs/ntohl` as the identity (correct: network order *is* big-endian, the PPU is big-endian) |
+| `inet_pton`/`inet_ntop` | exported by `libnet.a` as LV2 imports — no replacement needed |
+| `gethostbyname`/`gethostbyaddr`, `socket`, `bind`, `connect`, `select`, `setsockopt`, `poll`, `send`, `recv`, `sendto`, `recvfrom` | all in `libnet.a` |
+| `getifaddrs`/`SIOCGIFCONF` | indeed absent — but **ENet 1.3.6 never calls them** (that was an assumption in the wave-1 notes); the only consumer of a local IP is AC's own master/LAN code |
+| `netInitialize()` | still required before the first `socket()`, done in `acps3_net_init()` (§3.1) |
+
+What genuinely had to be bridged (each one cost a link or a runtime failure):
+
+1. **`sendmsg`/`recvmsg` do not exist.** `<net/socket.h>` declares them, but no
+   library in the SDK defines them (`libnet.a` exports `netSendMsg`/`netRecvMsg`
+   instead) and ENet delivers *only* through `sendmsg`. Linked without the
+   wrapper: `undefined reference to sendmsg`. The overlay's wrappers call the
+   LV2 pair through `struct net_msghdr`, whose identity with `struct msghdr`
+   (48 bytes, same field offsets on the 64-bit PPU) is enforced by compile-time
+   assertions in `enet_host_backend.c`.
+2. **`sin_len` must be set.** PSL1GHT's `struct sockaddr_in` is BSD-shaped
+   (`u8 sin_len` first, `sin_family` at offset 1, `sizeof == 16`) and LV2 fails
+   an address whose `sin_len` is 0 — `ENOENT` from `sendto`, recorded on
+   hardware in `vendor/samples/halo-ps3-port/src/ps3_net.c` and
+   `vendor/samples/xash3d-platform-ps3/net_ps3.h`. ENet memsets its `sockaddr_in`
+   and sets only family/port/address, so every `bind`/`connect`/`send` would
+   have failed on a console. The wrappers set it.
+3. **A socket is not closed with `close()`.** `libnet.a` has `netClose`
+   (a.k.a. `closesocket`), not `close`; `enet_socket_destroy` would have leaked
+   the descriptor (and newlib's `close` is not the socket path).
+4. **Socket errors are not in `errno`.** LV2 keeps a per-thread `net_errno`;
+   ENet branches on `errno == EWOULDBLOCK` (`enet_socket_send`) and
+   `== EINPROGRESS` (`enet_socket_connect`). Without the translation a
+   would-block send looks like a fatal error. Every wrapper now maps
+   `net_errno` → `errno` (`ENet`'s two cases included).
+5. **`ioctl(FIONBIO)`** — no `<sys/ioctl.h>` at all; `enet_socket_set_option`
+   switches non-blocking with it. Implemented as
+   `setsockopt(fd, SOL_SOCKET, SO_NBIO, …)`, the xash3d pattern.
+6. **The local address has no `getifaddrs`.** `enet_ps3_local_ip()` asks netCtl
+   (`NET_CTL_INFO_IP_ADDRESS`) when `libnetctl.a` is linked and falls back to
+   loopback otherwise; `SYSMODULE_NETCTL` still has to be loaded before that
+   works on hardware (open item, §7).
+
+Also relevant: AC's own server-info sockets (`serverms.cpp`, ports 28762/28764)
+bypass ENet and call `enet_socket_create/bind/send/select` directly, so every
+item above applies to them too — that is exactly what the host UDP probe in §2.5
+exercises.
+
+Verify the overlay itself at any time:
+
+```
+$ scripts/wsl.sh scripts/enet-ps3-compat/check-headers.sh   # every fact above
+$ bash scripts/enet-ps3-compat/run-host-test.sh             # 43 checks, 0 failures
+```
 
 ## 5. Build files
 
 * **`build/config.mk`** — shared settings: source/object lists, `-DSTANDALONE`,
-  paths derived from the makefile's own location (so `make -f build/Makefile.host`
-  works from any directory), PSL1GHT locations (`$PS3DEV`, `$PSL1GHT`,
-  `$PS3LIB`), title id / install dir, elf/self names.
+  paths derived from the makefile's own location (so `make -f
+  build/Makefile.host` works from any directory), the PSL1GHT locations the
+  prebuilt SDK in the `ps3dev` WSL distro actually has (`PS3DEV=/opt/ps3dev`,
+  `PSL1GHT=$PS3DEV`, `PS3LIB=$PS3DEV/portlibs/ppu`), title id / install dir,
+  and the elf/self names under `build/out/ps3/`.
 * **`build/Makefile.host`** — verified (§2). Notable details, all learned the
   hard way on this box: `SHELL` must be a real bash for the POSIX recipes;
   `CC`/`CXX`/`AR` need the `$(origin …),default` idiom because make predefines
   them; and the compiler must be given as `C:/mingw64/bin/g++.exe`, because
   GNU make on Windows spawns plain commands itself (no shell) and cannot
   resolve a Unix-style `/c/mingw64/bin/g++`.
-* **`build/Makefile.ps3`** — ppu-g++ build following PSL1GHT conventions
-  (`$(PS3DEV)/ppu/bin/ppu-g++`, `$(PSL1GHT)/ppu/include`, `$(PS3LIB)/ppu/lib`,
-  `make_fself`), `-DPS3 -DSTANDALONE -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS
-  -DACPS3_SERVER_MAIN`, engine subset + ENet + `ps3platform.cpp`, links
-  `-lz -lpng -ljpeg -lvorbisfile -lvorbis -logg -lmbedtls -lmbedcrypto
-  -lmbedx509 -lpthread -lnet -lsysutil -lsysmodule -lio -llv2 -lrt -lm`, outputs
-  `build/out/ac_server.elf` then `build/out/ac_server.self`. `make -f
-  build/Makefile.ps3 -n self` parses and shows every step (§6).
+* **`build/Makefile.ps3`** — **verified** (§6). ppu-g++/ppu-gcc from
+  `$(PS3DEV)/ppu/bin`, `-mcpu=cell -m64 -mminimal-toc -O2 -g`, `-std=gnu++11
+  -Wno-register` (the engine is C++03 with a couple of C++11 extensions; the
+  default gnu++17 of ppu-g++ 13 trips over PSL1GHT's own `ppu-asm.h`),
+  `-fsigned-char` as upstream requires, and
+  `-DPS3 -DSTANDALONE -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DACPS3_SERVER_MAIN
+  -DACPS3_SYSLOG_STUBS`. It **exports `PS3DEV`/`PSL1GHT`/`PS3LIBRARIES`**, which
+  PSL1GHT's GCC specs read from the environment at link time (`ppu-g++` stops
+  with `fatal error: environment variable 'PSL1GHT' not defined` otherwise), so
+  no `source scripts/ps3dev-env.sh` is needed first.
+  Targets: `all`/`self`, `elf`, `enet` (libenet.a alone), `info`, `clean`,
+  `install-dir`, `hosttest` (the ENet backend's host test), `compat-check`
+  (what the SDK provides) and `botcheck` (compiles `src/bot/bot_waypoint.cpp` in
+  the *client* configuration, which the server build cannot include — §5.1).
 
-## 6. PS3 build and run instructions (UNVERIFIED)
+### 5.1 Why `src/bot/*.cpp` is not part of the server, and how it is checked
 
-Prerequisites: PSL1GHT + ps3libraries + pthread-emb-ps3 installed per
-`docs/build-ps3.md`, `$PS3DEV` pointing at the install root.
+The wave-2 dispatch for this task said to add `src/bot/*.cpp` to the server's
+translation units. That is not possible, and the reason is upstream's design:
+`src/bot/bot.h:148` declares `botent *m_pMyEnt`, and `botent` is defined in
+`src/clientgame.cpp` — the bot AI is host-side game code that runs inside the
+client, not in the dedicated server. Compile it with `-DSTANDALONE` and it stops
+at `error: 'botent' does not name a type` before it reaches anything else.
+Upstream's `make server` omits `bot/` for exactly this reason.
+
+`src/bot/bot_waypoint.cpp` still had a real big-endian bug (§A.2 of
+`docs/endian-audit.md`), so it is compile-checked with the real PPU compiler in
+the configuration it *is* built in:
 
 ```
-$ make -f build/Makefile.ps3 -n self        # what it will run (parses clean here)
-$ make -f build/Makefile.ps3                # -> build/out/ac_server.elf + .self
-$ make -f build/Makefile.ps3 install-dir    # stage pkg/usrdir/EBOOT.BIN
+$ scripts/wsl.sh -c 'make -f build/Makefile.ps3 botcheck'
+check build/../src/bot/bot_waypoint.cpp
+botcheck: client-only sources compile for the PPU
 ```
 
-Overrides: `make -f build/Makefile.ps3 PS3DEV=/c/ps3dev PS3LIB=...`.
+## 6. PS3 build and run instructions (VERIFIED)
+
+Prerequisites: the PSL1GHT + ps3libraries SDK, which on this machine is the
+prebuilt `ps3dev` tree inside the WSL2 distro of the same name
+(`/opt/ps3dev`, `ppu-gcc` 13.2.0). From Git Bash everything goes through
+`scripts/wsl.sh`.
+
+### 6.1 Build
+
+```
+$ scripts/wsl.sh -c 'make -f build/Makefile.ps3 self'
+...
+built build/out/ps3/lib/libenet.a
+built build/out/ps3/ac_server.elf
+/opt/ps3dev/bin/fself build/out/ps3/ac_server.elf build/out/ps3/ac_server.self
+built build/out/ps3/ac_server.self
+```
+
+A clean build is 9 engine/platform objects + 10 ENet objects (9 C files + the
+LV2 host layer), and its whole output is the four lines above: **one warning**,
+`protocol.cpp:539` (`operator delete` on a `new char[]` — an upstream bug, see
+§7 item 1), nothing else. `libenet.a` (the object ENet was asked to be
+warning-free) is silent.
+
+```
+$ scripts/wsl.sh -c 'make -f build/Makefile.ps3 info'
+PS3DEV   = /opt/ps3dev
+PSL1GHT  = /opt/ps3dev
+PS3LIB   = /opt/ps3dev/portlibs/ppu
+compilers= /opt/ps3dev/ppu/bin/ppu-g++ / /opt/ps3dev/ppu/bin/ppu-gcc
+ppu-g++ (GCC) 13.2.0
+ELF      = build/out/ps3/ac_server.elf
+SELF     = build/out/ps3/ac_server.self
+```
+
+Overrides for another SDK tree: `make -f build/Makefile.ps3 PS3DEV=… PSL1GHT=…
+PS3LIB=…`.
+
+### 6.2 What came out (this build)
+
+```
+$ ls -l build/out/ps3/ac_server.elf build/out/ps3/ac_server.self \
+         build/out/ps3/lib/libenet.a
+-rwxr-xr-x 4818688  build/out/ps3/ac_server.elf
+-rwxr-xr-x 4821120  build/out/ps3/ac_server.self
+-rwxr-xr-x  391420  build/out/ps3/lib/libenet.a
+
+$ sha256sum build/out/ps3/lib/libenet.a            # the one hash that is stable
+a6569ce7907f308f5f12580de57ef71e45101a231beeb21ede0e2977ce960e57  build/out/ps3/lib/libenet.a
+
+$ ppu-objdump -p build/out/ps3/ac_server.elf | head -4
+build/out/ps3/ac_server.elf:     file format elf64-powerpc
+
+Program Header:
+    LOAD off 0x0000000000000000 vaddr 0x0000000000010000 paddr 0x0000000000010000 …
+
+$ ppu-nm -u build/out/ps3/ac_server.elf | wc -l
+0                                    # nothing left to resolve
+
+$ head -c 8 build/out/ps3/ac_server.self | od -A n -t x1
+ 53 43 45 00 00 00 00 02            # "SCE" + SELF header, fself output
+```
+
+`build/out/ps3/ac_server.elf` is a 64-bit big-endian PowerPC ELF (the two
+`--flags 400000/600000` LOAD segments and the `.[unresolved]`-free symbol table
+are the PSL1GHT layout). On reproducibility: `libenet.a` **is** byte-reproducible (built with `ppu-ar
+rcsD`, i.e. without member timestamps), so its hash above is worth comparing.
+The `.elf` and `.self` hashes are not printed for that reason: `fself` adds
+fresh padding to the SELF on every run, and the ELF carries `-g` line
+information from every compiled source, so any other wave-2 edit to `src/`
+moves both. Build twice from an unchanged tree and compare the `.elf`.
 
 Install on the console (engine-only distribution, see `docs/packaging.md`):
 
 ```
-/dev_hdd0/game/ACPS300001/USRDIR/EBOOT.BIN     <- build/out/ac_server.self
+/dev_hdd0/game/ACPS300001/USRDIR/EBOOT.BIN     <- build/out/ps3/ac_server.self
 /dev_hdd0/game/ACPS300001/USRDIR/config/       <- from the user's own AC 1.3.0.2
 /dev_hdd0/game/ACPS300001/USRDIR/packages/     <- ditto
 /dev_hdd0/game/ACPS300001/USRDIR/demos/        <- ditto (optional)
 ```
 
-Then launch from the XMB, or run the `.self` directly in RPCS3
-(`%USERPROFILE%\Downloads\rspc3\rpcs3.exe`). Expected boot log (the host
-equivalent is in §2.4, prefixed by the platform lines):
+`make -f build/Makefile.ps3 install-dir` stages that layout in
+`build/out/ps3/pkg/usrdir/`.
+
+### 6.3 Expected boot log (not yet observed on hardware)
+
+The host log in §2.4, prefixed by the platform lines; every line below is
+emitted before the call it reports can fail, so a log that stops tells you where:
 
 ```
 ACPS3: platform init on PS3 (PSL1GHT), build ...
@@ -432,72 +610,96 @@ ACPS3: sysModuleLoad(SYSMODULE_NET) = 0x00000000
 ACPS3: netInitialize() = 0
 ACPS3: platform ready
 ACPS3: dedicated server: args=1, root=..., writable logs go to .../logs/
-logging started: ...
+logging started: console(INFO), file(INFO, "..."), syslog(INFO), timestamp(DISABLED)
+ACPS3: syslog output is discarded (a PS3 runs no syslogd) - use the console/file log targets ...
 dedicated server started, waiting for clients...
 ```
 
 Ports on the console: 28762 (LAN info), 28763 (game), 28764 (server info).
 
-**Verification status: none of the commands in §6 have been executed.** What is
-known: the source-level PS3 paths type-check (§2.3), the object list is the one
-that builds and runs on the host (§2.1), and the ENet/socket/threads reasoning
-is grounded in two shipped PS3 ports.
+**Verification status: the link and the signing are verified; running it is
+not.** First suspects if it does not come up, in order: the load address of the
+`.self` (RPCS3/the console reject an ELF linked for the wrong base), the install
+root probe (it logs `config -> MISSING` when the media is not under the path),
+`netInitialize()` (returns non-zero when `SYSMODULE_NET` did not load) and the
+`sin_len` path in ENet (§4 item 2, only reachable once a client talks to it).
 
 ## 7. Open items
 
-Engine / other owners (not editable by T06):
+Closed by the wave-2 cross-build (kept here because the reasons are the useful
+part):
 
-1. **`src/tools.cpp` includes `<sys/shm.h>`** in the pthread branch (line ~719)
-   for SysV shared memory that only the Linux build ever used; nothing in the
-   branch calls `shm*`. The PS3 build papers over it with
-   `build/shim-ps3/sys/shm.h` (empty). Proper fix: guard the include with
-   `#ifndef PS3`.
-2. **`sem_timedwait`/`pthread_setname_np`/`clock_gettime`** are supplied by
-   `ps3platform.cpp` under `-DACPS3_POSIX_SHIMS`; if pthread-emb-ps3 already
-   provides any of them, drop the define (duplicate definitions otherwise).
-   Verify against the installed headers once T02 lands the toolchain.
-3. **File-system thread safety**: `halo-ps3-port/src/ps3_host.c` reports that
-   newlib's file calls on PSL1GHT are not thread-safe and uses the lv2 `sysFs*`
-   family instead. `src/server.cpp` runs `readmapsthread`,
-   `readserverconfigsthread` and `demoworkerthread` concurrently with the main
-   thread, all doing `fopen`. If maps/configs fail to load on hardware with
-   otherwise correct paths, this is the first suspect: serialize the wrappers
-   (a single mutex inside `acps3_fopen`) or move to lv2 calls.
-4. **`access()`/`remove()` are not path-wrapped** (§3.3), so `fileexists()`
-   (`src/stream.cpp:117`) and the demo rotate/backup code
-   (`stream.cpp:487,494,1130`) see console paths they cannot resolve. A
-   `stream.cpp` change (`fileexists` → `acps3_access`, or a `PS3` branch) is the
-   clean fix; `acps3_access()`/`acps3_remove()` are ready for it.
-5. **`acps3_check_exit_requested()` has no caller** in the dedicated-server
-   path: the pump would have to run from `serverslice()`'s loop in
-   `src/server.cpp`, which T06 does not own. Consequence on hardware: XMB "quit"
-   is latched but not acted on for a dedicated server (it is for the client,
-   which calls it from its frame loop once integrated).
-6. `SYSMODULE_NETCTL` is not loaded (only `SYSMODULE_NET`, as in xash3d). The
-   halo port loads it for internet play; add it if master-server registration
-   needs it.
+| was | now |
+|---|---|
+| `src/tools.cpp` included `<sys/shm.h>` behind a shim | guarded with `#ifndef PS3` in `tools.cpp`; no `shm*` call exists in the tree, so nothing was lost |
+| `clock_gettime`/`sem_timedwait`/`pthread_setname_np` shims might clash | still needed: newlib-ps3 has none of the three, and it also has **no `nanosleep`** (added). Declared in `ps3platform.h` so every TU sees one prototype |
+| `access()`/`remove()` unresolved on console paths (§3.3) | `src/stream.cpp` calls `acps3_access()`/`acps3_remove()` through two aliases |
+| file-system thread safety "first suspect" | one mutex serialises the wrappers (§3.3) |
+| `build/shim-ps3/sys/ioctl.h` unverified | not needed any more for ENet (the overlay owns it); the SDK indeed has no `<sys/ioctl.h>` |
+| library names/order guessed | verified — `-lz -lpthread -lnetctl -lnet -lsysutil -lsysmodule -lio -llv2 -lrt -lm`, and `libpthread.a` is `pthread-emb-ps3` under that name |
+| `-mminimal-toc`/`-O2` guessed | both work as they are; the link has 0 unresolved symbols |
+| `SYSMODULE_NETCTL` not loaded | still not loaded; it is only needed by `enet_ps3_local_ip()` (see below) |
+| shm.h/statvfs/`syslog.h`/`lstat`/`sys_process_exit` mismatches | all found by the first real compile, all fixed (§8) |
 
-PS3 build (needs the toolchain):
+Still open:
 
-7. Library names/order in `build/Makefile.ps3` are guessed from ps3libraries'
-   component list — verify `-lmbedtls`, `-lpng`, `-lrt` and whether
-   pthread-emb-ps3 installs `libpthread.a` under that name.
-8. `build/shim-ps3/sys/ioctl.h` and `sys/shm.h` assume PSL1GHT lacks those
-   headers; re-check against the installed SDK (they are `-idirafter`, so a real
-   header wins, but a *partial* real header would break).
-9. `-mminimal-toc` and `-O2` for a 5000-line `server.cpp` are a starting guess;
-   a `-O0 -g` variant with the UDP debug sink is the recommended first
-   bring-up configuration.
-10. RPCS3 run, then hardware: what the log above should look like, and where to
-    look if it does not (net module load, then `netInitialize`, then the root
-    probe — each logs before it can fail).
+1. **Upstream bug, not ours:** `src/protocol.cpp:539` (`gmode_parse`) calls
+   `delete buf` on a pointer from `newstring()` (`new char[]`); ppu-g++
+   reports `-Wmismatched-new-delete`. It is the only warning the PS3 build
+   emits. Owner: whoever holds `src/protocol.cpp` (T03/W2-*), not the platform
+   layer.
+2. **No free-space check on the console** — `acps3_free_bytes()` returns -1
+   because `sysFsGetFreeSize()` is declared by `<lv2/sysfs.h>` but implemented
+   by no library in this SDK. `src/stream.cpp` therefore lets a write proceed;
+   a full disk fails at the write. Fix when an SDK ships the symbol:
+   `-DACPS3_HAVE_FS_FREESIZE`.
+3. **`acps3_check_exit_requested()` has no caller** in the dedicated-server
+   path: the pump belongs in `serverslice()`'s loop in `src/server.cpp` (which
+   the platform layer does not own). Consequence on hardware: XMB "quit" is
+   latched but not acted on for a dedicated server (the client does call it from
+   its frame loop once integrated). Concretely: `server.cpp`'s main loop would
+   need one `#ifdef PS3 acps3_check_exit_requested(); #endif` per frame.
+4. **`SYSMODULE_NETCTL` is not loaded**, so `enet_ps3_local_ip()` falls back to
+   loopback on hardware. Only matters if AC's LAN/master announcement needs the
+   console's own address (`src/serverms.cpp`). Loading it is a one-line addition
+   in `acps3_platform_init()` next to `SYSMODULE_NET`, and `libnetctl.a` is
+   already linked.
+5. **Nothing has run on a console or in RPCS3 yet**: link + signing verified,
+   execution not. See §6.3 for the order in which the boot log narrows it down.
+6. **`build/shim-ps3/sys/shm.h`** is now dead (tools.cpp no longer includes
+   `<sys/shm.h>` under PS3) and could be deleted; it is harmless because it is
+   only reachable through `-idirafter`.
+7. **`-O0 -g` bring-up variant** was recommended in wave 1 and is still the
+   better first configuration on hardware (`make -f build/Makefile.ps3
+   PS3_OPT='-O0 -g'`), together with the UDP debug sink
+   (`PS3_DEFINES+='-DACPS3_UDP_LOG_IP="192.168.1.10" -DACPS3_UDP_LOG_PORT=18194'`).
 
 Host build:
 
-11. The host build compiles whatever state `src/` is in. It currently contains
-    the other subagents' in-progress edits (`protocol.cpp`, `tools.cpp`,
-    `worldio.cpp`, …); a T03 change that breaks the server subset will break
-    this build too, which is the point of keeping it.
-12. `build/Makefile.host` uses a Ghidra-shipped zlib source copy as its default
-    `ZLIB_SRC_DIR` because this machine has no zlib-dev. On any other machine
-    use `ZLIB_MODE=system` (or point `ZLIB_SRC_DIR` at a zlib tree).
+8. The host build compiles whatever state `src/` is in, including other
+   subagents' in-progress edits; a change that breaks the server subset breaks
+   this build too, which is the point of keeping it.
+9. `build/Makefile.host` uses a Ghidra-shipped zlib source copy as its default
+   `ZLIB_SRC_DIR` because this machine has no zlib-dev. On any other machine use
+   `ZLIB_MODE=system` (or point `ZLIB_SRC_DIR` at a zlib tree).
+
+## 8. What the first real cross-build changed
+
+Every entry below was found by compiling, not by reading, and is the reason the
+build now links. Kept as a log so the next PS3 build of this engine starts from
+the right assumptions.
+
+| # | symptom | cause | fix |
+|---|---|---|---|
+| 1 | `fatal error: syslog.h: No such file or directory` | `src/log.cpp` takes its unix branch on PS3 (`AC_USE_SYSLOG`) and PSL1GHT has no `<syslog.h>` | `build/shim-ps3/syslog.h` (constants + prototypes) + no-op `openlog/syslog/closelog` in `ps3platform.cpp` under `-DACPS3_SYSLOG_STUBS`, which log one "discarded" line so nobody hunts a missing log |
+| 2 | `fatal error: sys/statvfs.h: …` | `src/stream.cpp`'s 50 MB free-space check uses `fstatvfs()` | `PS3` branch calling `acps3_free_bytes()` (lv2 `sysFsGetFreeSize`, which turns out to be unimplemented — see §7 item 2) |
+| 3 | `'clock_gettime' was not declared in this scope` (+ `pthread_setname_np`, then `nanosleep`) | the shims existed but were declared nowhere the engine could see; `nanosleep` did not exist at all | declared in `ps3platform.h` under `-DACPS3_POSIX_SHIMS`, `nanosleep()` added over `usleep()` |
+| 4 | `'lstat' was not declared` | newlib-ps3 has no `lstat` | `acps3_lstat()` uses `stat()` under PS3 (console fs has no symlinks) |
+| 5 | `'sys_process_exit' was not declared` | the name is `sysProcessExit` (`lv2/process.h`); the wave-1 *stub* header had the wrong name, which is why this survived until the real SDK | `ps3platform.cpp` uses `sysProcessExit()`; `build/ps3stub/sys/process.h` corrected so `make ps3syntax` checks reality |
+| 6 | `fatal error: environment variable 'PSL1GHT' not defined` (at link) | PSL1GHT's GCC specs read `$PSL1GHT` from the environment | `build/Makefile.ps3` `export`s `PS3DEV`/`PSL1GHT`/`PS3LIBRARIES` |
+| 7 | `undefined reference to sendmsg` / `recvmsg` | declared but implemented by no library; ENet delivers through them | ENet overlay wrappers over `netSendMsg`/`netRecvMsg` (§4) |
+| 8 | `undefined reference to nanosleep` | no `nanosleep` in newlib-ps3 | shim over `usleep()` (§8 row 3) |
+| 9 | `undefined reference to sysFsGetFreeSize` | declared in `<lv2/sysfs.h>`, implemented nowhere | branch compiled out; documented (§7 item 2) |
+| 10 | `ISO C++17 does not allow 'register'` (warning, from `ppu-asm.h`) | ppu-g++ 13 defaults to gnu++17; PSL1GHT's headers are gnu89/03-era | `-std=gnu++11 -Wno-register` |
+| 11 | `libenet.a` compiled with implicit declarations of `inet_aton`/`inet_ntoa` | the wave-1 `arpa/inet.h` shadowed the SDK header and declared nothing | overlay forwards to the real header (`include_next`) |
+| 12 | `htons()` would have byte-swapped every port | the wave-1 overlay mapped the four macros to `bswap16/32`, which is a *swap* on a big-endian host | overlay uses the SDK's identity macros; `enet_ps3_byteorder.h` reproduces the correct semantics for other hosts and is host-tested |

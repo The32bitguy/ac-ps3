@@ -1,32 +1,46 @@
-/* scripts/enet-ps3-compat/arpa/inet.h -- ENet-on-PSL1GHT compatibility shim.
+/* scripts/enet-ps3-compat/arpa/inet.h -- ENet-on-PSL1GHT compatibility overlay.
  *
- * PSL1GHT has no <arpa/inet.h>; the sockaddr_in / sockaddr_in6 definitions and
- * AF_INET live in <netinet/in.h>. Worse for byte order: PSL1GHT declares no
- * htons/htonl/ntohs/ntohl at all -- the PPU is big-endian and LV2 expects
- * network order in the sockaddr, so define the four macros over PSL1GHT's
- * bswap16/bswap32 (<ppu-asm.h>).
+ * VERIFIED against the installed SDK (/opt/ps3dev, ppu-gcc 13.2.0): PSL1GHT
+ * *does* ship <arpa/inet.h>.  It declares inet_addr/inet_aton/inet_ntoa/
+ * inet_ntop/inet_pton and defines htons/htonl/ntohs/ntohl as the identity,
+ * which is correct because the PPU is big-endian (see enet_ps3_byteorder.h).
+ * libnet.a provides all five functions as LV2 import stubs.
  *
- * inet_pton() is likewise absent from PSL1GHT; unix.c only uses it in
- * enet_address_set_host_ip(), so a port needs its own parser there (platform
- * layer, not toolchain).
+ * So this header has exactly one job: give ENet the real SDK header, and only
+ * fill in the four byte-order macros if an SDK ever stops providing them.  It
+ * used to shadow the SDK header with a version that had no prototypes at all
+ * (implicit-declaration warnings in unix.c) and byte-*swapped* byte order
+ * macros (wrong on a big-endian host).
+ *
+ * The rest of the overlay -- sin_len, sendmsg/recvmsg, close(), FIONBIO -- is
+ * in enet_host_backend.h / enet_host_backend.c, because those cannot be done
+ * with a header alone.
  */
 #ifndef ENET_COMPAT_ARPA_INET_H
 #define ENET_COMPAT_ARPA_INET_H
 
-#include <netinet/in.h>
-#include <ppu-asm.h>
+#include "enet_ps3_byteorder.h"
 
+#if defined(__lv2ppu__)
+/* the real PSL1GHT header.  include_next (not #include) because this file is
+ * the one it would otherwise find again.  Only for the PS3 target: the host
+ * builds that use this directory (the backend unit test) have their own libc
+ * headers, and mingw's has no <arpa/inet.h> at all. */
+#include_next <arpa/inet.h>
+#endif
+
+/* only if the SDK header did not define them */
 #ifndef htons
-#define htons(v) bswap16((unsigned short)(v))
+    #define htons(v) ENET_PS3_HTONS(v)
 #endif
 #ifndef ntohs
-#define ntohs(v) bswap16((unsigned short)(v))
+    #define ntohs(v) ENET_PS3_NTOHS(v)
 #endif
 #ifndef htonl
-#define htonl(v) bswap32((unsigned int)(v))
+    #define htonl(v) ENET_PS3_HTONL(v)
 #endif
 #ifndef ntohl
-#define ntohl(v) bswap32((unsigned int)(v))
+    #define ntohl(v) ENET_PS3_NTOHL(v)
 #endif
 
 #endif /* ENET_COMPAT_ARPA_INET_H */

@@ -161,6 +161,13 @@ extern int acps3_remove(const char *path);
    branches for code that wants a portable answer). */
 extern bool acps3_file_exists(const char *path);
 
+/* Bytes available on the file system that holds `path` (a file or a directory
+   inside the install root; the directory part is what is asked about).
+   PSL1GHT has no <sys/statvfs.h>, so this wraps lv2 sysFsGetFreeSize().
+   Returns -1 when it cannot be determined.  src/stream.cpp uses it for AC's
+   50 MB free-space check before it opens a file for writing. */
+extern long long acps3_free_bytes(const char *path);
+
 /* ------------------------------------------------------------------------- */
 /* timing                                                                     */
 /* ------------------------------------------------------------------------- */
@@ -208,6 +215,26 @@ extern void acps3_exit(int code);
    success, the lv2/net error code otherwise.  Idempotent. */
 extern int acps3_net_init(void);
 extern void acps3_net_shutdown(void);
+
+/* ------------------------------------------------------------------------- */
+/* POSIX gaps (-DACPS3_POSIX_SHIMS, implemented in ps3platform.cpp)            */
+/* ------------------------------------------------------------------------- */
+/*
+src/tools.cpp (the pthread branch of AC_USE_SDL_THREADS) calls three functions
+newlib on PSL1GHT does not give it.  They are declared here rather than in
+tools.cpp so that every translation unit sees one prototype, and they are
+plain C++ symbols on purpose: this header is included from C++ only, and the
+definitions in ps3platform.cpp are C++.  If a future ps3libraries provides any
+of them, build without -DACPS3_POSIX_SHIMS and this block disappears with the
+definitions.
+*/
+#ifdef ACPS3_POSIX_SHIMS
+    #include <time.h>
+    #include <pthread.h>
+    extern int clock_gettime(clockid_t clock, struct timespec *ts);   /* sl_semaphore::timedwait() */
+    extern int nanosleep(const struct timespec *req, struct timespec *rem); /* sl_sleep() */
+    extern int pthread_setname_np(pthread_t thread, const char *name); /* sl_createthread() */
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* sysutil / XMB                                                              */

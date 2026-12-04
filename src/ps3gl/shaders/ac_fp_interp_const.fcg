@@ -1,0 +1,46 @@
+/*
+ * ac_fp_interp_const.fcg -- Fragment program: AC's water refraction (two TMUs)
+ *
+ * water.cpp:145,157 (setupmultitexrefract) sets:
+ *
+ *   TMU0  setuptmu(0, "K , T @ Ka")
+ *         rgb   = INTERPOLATE(CONSTANT0, TEXTURE0, CONSTANT0.a)
+ *         alpha = MODULATE(TEXTURE0.a, PREVIOUS.a)   [INITTMU alpha default]
+ *   TMU1  setuptmu(1, "P , T @ C~a")
+ *         rgb   = INTERPOLATE(PREVIOUS, TEXTURE1, 1 - CONSTANT1.a)
+ *         alpha = MODULATE(TEXTURE1.a, PREVIOUS.a)
+ *
+ * PREVIOUS for TMU0 is the primary (vertex) colour, for TMU1 it is TMU0's
+ * result.  env0/env1 are the two GL_TEXTURE_ENV_COLOR values (ps3gl tracks them
+ * in ps3gl.tmu[i].env.color and uploads them; texture.cpp:colortmu()).
+ *
+ * SLOT: PS3GL_PROG_INTERP_CONST ("interp_const", registry row
+ * "ac.water_refract_pair").  AC uses glBlendFunc(GL_ONE, GL_SRC_ALPHA) with this
+ * pass, so the alpha expression matters.
+ *
+ * Compiled with: cgc -profile fp40 ac_fp_interp_const.fcg -o ...asm
+ *                cgcomp -a -f ...asm ac_fp_interp_const.fpo
+ */
+
+void main(
+    float4 color : COLOR0,
+    float2 tc0   : TEXCOORD0,
+    float2 tc1   : TEXCOORD1,
+
+    uniform sampler2D tex0,
+    uniform sampler2D tex1,
+    uniform float4    env0,
+    uniform float4    env1,
+
+    out float4 oColor : COLOR
+)
+{
+    float4 t0 = tex2D(tex0, tc0);
+    float4 t1 = tex2D(tex1, tc1);
+
+    float3 rgb0 = lerp(env0.rgb, t0.rgb, env0.a);
+    float  a0   = t0.a * color.a;
+    float3 rgb  = lerp(rgb0, t1.rgb, 1.0f - env1.a);
+
+    oColor = float4(rgb, t1.a * a0);
+}

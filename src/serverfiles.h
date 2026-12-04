@@ -188,7 +188,7 @@ struct servermap  // in-memory version of a map file on a server
             else if(f->read(h, sizeof_baseheader) != sizeof_baseheader || (strncmp(h->head, "CUBE", 4) && strncmp(h->head, "ACMP",4))) err = "bad map file";
             if(err) goto loadfailed;
 
-            lilswap(&h->version, 4); // version, headersize, sfactor, numents
+            mapheader_lilswap_base(h); // version, headersize, sfactor, numents (world.h)
             version = h->version;
             headersize = fixmapheadersize(h->version, h->headersize);
             sfactor = h->sfactor;
@@ -202,9 +202,8 @@ struct servermap  // in-memory version of a map file on a server
                 f->read(&h->waterlevel, restofhead) != restofhead) err = "incompatible map file";
             else
             {
-                lilswap(&h->maprevision, 4);  // maprevision, ambient, flags, timestamp
+                mapheader_lilswap_tail(h); // waterlevel, maprevision, ambient, flags, timestamp (+reserved)
                 maprevision = h->maprevision;
-                lilswap(&h->waterlevel, 1);
                 waterlevel = version >= 4 ? h->waterlevel : -100000;
                 restofhead = clamp(headersize - sizeof_header, 0, MAXHEADEREXTRA);
                 if(f->read(staticbuffer, restofhead) != restofhead) err = "map file truncated";
@@ -265,9 +264,8 @@ struct servermap  // in-memory version of a map file on a server
             {
                 persistent_entity &e = es[i];
                 f->read(&e, oldentityformat ? 12 : sizeof(persistent_entity));
-                lilswap((short *)&e, 4);
+                entity_lilswap(&e); // x,y,z,attr1 + attr5 (world.h: single source of truth for the map format)
                 if(oldentityformat) e.attr5 = e.attr6 = e.attr7 = 0;
-                else lilswap(&e.attr5, 1);
                 #if 0
                 if(e.type == LIGHT && e.attr1 >= 0)
                 {

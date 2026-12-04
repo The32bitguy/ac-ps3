@@ -1,0 +1,685 @@
+# Renderer integration: ps3gl as AC's GL backend on the PS3 client
+
+Status (**M2 client-first-frame build half complete**): the AssaultCube 1.3.0.2
+**client cross-builds and links** for the PS3 with `ppu-g++` 13.2.0, signs to a
+SELF, and every renderer translation unit compiles **unmodified** except for
+three `#ifdef PS3` blocks in `src/main.cpp` and one proc-address shim in
+`src/rendergl.cpp`. The Wave-1 shader gaps (2 missing fragment programs, the
+`env0`/`env1` upload, the overbright CPU fold) are closed with **real,
+toolchain-compiled RSX microcode**, verified byte-identical against the shipped
+blobs for the seven programs that already existed.
+
+What is *not* done: the binary has never run. RPCS3 on this machine is blocked
+by an unrelated `vcruntime140.dll` modal (`docs/build-ps3.md` §7.1) and no
+hardware is available, so everything below is *build-time and inspection*
+evidence; §8 is the checklist for the first boot.
+
+* Owner: W2-A (wave 2). Files owned and changed: `src/main.cpp`,
+  `src/rendergl.cpp`, `src/ps3gl/**`, `src/ps3video.h/.c` (new),
+  `build/Makefile.ps3client` + `build/config-client.mk` (new), this document.
+  Build scaffolding added under `build/ps3compat/` (four small headers/scripts,
+  §5.2). No other renderer file needed a change (§4).
+* Related: `docs/renderer-architecture.md` (Wave-1 design + gap list),
+  `docs/build-ps3.md` (SDK, signing, ELF validation), `docs/server-port.md`
+  (platform layer, and W2-B's server build).
+
+---
+
+## 1. What was wired where
+
+`f = file:line` in the current tree.
+
+| # | What | Where |
+|---|---|---|
+| 1 | ps3gl/ps3video headers pulled into the client | `src/main.cpp:5-16` (`#ifdef PS3`) |
+| 2 | RSX bring-up replaces `SDL_GL_SetAttribute`/`SDL_CreateWindow`/`SDL_GL_CreateContext` | `src/main.cpp:580-608` (`setupscreen`, `#ifdef PS3` … `#else` … `#endif` at `:705`) |
+| 3 | Surface size comes from the video layer, not a window | `src/main.cpp:504-510` (`updatescreensize`) |
+| 4 | Per-frame bracket: begin → draw → present | `src/main.cpp:1631-1642` (main loop) and `:1652-1661` (autoscreenshot redraw) |
+| 5 | Teardown order ps3gl → ps3video → platform | `src/main.cpp:1677-1683` |
+| 6 | `getprocaddress()` answers from ps3gl, no SDL GL loader | `src/rendergl.cpp:37-45` |
+| 7 | RSX/GCM context, mode selection, display+depth buffers, flip | `src/ps3video.c:226` (`ps3video_init`), `:189` (`choose_mode`), `:395` (`frame_begin`), `:411` (`present`) |
+| 8 | `PS3_RSX_GetColorBuffer()` for `glReadPixels`/`glCopyTexSubImage2D` | `src/ps3video.c:462` (PS3) / `:497` (host) |
+| 9 | `glColor3ub` (AC uses it 12×, `renderhud.cpp`/`rendertext.cpp`) | `src/ps3gl/ps3gl_vertices.c` + `include/GL/gl.h` |
+| 10 | PSL1GHT's real GCM constant names (the Wave-1 host mirror had invented `GCM_BLEND_*`/`GCM_FUNC_*`/`GCM_VERTEX_TYPE_*` spellings) | `src/ps3gl/ps3gl_states.c`, `..._textures.c`, `..._draw.c` + `host/rsx/*` |
+| 11 | Correct `rsxSetViewport`/`SetViewportClip`/`SetColorMask`/`SetClearDepthStencil` arities | `src/ps3gl/ps3gl_states.c:~120-175`, `:~455` |
+| 12 | Six new fragment programs + uniform upload | `src/ps3gl/shaders/ac_fp_*.fcg`, `src/ps3gl/ps3gl_shaders.c:266` (init), `:425` (apply) |
+| 13 | `ARB_fragment_program` advertised only when the water programs loaded | `src/ps3gl/ps3gl_states.c:90` (string), `:98` (`ps3gl_states_init`), `src/ps3gl/ps3gl_shaders.c:523` (`ps3gl_shaders_water_ready`) |
+| 14 | Full client build | `build/Makefile.ps3client`, `build/config-client.mk` |
+
+**No renderer file other than `main.cpp` and `rendergl.cpp` was touched.** That is
+the Wave-1 thesis holding up: `rendercubes.cpp`, `renderhud.cpp`,
+`rendertext.cpp`, `renderparticles.cpp`, `rendermodel.cpp`, `shadow.cpp`,
+`menus.cpp`, `console.cpp`, `scoreboard.cpp` compile against ps3gl as-is,
+because the shim already answers all 113 GL entry points they call. The only
+change those files needed was in *ps3gl* (`glColor3ub`, §2 of the gap list in
+`docs/renderer-architecture.md`).
+
+### 1.1 The three `#ifdef PS3` blocks in `main.cpp`
+
+```c
+/* setupscreen(), src/main.cpp:580 */
+#ifdef PS3
+    if(!ps3video_init(scr_w > 0 ? (uint32_t)scr_w : 1280u,
+                      scr_h > 0 ? (uint32_t)scr_h : 720u))
+        fatal("Unable to bring up the RSX (ps3video_init failed)");
+    if(!ps3gl_init((gcmContextData *)ps3video_context(),
+                   ps3video_width(), ps3video_height()))
+        fatal("ps3gl_init failed");
+    screenw = (int)ps3video_width();  screenh = (int)ps3video_height();
+    scr_w = screenw; scr_h = screenh; desktopw = screenw; desktoph = screenh;
+    hasstencil = true; useddepthbits = 24; usedfsaa = 0;
+    conoutf("PS3 video: %s %dx%d (ps3gl on RSX/GCM)", ps3video_mode_name(), screenw, screenh);
+    inputgrab(grabinput = true);
+    return;
+#else
+    ... the untouched SDL_GL_SetAttribute/…/SDL_GL_CreateContext loop ...
+#endif
+```
+
+and in the main loop:
+
+```c
+/* src/main.cpp:1631 */
+        if(frames>3 && !minimized)
+        {
+#ifdef PS3
+            ps3video_frame_begin();
+            gl_drawframe(screenw, screenh, ..., fps, elapsed);
+            ps3video_present();
+#else
+            gl_drawframe(screenw, screenh, ..., fps, elapsed);
+            if(frames>4) SDL_GL_SwapWindow(screen);
+#endif
+        }
+```
+
+The host branch is the original text, line for line — `git diff src/main.cpp`
+shows only additions plus the two `#else` copies of the original statements.
+
+`SDL_GL_SetAttribute`/`SDL_GL_SetSwapInterval` are **not** called on PS3 (there
+is no GL driver to configure); `screen` stays `NULL`, which SDL2 tolerates for
+`SDL_GetWindowFlags`/`SDL_WarpMouseInWindow`/`SDL_SetWindowGrab` — the input
+paths that still call them in wave 3 will be replaced wholesale by W2-E's input
+module.
+
+### 1.2 `rendergl.cpp`: nine lines
+
+```c
+void *getprocaddress(const char *name)
+{
+#ifdef PS3
+    return ps3gl_GetProcAddress(name);   /* static symbols, no loader */
+#else
+    return SDL_GL_GetProcAddress(name);
+#endif
+}
+```
+
+`ps3gl_GetProcAddress` answers exactly the ten entry points
+`gl_checkextensions()` probes, so `hasMT`/`hasMDA`/`hasDRE`/`hasST2`/`hasSTS`
+are decided by ps3gl's extension string, never by a NULL pointer.
+
+---
+
+## 2. The include-shadow mechanism (why no `#include` line changed)
+
+`src/platform.h:44-56` does, for every non-standalone build:
+
+```c
+#define GL_GLEXT_LEGACY
+#define __glext_h__
+#include <SDL_opengl.h>
+#undef __glext_h__
+#include "GL/glext.h"
+```
+
+SDL_PSL1GHT ships **no** `SDL_opengl.h` and the SDK has no desktop GL, so
+`build/config-client.mk` puts ps3gl's drop-in headers **first**:
+
+```make
+INCLUDES := -I$(SRC_DIR)/ps3gl/include -I$(SRC_DIR)/ps3gl -I$(SRC_DIR) ...
+```
+
+which resolves
+
+| `#include` in engine code | file that answers it |
+|---|---|
+| `<SDL_opengl.h>` | `src/ps3gl/include/SDL/SDL_opengl.h` (includes `GL/gl.h` + `GL/glext.h`) |
+| `GL/glext.h` | `src/ps3gl/include/GL/glext.h` (the `PFNGL*PROC` typedefs AC's pointers need) |
+| `<GL/gl.h>` | `src/ps3gl/include/GL/gl.h` (types, constants, 113 prototypes in `extern "C"`) |
+| `<AL/al.h>`, `<AL/alc.h>` | `src/ps3audio/include/AL/*` (W2-D's shim) |
+
+Three rules keep this honest:
+
+1. `src/ps3gl/include/GL/gl.h` wraps every prototype in `extern "C"` — ps3gl is
+   C, AC is C++, and without it the console link fails on every `gl*` symbol.
+2. `src/ps3gl/host/` must **never** be on the PS3 include path: it mirrors
+   `<rsx/rsx.h>` for the desktop null build and would shadow PSL1GHT's real
+   headers. `config-client.mk` lists includes explicitly, so it cannot leak in.
+3. The same include dir is **not** on the host build's path
+   (`build/Makefile.host` keeps using the real GL), which is what keeps the host
+   null build a meaningful test of ps3gl only.
+
+---
+
+## 3. Init and frame sequence
+
+```
+main()                                        (src/main.cpp)
+ │
+ ├─ acps3_platform_init()                      src/ps3platform.cpp  (W2-B)
+ │     filesystem root, timebase, NET module, stdout
+ │
+ ├─ …config/init.cfg…
+ │
+ ├─ resetgl()  ──> setupscreen()               src/main.cpp:580
+ │     │
+ │     ├─ ps3video_init(scr_w, scr_h)          src/ps3video.c:226
+ │     │     rsxInit(&ctx, 1 MiB cb, 8 MiB io, memalign host buf)
+ │     │     ps3video_choose_mode()  720p -> 1080 -> 480 -> "the TV's mode"
+ │     │         videoGetResolutionAvailability(VIDEO_PRIMARY, id, 16:9|AUTO|4:3, 0)
+ │     │         videoGetResolution(id, &res)
+ │     │     videoConfigure(VIDEO_PRIMARY, {res, XRGB, 16:9, pitch}, NULL, 0)
+ │     │     per display buffer: rsxMemalign(64, pitch*h) + rsxAddressToOffset
+ │     │                         + gcmSetDisplayBuffer(i, off, pitch, w, h)
+ │     │     depth: rsxMemalign(64, w*h*4)  (Z24S8)
+ │     │     gcmSetFlipMode(GCM_FLIP_VSYNC); gcmSetFlipHandler(flip_handler)
+ │     │     sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT0, cb, NULL)
+ │     │
+ │     ├─ ps3gl_init(ctx, w, h)                src/ps3gl/ps3gl_main.c:106
+ │     │     state, matrices, textures, 32 MiB vertex ring,
+ │     │     programs (13 slots, 13 blobs from ps3gl_shader_data.h),
+ │     │     GL_ARB_fragment_program gating
+ │     │
+ │     └─ gl_init(w, h, 24, 0)                 src/rendergl.cpp:134
+ │           glViewport/DepthFunc/ShadeModel, GL_FOG, tmus,
+ │           gl_checkextensions() -> ps3gl strings + 10 proc addresses
+ │
+ ├─ loop:
+ │     ps3video_frame_begin()                  src/ps3video.c:395
+ │         sysUtilCheckCallback()
+ │         ps3video_wait_for_free_buffer()     (flip fence, 2 buffers)
+ │         ps3video_set_render_target(cur)     rsxSetSurface(A8R8G8B8 + Z24S8)
+ │         ps3gl_begin_frame()                 ring segment flip + fence wait
+ │         │
+ │         ├─ gl_drawframe()  ── AC's renderer, unchanged ──┐
+ │         │     rendercubes  client arrays, glMultiDrawArraysEXT
+ │         │     rendermodel  display lists (record once, replay)
+ │         │     renderhud/text/particles  immediate mode + ortho
+ │         │     shadow.cpp   single-face stencil path
+ │         │     water.cpp    TMU0+TMU1 with GL_TEXTURE matrix (gated, §6)
+ │         │     └─ each batch: ps3gl_apply_states -> _matrices -> _textures
+ │         │                    -> _shader (program + uniforms) -> rsxDrawVertexArray
+ │         │
+ │         └──────────────────────────────────────────────────┘
+ │         ps3video_present()                 src/ps3video.c:411
+ │             ps3gl_end_frame()              flush batch, write ring fence label
+ │             gcmSetWaitFlip; gcmSetFlip(cur); rsxFlushBuffer
+ │             cur = (cur + 1) % 2
+ │
+ └─ quit() -> ps3gl_shutdown(); ps3video_shutdown(); acps3_platform_shutdown()
+```
+
+`ps3video_present()` is the `SDL_GL_SwapWindow` replacement, and
+`ps3video_frame_begin()` is where `SDL_GL_MakeCurrent` used to be. Splitting the
+`ps3gl_begin_frame`/`end_frame` pair into the video layer (instead of calling
+them from AC's draw code) is deliberate: the ring fence and the flip fence must
+be taken in the same order every frame, and that ordering belongs to the layer
+that owns the surface.
+
+**Mode selection**, in order (first that `videoGetResolutionAvailability` accepts
+for 16:9, then AUTO, then 4:3): `VIDEO_RESOLUTION_720` → `_1080` (the TV's EDID
+decides interlace vs progressive, i.e. 1080i lands here) → `_480` → the mode the
+TV is already in. AC's own `scr_w`/`scr_h` are only a hint; the console's output
+mode wins and `screenw`/`screenh` are copied back from the video layer
+(`src/main.cpp:504`), which is what the HUD, the scope overlay and
+`screenshotpreview` all scale from.
+
+---
+
+## 4. What did *not* need changing (and why)
+
+`docs/renderer-architecture.md` §8.3 predicted "change no renderer file". The
+build confirms it for all of them:
+
+| File | GL calls | Status |
+|---|---|---|
+| `rendercubes.cpp` | client arrays + `glMultiDrawArraysEXT` | compiles, no change |
+| `renderhud.cpp` / `rendertext.cpp` / `console.cpp` / `menus.cpp` / `scoreboard.cpp` | immediate mode, ortho, `glColor3ub` | compiles, no change (the one gap, `glColor3ub`, was added to ps3gl) |
+| `renderparticles.cpp` | `glMultiDrawElements`, 2-TMU explosion texenv | compiles, no change; colour math now from `ac_fp_mod_alpha4` (§6) |
+| `rendermodel.cpp` + `vertmodel.h` | `glDrawRangeElements`, display lists | compiles, no change |
+| `shadow.cpp` | stencil, `glColorMask`, two-pass | compiles, no change (ps3gl does not advertise two-sided stencil) |
+| `water.cpp` | `GL_TEXTURE` matrix, 2 TMUs, `INTERPOLATE` | compiles, no change; enabled by the new FPs (§6) |
+| `texture.cpp` | `glTexImage2D` per level, combine texenv | compiles, no change |
+
+---
+
+## 5. Build
+
+### 5.1 Commands
+
+```bash
+# from Git Bash on this machine; everything below runs inside the ps3dev distro
+scripts/wsl.sh -c 'cd /mnt/c/.../ac-ps3 && \
+  export PATH=/opt/ps3dev/bin:/opt/ps3dev/ppu/bin:/usr/local/bin:/usr/bin:/bin && \
+  make -f build/Makefile.ps3client -j8 all'
+```
+
+Targets:
+
+| target | result |
+|---|---|
+| `elf` | `build/out/ps3client/ac_client.elf` |
+| `self` (== `all`) | `ac_client.self` (`make_self`, CEX-signed) + `ac_client.fake.self` (`fself`, keyless) |
+| `check` | `ppu-objdump -f/-p/-h`, `ppu-nm -u`, `sha256sum` (§7) |
+| `clean` | removes `build/out/ps3client` only |
+
+Output lives in **`build/out/ps3client/`**, deliberately not the
+`build/out/ps3/` that `build/Makefile.ps3` (W2-B's server build) owns: its
+`clean` target empties that directory, and during this wave it did delete a
+finished client ELF once.
+
+### 5.2 What the build contains
+
+* **Sources**: upstream's `CLIENT_OBJS` list (`vendor/AC/source/src/Makefile`) —
+  50 engine TUs + 7 `bot/*.cpp` — plus `src/ps3gl/*.c` (9), `src/ps3video.c`,
+  `src/ps3audio/*.c` (2), `src/ps3platform.cpp`, bundled ENet (8 TUs) and
+  `scripts/enet-ps3-compat/enet_host_backend.c` (W2-B's LV2 UDP layer).
+* **Defines**: `-DPS3 -DACPS3_PATH_WRAP -DHAS_SOCKLEN_T -DSOMAXCONN=128`.
+* **Flags**: `-O2 -mcpu=cell -mhard-float -fsigned-char -fno-strict-aliasing`
+  (the last two are AC's own requirements: `char` arithmetic and free aliasing).
+* **Libs**: `-lrsx -lgcm_sys -lsysutil -lio -lnet -laudio -lsysmodule -lsysfs
+  -lrt -llv2 -lpthread -lm` + portlibs `-lSDL2_image -lSDL2 -lpng -ljpeg
+  -lvorbisfile -lvorbis -logg -lz -lmbedtls -lmbedx509 -lmbedcrypto`.
+* **ENet is compiled with `$(ENET_REDIRECTS)`** — the ten `-Dbind=…`-style
+  redirections `scripts/enet-ps3-compat/enet_host_backend.h` documents; without
+  them `unix.c` references the LV2-less `sendmsg`/`recvmsg` (§7.1 defect 2).
+* `PSL1GHT`/`PS3DEV` are **exported by the makefile** — `ppu-gcc`'s spec file
+  reads `$PSL1GHT` at link time and fails with *"environment variable 'PSL1GHT'
+  not defined"* otherwise.
+* Every object depends on the two makefiles, so a flag change really rebuilds
+  (see §7.1).
+
+### 5.3 `build/ps3compat/` — four gap-fillers, all documented in-file
+
+| File | Why |
+|---|---|
+| `syslog.h` | `src/log.cpp` includes `<syslog.h>` on every non-Windows platform; newlib has none. Provides the priorities/facilities AC uses and routes `syslog()` to `stderr` (= TTY/debugnet). |
+| `sys/statvfs.h` | `src/stream.cpp` refuses writes when the volume has < 50 MB free (`fstatvfs`). Provides the struct + a synthesised "32 GiB free" answer (`struct statvfs` spelled both ways). |
+| `acps3_platform_force.h` | `-include`d **only** into `ps3platform.cpp`: supplies `<lv2/sysfs.h>`'s `sysFsGetFreeSize()` prototype **and** includes `<pthread.h>` inside `extern "C"` (PSL1GHT declares the mutex calls without C linkage, so a C++ TU emits mangled references `libpthread.a` does not export — §7.1). |
+| `shaders-build-check.sh` | recompiles every `.fcg` and diffs against the checked-in `.fpo`; the evidence for §6.1/§7.3. Run with `scripts/wsl.sh build/ps3compat/shaders-build-check.sh`. |
+
+Two symbols are shimmed at the `-D` level rather than by editing another wave's
+file: `-Dsys_process_exit=sysProcessExit` (PSL1GHT spells it `sysProcessExit`).
+Both are listed as open items (§9).
+
+---
+
+## 6. Shader gap resolution
+
+### 6.1 The toolchain question, settled
+
+`docs/renderer-architecture.md` §7.3 said the RSX shader binaries must be
+precompiled because NVIDIA's Cg Toolkit is a 32-bit Windows install. That turned
+out to be fixable **on this machine**, so the gaps were closed with real
+microcode instead of stubs:
+
+* `cgcomp` (PSL1GHT, `/opt/ps3dev/bin/cgcomp`) needs `libCg` at run time and
+  prints *"Unable to load Cg, aborting"* without it. It silently emits an
+  **empty** program (48-byte header, 0 instructions) when that happens, exit
+  code 0 — worth knowing, because an "it compiled" with a 48-byte `.fpo` is a
+  no-op shader.
+* Ubuntu 24.04 still ships the toolkit: `apt-get install nvidia-cg-toolkit`
+  gives `/usr/bin/cgc` 3.1.0013 and `/usr/lib/x86_64-linux-gnu/libCg.so`. With
+  `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu`, `cgcomp -a` assembles normally.
+
+**Proof the pipeline produces the shipped bytes** — `scripts/wsl.sh
+build/ps3compat/shaders-build-check.sh` recompiles every checked-in program and
+diffs it against the blob in the tree:
+
+```
+== fragment programs (must be byte-identical)
+   identical   q3_fp_coloronly.fpo      identical   ac_fp_overbright.fpo
+   identical   q3_fp_modulate.fpo       identical   ac_fp_mod_alpha4.fpo
+   identical   q3_fp_replace.fpo        identical   ac_fp_interp_const.fpo
+   identical   q3_fp_decal.fpo          identical   ac_fp_interp_refl.fpo
+   identical   q3_fp_add.fpo            identical   ac_fp_interp_const_t0.fpo
+   identical   q3_fp_blend.fpo          identical   ac_fp_interp_refl_t0.fpo
+   identical   q3_fp_modulate2.fpo
+== vertex program (informational: the shipped .vpo is NOT rebuilt)
+   differs     q3_vp.vpo (expected with Cg 3.1.0013 on Linux; blob kept)
+OK: all fragment programs reproduce byte-identically
+```
+
+That is the strongest statement this environment can make about the six new
+programs: they are produced by the *same* assembler and the *same* code path that
+reproduces the seven blobs the two upstream ports shipped, byte for byte.
+
+`q3_vp.vpo` is deliberately **not** rebuilt: it is the blob the xash3d/ioquake3
+ports validated on hardware, and Cg 3.1.0013 on Linux allocates registers
+differently. `compile_shaders.sh` therefore keeps the checked-in `.vpo` and only
+rebuilds fragment programs, so `ps3gl_shader_data.h` regenerates
+**additively** — the eight existing arrays are byte-identical, four new arrays
+appear.
+
+### 6.2 The six new fragment programs
+
+All in `src/ps3gl/shaders/`, sources + `.fpo` blobs checked in, embedded through
+`ps3gl_shader_data.h`. Each file's header comment states the AC `setuptmu()`
+string it transcribes.
+
+| Program | Slot (`ps3gl_shaders.c`) | Registry row(s) | Math |
+|---|---|---|---|
+| `ac_fp_overbright.fcg` | `PS3GL_PROG_MODULATE2X` = 2 | GL default modulate + `x2` | `rgb = c.rgb * t.rgb * scale`, `a = c.a * t.a`, `scale` uniform |
+| `ac_fp_mod_alpha4.fcg` | `MOD_ALPHA` = 9 | `ac.particle_pair` (`renderparticles.cpp:115,121`) | `rgb = c.rgb*t0.rgb*(t1.a*4)`, `a = c.a*(t1.a*4)` |
+| `ac_fp_interp_const.fcg` | `INTERP_CONST` = 8 | `ac.water_refract_pair` (`water.cpp:147,157`) | stage0 `lerp(env0,t0,env0.a)`, stage1 `lerp(prev,t1,1-env1.a)` |
+| `ac_fp_interp_const_t0.fcg` | `INTERP_CONST_T0` = 10 | `ac.water_refract_tmu0` | single-TMU form of the above |
+| `ac_fp_interp_refl.fcg` | `INTERP_REFL` = 11 | `ac.water_reflect_pair` (`water.cpp:167`) | stage0 `lerp(t0,env0,c.a)` with `a0 = env0.a*(1-c.a)`, stage1 as above |
+| `ac_fp_interp_refl_t0.fcg` | `INTERP_REFL_T0` = 12 | `ac.water_reflect_tmu0` | single-TMU form |
+
+`PS3GL_PROGRAM_COUNT` went 10 → 13 and `PS3GL_MAX_PROGRAMS` 12 → 16
+(`src/ps3gl/ps3gl.h:57`); the stats array sizes follow it, so the host test's
+"program counts" line still prints every key.
+
+### 6.3 Uniform upload (`env0`, `env1`, `scale`, `fog_*`)
+
+At program load (`ps3gl_shaders_init`, `src/ps3gl/ps3gl_shaders.c:266`) ps3gl
+looks each uniform up **by name** with `rsxFragmentProgramGetConst()`; a program
+that does not declare it keeps `NULL`, and `ps3gl_apply_shader()` (`:425`) then
+skips it. Uploaded with `rsxSetFragmentProgramParameter(ctx, fp, const, value,
+fp_offset, GCM_LOCATION_CELL)`:
+
+| Uniform | Value | Dirty trigger |
+|---|---|---|
+| `env0`, `env1` (`float4`) | `ps3gl.tmu[i].env.color` — i.e. `GL_TEXTURE_ENV_COLOR` | `glTexEnvfv(GL_TEXTURE_ENV_COLOR)` sets `tmu_env_dirty |= 1<<tmu` |
+| `scale` (`float`) | `ps3gl.tmu[0].env.rgb.scale` in all three lanes | `glTexEnvi(GL_RGB_SCALE_ARB)` sets `scale_dirty` |
+| `fog_color` (`float4`) | `ps3gl.fog.color` | `glFogfv`/`glFogi` set `fog_dirty` |
+| `fog_params` (`float4`) | `{start, end, enabled, 0}` | same |
+
+Every program has its **own** constant bank, so `ps3gl_apply_shader()` re-marks
+all four groups dirty on a program switch. The constant was confirmed present
+in the compiled blobs:
+
+```
+# ac_fp_interp_const:  PARAM c[2] = { program.local[0..1] };
+#var float4 env0 :  : c[0] : 5 : 1
+#var float4 env1 :  : c[1] : 6 : 1
+# ac_fp_overbright:    PARAM c[1] = { program.local[0] };
+#var float scale :  : c[0] : 3 : 1
+```
+
+### 6.4 Overbright: the CPU fold is gone (R1 closed)
+
+With `ac_fp_overbright.fcg` loaded, `ps3gl_shaders_init()` sets
+`ps3gl.overbright_in_shader`, and `ps3gl_rs_scale_rgb()` returns **1.0** so
+`ps3gl_vertices.c`/`ps3gl_draw.c` stop folding ×2 into the vertex colour. The
+multiply happens in the fragment program, in HDR, exactly like desktop GL.
+The old fold is still the fallback when the blob is missing, and the init log
+says which path is live:
+
+```
+[ps3gl] overbright: scale uniform in ac_fp_overbright; water programs: loaded
+```
+
+`glGetFloatv(GL_RGB_SCALE_ARB)`-visible state and the host test's
+"overbright folded into vertex color (0x808080ff)" check are unaffected: on the
+host null build there is no program data, so the fold path is exercised there.
+
+### 6.5 Fog: uniforms wired, program not (documented stub)
+
+`glFogf/glFogi/glFogfv` are stored and now uploaded *if* a program declares
+`fog_color`/`fog_params`. **No shipped program declares them**, because fog
+cannot be applied from a uniform alone: linear fog needs a per-fragment or
+per-vertex **fog factor**, and ps3gl's shared vertex program passes only
+`color`/`tc0`/`tc1`. The two ways to finish it (both in
+`docs/renderer-architecture.md` §6.4) are a VP permutation that writes the
+factor into a varying, or a CPU fog factor packed into `tc1.y` for the world
+passes — the RSX has no fog unit. This is a **visual** gap (no aerial
+perspective), not a correctness one, and it is counted as open item O3 in §9.
+
+### 6.6 Water gating
+
+`glGetString(GL_EXTENSIONS)` now appends `GL_ARB_fragment_program` **iff** the
+four water programs loaded (`ps3gl_shaders_water_ready()`). AC's
+`rendergl.cpp:127` turns `waterreflect`/`waterrefract` off when that extension is
+missing, so:
+
+* shaders present (normal PS3 build) → water on, using `ac_fp_interp_*`;
+* shaders absent (stub `ps3gl_shader_data.h`) → water off, and the log says
+  `no ARB_fragment_program (water stays off)`.
+
+`GL_EXT_stencil_two_side`/`GL_ATI_separate_stencil` stay **unadvertised**: the
+RSX has one stencil unit, so `shadow.cpp` keeps its two-pass `glCullFace` path.
+
+---
+
+## 7. Verification
+
+### 7.1 PS3 cross-build (green)
+
+```
+$ make -f build/Makefile.ps3client -j8 all
+...
+/opt/ps3dev/ppu/bin/ppu-g++ -mcpu=cell -mhard-float -Wl,-Map,build/out/ps3client/ac_client.elf.map     -Wl,--gc-sections -o build/out/ps3client/ac_client.elf <78 objects> \
+    -L/opt/ps3dev/portlibs/ppu/lib -lSDL2_image -lSDL2 -lpng -ljpeg -lvorbisfile \
+    -lvorbis -logg -lz -lm -lmbedtls -lmbedx509 -lmbedcrypto \
+    -L/opt/ps3dev/ppu/lib -lrsx -lgcm_sys -lsysutil -lio -lnet -laudio -lsysmodule \
+    -lsysfs -lrt -llv2 -lpthread -lm
+built build/out/ps3client/ac_client.elf
+built crypt data
+file built
+self written in memory
+
+-rw-r--r--  6,334,296  build/out/ps3client/ac_client.elf
+-rw-r--r--  1,679,600  build/out/ps3client/ac_client.self
+-rw-r--r--  6,336,728  build/out/ps3client/ac_client.fake.self
+```
+
+`make -f build/Makefile.ps3client check`:
+
+```
+== objdump -f
+build/out/ps3client/ac_client.elf:     file format elf64-powerpc
+architecture: powerpc:common64, flags 0x00000112:
+EXEC_P, HAS_SYMS, D_PAGED
+start address 0x0000000010000000
+
+== objdump -p (PT_LOAD / TLS / LV2 params)
+    LOAD off 0x0000000000000000 vaddr 0x0000000000010000 ... flags r-x
+    LOAD off 0x0000000000300000 vaddr 0x0000000000310000 ... flags rw-
+    LOAD off 0x0000000000340000 vaddr 0x0000000010000000 ... flags r--
+    LOAD off 0x00000000003b0000 vaddr 0x0000000010070000 ... flags rw-
+     TLS off 0x0000000000334f90 vaddr 0x0000000000344f90 ... memsz 0x780
+0x60000001 off 0x00000000002f7090 ... (LV2 process param)
+0x60000002 off 0x00000000002f70b0 ... (LV2 PRX param)
+private flags = 0x1: [abiv1]
+
+== objdump -h (required LV2 sections)
+  1 .text             00298a68
+  3 .sceStub.text     00006800
+  8 .rodata.sceFNID    00000678
+ 10 .lib.stub          00000134
+ 11 .sys_proc_param    00000020
+ 12 .sys_proc_prx_param 00000028
+ 17 .opd               0001f140
+
+== nm -u (must be empty)
+no undefined symbols
+
+== sha256
+5fa6b394ba6880c4d831408b30e0acadbafb373f342a1b81092f40ebbbf76f5d  build/out/ps3client/ac_client.elf
+f9cbb3513f3b61ba4b4794f0a7f2c67841aaa1f8ee8facdc487de6d926c499e9  build/out/ps3client/ac_client.self
+```
+
+The **`.elf` hash is stable**: touching `src/ps3gl/ps3gl_main.c` and relinking
+reproduced `5fa6b394…` byte for byte. The `.self` hash changes on every run —
+`make_self` injects fresh random padding/keys (same finding as
+`docs/build-ps3.md` §10), so CI must compare ELF hashes only.
+
+That is the `docs/build-ps3.md` §7.2 validity set: ELF64 PowerPC big-endian
+`EXEC`, entry `0x1000000`, `PT_TLS`, both LV2 program headers, `.sceStub.text` +
+`.lib.stub` + `.rodata.sceFNID` + `.sys_proc_param` + `.opd`, and **zero
+undefined symbols** — i.e. every `gl*`, `al*`, `enet_*`, `pthread_*` and newlib
+symbol resolved, including ps3gl's 114 GL entry points, which is the link-time
+proof that no renderer call is unanswerable.
+
+Two defects the link exposed, both in the *build* layer rather than the renderer
+(each is a one-line cause recorded here because they will bite the next wave):
+
+1. `ps3platform.cpp` compiled as C++ emitted
+   `_Z18pthread_mutex_lockPP16pthread_mutex_t_` — PSL1GHT's `<pthread.h>`
+   declares the mutex calls **outside** any `extern "C"` block, so C++ mangles
+   them while `libpthread.a` exports the C names. Fixed by including
+   `<pthread.h>` inside an `extern "C" { }` block *first* in
+   `build/ps3compat/acps3_platform_force.h` (the header guard then stops the
+   unwrapped inclusion).
+2. `enet/unix.c` referenced the raw `sendmsg`/`recvmsg`, which LV2 does not
+   export — `scripts/enet-ps3-compat/enet_host_backend.h` documents the ten
+   `-D` redirections ENet must be compiled with, and `ENET_REDIRECTS` in
+   `build/Makefile.ps3client` now carries exactly that list.
+
+Both were invisible until the object files were rebuilt: make only tracks
+prerequisites, not compiler flags, so the makefile now makes every object depend
+on itself (`$(ALL_OBJS): $(MAKEFILE_LIST) $(BUILD_DIR)/config-client.mk`).
+
+### 7.2 Host regression (green)
+
+```
+$ sh tools/tests/glshim_test.sh
+== compiling ps3gl (C, null build)
+   ps3gl_draw.c  ok   ps3gl_glapi.c  ok   ps3gl_list.c  ok   ps3gl_main.c  ok
+   ps3gl_matrices.c ok  ps3gl_shaders.c ok  ps3gl_states.c ok
+   ps3gl_textures.c ok  ps3gl_vertices.c ok
+== compiling the test (C++)
+== header/definition completeness
+   114 declared GL entry points, all defined      <- was 113; +glColor3ub
+== linking
+== running
+[ps3gl] vertex ring: 33554432 bytes (2 x 16777216)
+[ps3gl] shaders: 13 program slots, 9 texenv combos registered
+[ps3gl] init 1280x720 (no GCM context: null mode)
+[ps3gl] overbright: CPU fold (program missing); water programs: loaded
+[ps3gl] extensions: no ARB_fragment_program (water stays off)   <- null build
+...
+  ok    AC setuptmu(0,"T * P x 2") resolved to overbright2x
+  ok    overbright folded into vertex color (0x808080ff, want 0x808080ff)
+  ok    no texenv fallbacks in this frame
+  ...
+  program counts       : modulate=3 overbright2x=1
+
+68 checks, 0 failure(s)
+```
+
+Green before and after every ps3gl change in this wave; the null build keeps
+exercising the CPU-fold path, the console build the shader path.
+
+### 7.3 Shader blobs
+
+```
+$ scripts/wsl.sh build/ps3compat/shaders-build-check.sh
+OK: all fragment programs reproduce byte-identically      # see 6.1
+
+$ src/ps3gl/shaders/compile_shaders.sh                    # needs cgcomp + cgc + libCg
+...
+13 fragment programs compiled, 0 errors
+Done. 322 lines written to ../ps3gl_shader_data.h
+-rw-r--r--  224  ac_fp_overbright.fpo
+-rw-r--r--  240  ac_fp_mod_alpha4.fpo
+-rw-r--r--  416  ac_fp_interp_const.fpo
+-rw-r--r--  240  ac_fp_interp_const_t0.fpo
+-rw-r--r--  416  ac_fp_interp_refl.fpo
+-rw-r--r--  240  ac_fp_interp_refl_t0.fpo
+```
+
+`git diff --stat src/ps3gl/ps3gl_shader_data.h` → `+129 −2`: the two removed
+lines are the file's header comment, every pre-existing byte array is unchanged.
+
+### 7.4 What these checks do *not* prove
+
+Nothing above ran on a GPU. Specifically unverified:
+
+* that `rsxSetViewport`'s `scale`/`offset` arrays and the `rsxSetViewportClip`
+  `sel` argument are what the RSX wants (they are transcribed from
+  `halo-ps3-port/src/ps3_gpu.c:682` and `ps3gl-xash/ps3gl_states.c:498`);
+* that the six new fragment programs produce the intended colours (their
+  **encoding** is verified — same assembler, same path as the shipped blobs —
+  but the arithmetic is a derived transcription of AC's `setuptmu` strings);
+* anything about frame pacing, ring exhaustion or the flip fence in practice.
+
+---
+
+## 8. First-boot checklist (RPCS3 or hardware)
+
+RPCS3: copy `ac_client.self` somewhere, `rpcs3.exe --no-gui <path>`, then read
+`log/TTY.log` next to the emulator (`docs/build-ps3.md` §7.1). The client needs
+AC 1.3.0.2 data under the root from `src/ps3platform.h`
+(`/dev_hdd0/game/ACPS300001/USRDIR`, `/app_home` fallback): `config/`,
+`packages/`.
+
+Expect, in this order:
+
+| # | TTY line | Meaning / what to do if missing |
+|---|---|---|
+| 1 | `ACPS3: …` platform lines | platform layer came up (W2-B). No lines at all → the `.self` did not boot; check the ELF (§7.1), not the renderer. |
+| 2 | `[ps3video] rsxInit ret=0 ctx=0x… (cb 1024 KiB, io 8 MiB)` | `rsxInit` failed → `ret != 0`, nothing else will work. |
+| 3 | `[ps3video] display 1280x720 (720p)` | mode selection worked. If it says `480` on a 720p-capable TV, the availability probe is wrong. |
+| 4 | `[ps3video] videoConfigure(720p) ret=0 pitch=5120` | `ret != 0` → the mode was not accepted; the log continues with our own pitch, expect a garbled/black image. |
+| 5 | `[ps3video] RSX ready: 1280x720 pitch 5120, 2 display buffers, Z24S8` | buffers allocated (2 × 3.5 MB + 3.5 MB depth). A `FATAL` here is out of RSX memory. |
+| 6 | `[ps3gl] vertex ring: 33554432 bytes (2 x 16777216)` | 32 MB ring allocated. |
+| 7 | `[ps3gl] shaders: 13 program slots, 9 texenv combos registered` | the shader table is embedded (if this says the stub header, `PS3GL_SHADERS_AVAILABLE` is 0 and **nothing will draw**). |
+| 8 | `[ps3gl] overbright: scale uniform in ac_fp_overbright; water programs: loaded` | the two Wave-1 gaps are closed at run time. `CPU fold (program missing)` → blobs did not load. |
+| 9 | `[ps3gl] extensions: ARB_fragment_program advertised (water on)` | AC will now leave `waterreflect`/`waterrefract` at their config values. |
+| 10 | `[ps3gl] init 1280x720` | ps3gl state ready. |
+| 11 | `Renderer: ps3gl (RSX/GCM) (AC-PS3)` + `Driver: 1.5 ps3gl` | these come from `rendergl.cpp:gl_checkextensions()` — proof the proc-address shim and the extension string reached AC. |
+| 12 | `PS3 video: 720p 1280x720 (ps3gl on RSX/GCM)` | `setupscreen()`'s own line. |
+| 13 | first flip: no message, but the screen should show the AC loading screen | nothing on screen → §8.1. |
+| 14 | `[ps3gl] NOTE: unregistered texenv sig0=… sig1=…` (at most once) | a texenv combination ps3gl does not know: the log prints both signatures and the TMU enable bits. That line is the bug report. |
+| 15 | `[ps3gl] WARNING: vertex ring full, dropped N verts` | ring exhaustion (16 MB/segment); raise `PS3GL_VRING_SIZE` before anything else. |
+| 16 | `[ps3video] flip fence timed out, force-syncing` | the flip callback never fired: VSYNC/display problem, expect stutter. |
+| 17 | `[ps3gl] WARNING: wait-idle fence timed out` | the RSX stopped consuming the FIFO — first suspect an invalid draw/state. |
+
+### 8.1 "Black screen but the log is complete"
+
+In order of likelihood, from the checks this port can make without a GPU:
+
+1. **No shaders**: line 7 says the *stub* header loaded → every draw is
+   invisible by design. Fix: rebuild `ps3gl_shader_data.h` (§6.1).
+2. **No draws**: an AC HUD counter (`maxfps`, or the console's `showstats`)
+   that shows 0 batches. Add a temporary `ps3gl_stats()` print to
+   `gl_drawframe` if needed — `batches`, `verts`, `vring_bytes` localise it to
+   "no geometry produced" vs "geometry produced, nothing visible".
+3. **Wrong surface**: line 4 said `videoConfigure… ret!=0`. The scanout then
+   reads a pitch we invented.
+4. **Depth test inverted / Z24S8 layout**: everything culled. Try
+   `glDisable(GL_DEPTH_TEST)` in `gl_init` as a probe.
+5. **Vertex attribute order**: the four `rsxBindVertexArrayAttrib` calls
+   (`ps3gl_draw.c:38-52`) — a wrong `elems`/`dtype` pair shows as a sheared or
+   zero-area mesh, which is distinguishable from a black screen.
+
+---
+
+## 9. Risks and remaining work
+
+| # | Risk | Impact | Mitigation / next step |
+|---|---|---|---|
+| R1 | **Nothing has run.** All PS3-side code is compile- and inspection-verified only | first boot may fail anywhere in the chain | §8 checklist; the log lines were placed to bracket every stage |
+| R2 | **`ps3video` mode/`videoConfigure` assumptions** (720p first, `vconfig.pitch` accepted) | black screen on some TVs | log lines 3-5; `ps3video_mode_name()` shows what was picked; forcing `VIDEO_RESOLUTION_480` is a one-line change |
+| R3 | **Six new FPs are unvalidated on hardware** (encoding verified, arithmetic derived) | wrong water/explosion colours | all six are per-slot replaceable; setting `waterreflect 0`/`waterrefract 0` removes the water pair from the frame entirely |
+| R4 | **Fog not applied** (uniforms wired, no program consumes them) | no aerial perspective | needs a VP fog varying or a CPU fog factor in `tc1.y`; §6.5 |
+| R5 | **Water texture matrix is CPU-side** (`ps3gl_vertices.c:apply_texmat`) | warping on large water polys | `watersubdiv` already subdivides; proper fix is a `q` attribute + new VP |
+| R6 | **Indexed draws expanded on the PPE** (`ps3gl_draw.c`) | model bandwidth | Wave 4: `rsxDrawIndexArray` path |
+| R7 | **Deep stencil/shadow paths unexercised** | shadow volumes may leak | single-face path only; two-sided extension intentionally unadvertised |
+| R8 | **`build/out` is shared with W2-B's server build** | a `make clean` there deleted a finished client ELF once | client now writes `build/out/ps3client/`; §5.1 |
+| R9 | Two platform-layer symbols are shimmed by `-D` rather than fixed in `src/ps3platform.cpp` (§5.3) | fragile if that file changes | delete the `-D` once `ps3platform.cpp` includes `<lv2/sysfs.h>`/uses `sysProcessExit` |
+| R10 | `PS3GL_MAX_PROGRAMS` 16 slots × 5 const pointers | state size ~2 KB, irrelevant | — |
+
+### Open items handed back
+
+| # | Item | Owner |
+|---|---|---|
+| O1 | `src/ps3platform.cpp` calls `sys_process_exit()` (not a PSL1GHT symbol) and `sysFsGetFreeSize()` without `<lv2/sysfs.h>` — currently bridged by `-D`/`-include` in `build/config-client.mk` | W2-B |
+| O2 | `ps3platform.h`'s `#define lstat(p,s) acps3_lstat(p,s)` makes `acps3_lstat`'s own `lstat()` call (its `#else` branch) recurse into itself — a stack overflow if anything calls it on PS3 | W2-B |
+| O3 | Fog program (§6.5) | wave 3/4 |
+| O4 | First frame on RPCS3/hardware (§8) | wave 3 (W2-C harness or a human) |
+| O5 | Input: `main.cpp` still drives SDL2 events/keyboard for the host; the PS3 pad/kb path is W2-E's module, to be wired in wave 3 | W2-E |
+| O6 | `ACWP`/`glGenerateMipmap`-style shortcuts: AC never calls them, but `texture.cpp`'s `GL_TEXTURE_MAX_ANISOTROPY_EXT` probe relies on ps3gl *not* advertising the extension — keep it that way until the RSX filter path is revisited | future |

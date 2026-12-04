@@ -1,0 +1,139 @@
+# build/Makefile.ps3client - PS3 client build (AssaultCube 1.3.0.2 -> CFW/HEN)
+#
+#   # from Git Bash on this machine, inside the ps3dev WSL distro:
+#   scripts/wsl.sh -c 'cd /mnt/c/.../ac-ps3 && . scripts/ps3dev-env.sh && \
+#                     make -f build/Makefile.ps3client -j8'
+#
+#   make -f build/Makefile.ps3client            # ac_client.elf + ac_client.self
+#   make -f build/Makefile.ps3client elf        # just the ELF (fast iteration)
+#   make -f build/Makefile.ps3client check      # objdump/nm sanity on the ELF
+#   make -f build/Makefile.ps3client clean
+#
+# Output: build/out/ps3/ac_client.elf  -> signed to ac_client.self (make_self)
+# and ac_client.fake.self (fself).  Drop them on the console as EBOOT.BIN or
+# boot them with RPCS3 -- see docs/renderer-integration.md.
+#
+# Notes
+#  * No PSL1GHT ppu_rules: this makefile states every flag explicitly so the
+#    build is auditable from one file (the rules' recursive-make structure
+#    hides the include order, which is the one thing ps3gl *requires*).
+#  * The include order in config-client.mk is load-bearing: src/ps3gl/include
+#    must shadow <SDL_opengl.h> and <GL/glext.h>.
+#  * Everything is expected to be run from Linux (WSL) -- shell recipes assume
+#    a POSIX sh.
+
+include $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))/config-client.mk
+
+# ppu-gcc's spec file resolves its library/include search paths from the
+# PSL1GHT environment variable at *link* time ("fatal error: environment
+# variable 'PSL1GHT' not defined"), so the value config-client.mk computed is
+# exported to every recipe instead of relying on the caller's shell.
+export PSL1GHT
+export PS3DEV
+
+.PHONY: all elf self check clean dirs
+
+all: self
+
+# ---------------------------------------------------------------------------
+# objects
+# ---------------------------------------------------------------------------
+$(OBJ_DIR)/client_%.o: $(SRC_DIR)/%.cpp
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+
+$(OBJ_DIR)/bot_%.o: $(SRC_DIR)/bot/%.cpp
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+
+$(OBJ_DIR)/ps3gl_%.o: $(SRC_DIR)/ps3gl/%.c
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+
+$(OBJ_DIR)/ps3video_%.o: $(SRC_DIR)/%.c
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+
+$(OBJ_DIR)/ps3audio_%.o: $(SRC_DIR)/ps3audio/%.c
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+
+# The platform layer needs a PSL1GHT prototype its source does not include yet
+# (build/ps3compat/acps3_platform_force.h explains which and why).
+$(OBJ_DIR)/plat_%.o: $(SRC_DIR)/%.cpp
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) \
+		-include $(BUILD_DIR)/ps3compat/acps3_platform_force.h -c -o $@ $<
+
+# ENet needs the PSL1GHT socket overlay (scripts/enet-ps3-compat: net/socket.h,
+# arpa/inet.h with bswap-based htons, ioctl(FIONBIO) -> SO_NBIO) ahead of its
+# own headers.  Same flags scripts/30-build-enet-ps3.sh proved.
+# ENet's LV2 redirects: exactly the list scripts/enet-ps3-compat/enet_host_backend.h
+# documents (sin_len must be set, libnet.a exports no sendmsg/recvmsg, close() is
+# netClose, net_errno is translated to errno).  Without them unix.c references
+# the missing sendmsg/recvmsg and every bind() reaches LV2 with sin_len == 0.
+ENET_REDIRECTS := -Dbind=enet_ps3_bind -Dconnect=enet_ps3_connect \
+                  -Daccept=enet_ps3_accept -Dsendto=enet_ps3_sendto \
+                  -Drecvfrom=enet_ps3_recvfrom -Dsendmsg=enet_ps3_sendmsg \
+                  -Drecvmsg=enet_ps3_recvmsg -Dgetsockname=enet_ps3_getsockname \
+                  -Dgetpeername=enet_ps3_getpeername -Dclose=enet_ps3_socketclose
+
+$(OBJ_DIR)/enet_%.o: $(ENET_DIR)/%.c
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(ENET_REDIRECTS) -I$(ENET_COMPAT) -I$(ENET_DIR)/include \
+		-I$(PSL1GHT_INC) -I$(PORTLIBS_INC) -c -o $@ $<
+
+$(ENET_LIB): $(ENET_OBJS)
+	@mkdir -p $(OUT_DIR)
+	$(PPU_AR) rcs $@ $(ENET_OBJS)
+	@echo "built $(ENET_LIB)"
+
+# ENet's LV2 UDP back end (scripts/enet-ps3-compat/enet_host_backend.c): provides
+# enet_ps3_bind/connect/sendmsg/recvmsg/socketclose and ioctl(FIONBIO).  It is
+# ENet's peer, so it is compiled with the same overlay include path.
+$(ENET_BACKEND_OBJ): $(ENET_BACKEND_SRC)
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) -I$(ENET_COMPAT) \
+		-I$(ENET_DIR)/include -I$(PSL1GHT_INC) -I$(PORTLIBS_INC) -c -o $@ $<
+
+# ---------------------------------------------------------------------------
+# link
+# ---------------------------------------------------------------------------
+# A flag change in either makefile must rebuild every object: otherwise a stale
+# .o quietly keeps the old defines (this bit during the wave-2 ENet redirects).
+$(ALL_OBJS) $(ENET_LIB): $(MAKEFILE_LIST) $(BUILD_DIR)/config-client.mk
+
+$(CLIENT_ELF): $(ALL_OBJS) $(ENET_LIB)
+	@mkdir -p $(OUT_DIR)
+	$(PPU_GXX) $(LDFLAGS) -o $@ $(ALL_OBJS) $(CLIENT_LIBS)
+	@echo "built $(CLIENT_ELF)"
+
+elf: $(CLIENT_ELF)
+
+# make_self signs for CFW/HEN (CEX); fself needs no keys at all.  Both are
+# produced because some file managers only accept the fake-signed one.
+self: $(CLIENT_ELF)
+	$(MAKE_SELF) $(CLIENT_ELF) $(CLIENT_SELF)
+	$(FSELF)     $(CLIENT_ELF) $(OUT_DIR)/ac_client.fake.self
+	@ls -l $(CLIENT_ELF) $(CLIENT_SELF) $(OUT_DIR)/ac_client.fake.self
+
+# ---------------------------------------------------------------------------
+# verification (docs/build-ps3.md §7.2): a valid LV2 PPU binary has
+# .sceStub.text / .lib.stub / .sys_proc_param / .opd, the 0x60000001 and
+# 0x60000002 program headers, big-endian PowerPC64 EXEC, and no undefined
+# symbols.
+# ---------------------------------------------------------------------------
+check: $(CLIENT_ELF)
+	@echo "== objdump -f"
+	$(PPU_OBJDUMP) -f $(CLIENT_ELF)
+	@echo "== objdump -p (PT_LOAD / TLS / LV2 params)"
+	$(PPU_OBJDUMP) -p $(CLIENT_ELF) | sed -n '1,24p'
+	@echo "== objdump -h (required LV2 sections)"
+	$(PPU_OBJDUMP) -h $(CLIENT_ELF) | grep -E "sceStub|lib.stub|sceFNID|sys_proc|opd|\.text"
+	@echo "== nm -u (must be empty)"
+	@$(PPU_NM) -u $(CLIENT_ELF) | (! grep .) && echo "no undefined symbols"
+	@echo "== sha256"
+	@sha256sum $(CLIENT_ELF) $(CLIENT_SELF) 2>/dev/null || sha256sum $(CLIENT_ELF)
+
+clean:
+	rm -rf $(OUT_DIR)

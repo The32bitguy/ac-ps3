@@ -9,6 +9,20 @@
 #include <dirent.h>
 #endif
 
+// access() and remove() cannot be renamed by the path-wrapping macros in ps3platform.h, because
+// the engine has members with exactly those names (hashtable::access() in tools.h, vector::remove())
+// and a 2-argument function-like macro would turn "ht.access(l)" / "v.remove(i)" into errors.
+// The call sites below therefore go through these two aliases: on the host they are the plain libc
+// calls (byte-identical behaviour), on the PS3 they route through the platform layer, which maps the
+// engine's relative paths into the install directory (see docs/server-port.md).
+#ifdef PS3
+    #define acstream_access(p, m) acps3_access((p), (m))
+    #define acstream_remove(p)    acps3_remove((p))
+#else
+    #define acstream_access(p, m) access((p), (m))
+    #define acstream_remove(p)    remove((p))
+#endif
+
 string homedir = "";
 vector<char *> packagedirs;
 
@@ -114,7 +128,7 @@ bool fileexists(const char *path, const char *mode)
 #ifdef WIN32
     if(GetFileAttributes(path) == INVALID_FILE_ATTRIBUTES) exists = false;
 #else
-    if(access(path, R_OK | (mode[0]=='w' || mode[0]=='a' ? W_OK : 0)) == -1) exists = false;
+    if(acstream_access(path, R_OK | (mode[0]=='w' || mode[0]=='a' ? W_OK : 0)) == -1) exists = false;
 #endif
     return exists;
 }
@@ -484,14 +498,14 @@ void listdirsrecursive(const char *dir, vector<char *> &subdirs, int level)
 
 bool delfile(const char *path)
 {
-    return strncmp(path, "zip://", 6) ? !remove(path) : false;
+    return strncmp(path, "zip://", 6) ? !acstream_remove(path) : false;
 }
 
 void backup(char *name, char *backupname)
 {
     string backupfile;
     copystring(backupfile, findfile(backupname, "wb"));
-    remove(backupfile);
+    acstream_remove(backupfile);
     rename(findfile(name, "wb"), backupfile);
 }
 
@@ -553,7 +567,9 @@ bool stream::getline(char *str, int len)
 }
 
 #ifndef WIN32
+#ifndef PS3
 #include <sys/statvfs.h>
+#endif
 const int64_t MINFSSIZE = 50000000;         // 50MB
 #endif
 
@@ -569,6 +585,20 @@ struct filestream : stream
         if(file) return false;
         file = fopen(name, mode);
 #ifndef WIN32
+#ifdef PS3
+        // no <sys/statvfs.h> in newlib on PSL1GHT: the platform layer asks lv2
+        // (sysFsGetFreeSize) instead.  -1 means "cannot tell", which must not
+        // block the write: a full disk still fails on the write itself.
+        if(file && strchr(mode,'w'))
+        {
+            int64_t avail = acps3_free_bytes(name);
+            if(avail >= 0 && avail < MINFSSIZE)
+            {
+                close();
+                return false;
+            }
+        }
+#else
         struct statvfs buf;
         if(file && strchr(mode,'w'))
         {
@@ -579,6 +609,7 @@ struct filestream : stream
                 return false;
             }
         }
+#endif
 #endif
         return file!=NULL;
     }
@@ -1128,7 +1159,7 @@ void filerotate(const char *basename, const char *ext, int keepold, const char *
         formatstring(fname1 + mid)(keepold ? oldformat : "", keepold);
         concatformatstring(fname1 + mid, ".%s", ext);
         if(fname2[0]) rename(fname1, fname2);
-        else remove(fname1);
+        else acstream_remove(fname1);
         copystring(fname2, fname1);
     }
 }
