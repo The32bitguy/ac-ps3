@@ -206,17 +206,19 @@ Both PKGs verified against the known-good `ioquake3_ps3.pkg`: same header
 layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 253 914 bytes, 11 entries
-sha256  db9b5e1b5eb3381bd230c2782d7510bb728a5a8a8d1cce05a3b60cb2d3a8e87c
+ac-ps3-1.0.0-engine-only.zip   2 928 736 bytes, 11 entries
+sha256  453de462f608c11f41b24a99935c6ef3baf5babc4bcb625c2c6be7e886847025
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-pkgs    ACPS30001.pkg 1 737 264 B  sha256 173a860cd3596232031b50c25203815734be5d2f07f6cb05580b65c877d6c9d3
+pkgs    ACPS30001.pkg 6 429 552 B  sha256 704da9625bf3700a11a4321a3a06b112e68e335d058f9e170799c65094eac417
         ACPS30002.pkg   538 112 B  sha256 9006f65b31b08aafe988458ddd82668171d4b88731ad8279ca2d4233c414da55
+        EBOOTs are fself fake-signed (keyrev 0x8000) - on HEN a retail-signed
+        SELF without a RAP shows as 'Corrupted Data'; ACPS3_SIGNING=retail opts out
         raw `pkg` output (NO package_finalize), like the hardware-verified
         ioquake3 PKGs: Type=0x00000001, EBOOT entry = NPDRM SELF, content-id
         suffix ...0000, debug-encrypted data area, PS3_SYSTEM_VER 01.8000
         (04.9300 made the XMB show 'Corrupted Data' on HEN < 4.93)
-inputs  client ac_client.self 1 721 280 B (retail-signed) sha256 4448debd…
-        server ac_server.self   522 128 B (retail-signed) sha256 135c1137…
+inputs  client EBOOT = ac_client.fake.self 6 413 568 B (fself) sha256 f01942a4…
+        server EBOOT = ac_server.self     522 128 B (fself) sha256 135c1137…
 ```
 
 The client binary carries an early boot trace: every boot appends milestones

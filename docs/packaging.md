@@ -1011,7 +1011,17 @@ XMB. Root causes found by diffing against the known-good
    were compared field-by-field and are structurally identical (same magic,
    key revision/type, ECDSA sig shape, embedded ELF header).
 
-4. **Boot trace for hardware debugging.** The client now appends milestones
+4. **EBOOT signing: fake (fself), not retail.** Still "Corrupted Data" after
+   the SFO fix. The hardware-verified oa EBOOT is old-fself (keyrev 0x0001,
+   invalid sig), while our shipped client EBOOT was retail-signed with the
+   real keys (valid sig, keyrev 0x0001) — on HEN the console treats a
+   retail-signed SELF as licensed NPDRM content and, finding no RAP, marks
+   the entry "Corrupted Data" and refuses the EBOOT. The packager now ships
+   `ac_client.fake.self` (fself, keyrev 0x8000) as the client EBOOT; the
+   server SELF was already fself-signed by build/Makefile.ps3.
+   `ACPS3_SIGNING=retail` opts back into the make_self-signed binary.
+
+5. **Boot trace for hardware debugging.** The client now appends milestones
    to `/dev_hdd0/acps3-boot.log` via `sysFs` (`acps3_bootlog()`,
    src/ps3platform.cpp — constructor fires pre-main), because a hardware boot
    that soft-launches back to the XMB otherwise leaves no trace. RPCS3
@@ -1027,9 +1037,9 @@ ioquake3's over `0x00..0xC0` except item count (5 vs 4: we also ship
 `PIC1.PNG`), sizes, the content-id string and the digest/signature region.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 253 914 bytes, 11 entries
-sha256  db9b5e1b5eb3381bd230c2782d7510bb728a5a8a8d1cce05a3b60cb2d3a8e87c
-ACPS30001.pkg 1 737 264 B  sha256 173a860cd3596232031b50c25203815734be5d2f07f6cb05580b65c877d6c9d3
+ac-ps3-1.0.0-engine-only.zip   2 928 736 bytes, 11 entries
+sha256  453de462f608c11f41b24a99935c6ef3baf5babc4bcb625c2c6be7e886847025
+ACPS30001.pkg 6 429 552 B  sha256 704da9625bf3700a11a4321a3a06b112e68e335d058f9e170799c65094eac417
 ACPS30002.pkg   538 112 B  sha256 9006f65b31b08aafe988458ddd82668171d4b88731ad8279ca2d4233c414da55
 ```
 
