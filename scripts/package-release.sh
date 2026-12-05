@@ -691,6 +691,18 @@ fin_tool() {
 for title in ACPS30001 ACPS30002; do
   cid="UP0001-${title}_00-$(printf '%016d' 1)"
   if pkg_tool "--contentid=$cid" "$REL_DIR/$title" "$OUT_DIR/${title}.pkg"; then
+    # pkg v0.6 writes Type=0x80000001 at offset 4, which the XMB rejects as
+    # "Corrupted data"; installable homebrew PKGs use Type=0x00000001
+    # (verified against ioquake3_ps3.pkg). Fix the 4 bytes in place.
+    "$PYTHON" - "$OUT_DIR/${title}.pkg" <<'PYEOF2' || true
+import sys
+p = sys.argv[1]
+d = bytearray(open(p, "rb").read())
+if d[0:4] == bytes([0x7f]) + b"PKG" and d[4:8] == bytes([0x80, 0, 0, 1]):
+    d[4:8] = bytes([0, 0, 0, 1])
+    open(p, "wb").write(bytes(d))
+    print("   %s: pkg Type 0x80000001 -> 0x00000001" % p.rsplit("/", 1)[-1])
+PYEOF2
     # package_finalize runs on the Windows-hosted copy: copy back via wsl path if needed
     if fin_tool "$OUT_DIR/${title}.pkg" 2>/dev/null || "$ROOT/scripts/wsl.sh" -c "package_finalize /mnt/c/${OUT_DIR#/c/}/${title}.pkg" 2>/dev/null; then
       say "   $title.pkg  ($(wc -c < "$OUT_DIR/${title}.pkg" | tr -d ' ') bytes, content id $cid)"
