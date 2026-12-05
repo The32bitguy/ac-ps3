@@ -54,17 +54,20 @@ cd "$ROOT"
 
 # --- options ---------------------------------------------------------------
 VERSION="1.0.0"
-# HEN boots fake-signed (fself) EBOOTs only; a retail-signed SELF without a
-# RAP/license shows as "Corrupted Data" in the XMB (verified against the
-# hardware-working ioquake3 PKG, whose EBOOT is fself-signed).  On CFW both
-# work.  ACPS3_SIGNING=retail ships the make_self-signed .self instead.
-# The server SELF is fself-signed by build/Makefile.ps3 either way.
-if [ "${ACPS3_SIGNING:-fake}" = "retail" ]; then
-  CLIENT_SELF="build/out/ps3client/ac_client.self"
-else
-  CLIENT_SELF="build/out/ps3client/ac_client.fake.self"
-fi
-SERVER_SELF="build/out/ps3/ac_server.self"
+# The PKG's EBOOT must be a real NPDRM SELF (self type 8 + content-id block
+# matching the PKG content id), or the installer/XMB shows "Corrupted Data"
+# and the boot path rejects it (verified against the hardware-working
+# ioquake3 pkg: its EBOOT has self type 8; ours had 4 = plain app).
+# ACPS3_SIGNING=fake ships the fself build instead (multiMan direct boot),
+# ACPS3_SIGNING=retail the make_self CEX sign.
+case "${ACPS3_SIGNING:-npdrm}" in
+  npdrm)  CLIENT_SELF="build/out/ps3client/ac_client.npdrm.self"
+          SERVER_SELF="build/out/ps3/ac_server.npdrm.self" ;;
+  retail) CLIENT_SELF="build/out/ps3client/ac_client.self"
+          SERVER_SELF="build/out/ps3/ac_server.self" ;;
+  *)      CLIENT_SELF="build/out/ps3client/ac_client.fake.self"
+          SERVER_SELF="build/out/ps3/ac_server.self" ;;
+esac
 OUT_DIR="build/out/release"
 DRY_RUN=0
 CHECK_ONLY=""

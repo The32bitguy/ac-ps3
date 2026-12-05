@@ -36,6 +36,7 @@ PPU_AR   := $(PPU_BIN)/ppu-ar
 PPU_NM   := $(PPU_BIN)/ppu-nm
 PPU_OBJDUMP := $(PPU_BIN)/ppu-objdump
 MAKE_SELF   ?= $(PS3DEV)/bin/make_self
+MAKE_SELF_NPDRM ?= $(PS3DEV)/bin/make_self_npdrm
 FSELF       ?= $(PS3DEV)/bin/fself
 # sprxlinker: fills .lib.stub num_func so the loader resolves our imports
 # (W4-A; see the `self` recipe in build/Makefile.ps3client and
@@ -100,6 +101,10 @@ ENET_LIB := $(OUT_DIR)/libenet.a
 
 CLIENT_ELF  := $(OUT_DIR)/ac_client.elf
 CLIENT_SELF := $(OUT_DIR)/ac_client.self
+# NPDRM-signed SELF (self type 8 + content-id block) -- what an installed
+# /dev_hdd0/game/<TITLE_ID> entry must be, or the XMB shows "Corrupted Data".
+CLIENT_NPDRM_SELF := $(OUT_DIR)/ac_client.npdrm.self
+CLIENT_CONTENT_ID := UP0001-ACPS30001_00-0000000000000000
 # sprxlinked copy of the ELF: what actually gets signed (see the `self` rule)
 CLIENT_SPRX_ELF := $(OUT_DIR)/ac_client.sprx.elf
 CLIENT_MAP  := $(OUT_DIR)/ac_client.elf.map

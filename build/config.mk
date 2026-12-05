@@ -67,6 +67,7 @@ PS3_PPU_AR   := $(PPU_PREFIX)ar
 PS3_PPU_NM   := $(PPU_PREFIX)nm
 PS3_PPU_OBJDUMP := $(PPU_PREFIX)objdump
 PS3_FSELF    ?= $(PS3DEV)/bin/fself
+PS3_MAKE_SELF_NPDRM ?= $(PS3DEV)/bin/make_self_npdrm
 # sprxlinker: fills .lib.stub num_func so the loader resolves our imports
 # (W4-A; see the ELF -> SELF block in build/Makefile.ps3 and
 # docs/rpcs3-testing.md §3.6).  Shipping a SELF that skipped it crashes in the
@@ -80,6 +81,9 @@ PS3_OBJ_DIR  := $(PS3_OUT_DIR)/obj
 PS3_LIB_DIR  := $(PS3_OUT_DIR)/lib
 PS3_ELF      := $(PS3_OUT_DIR)/ac_server.elf
 PS3_SELF     := $(PS3_OUT_DIR)/ac_server.self
+# NPDRM-signed SELF (self type 8 + content-id block) for the PKG EBOOT
+PS3_NPDRM_SELF := $(PS3_OUT_DIR)/ac_server.npdrm.self
+PS3_CONTENT_ID := UP0001-ACPS30002_00-0000000000000000
 # sprxlinked copy of the ELF: what actually gets signed (see Makefile.ps3)
 PS3_SPRX_ELF := $(PS3_OUT_DIR)/ac_server.sprx.elf
 PS3_ENET_LIB := $(PS3_LIB_DIR)/libenet.a

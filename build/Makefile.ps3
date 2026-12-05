@@ -166,7 +166,7 @@ PS3_LIBS    := $(PS3_LIBDIRS) \
                $(PS3_ENET_LIB) \
                -lz \
                -lpthread \
-               -lnetctl -lnet -lsysutil -lsysmodule -lio -llv2 -lrt -lm
+               -lnetctl -lnet -lsysutil -lsysmodule -lio -llv2 -lsysfs -lrt -lm
 
 # ---------------------------------------------------------------------------
 # objects
@@ -277,7 +277,9 @@ $(PS3_SPRX_ELF): $(PS3_ELF)
 
 $(PS3_SELF): $(PS3_SPRX_ELF)
 	$(FSELF) $(PS3_SPRX_ELF) $(PS3_SELF)
-	@echo "built $@"
+	$(PS3_MAKE_SELF_NPDRM) $(PS3_SPRX_ELF) $(PS3_OUT_DIR)/EBOOT.BIN $(PS3_CONTENT_ID)
+	mv -f $(PS3_OUT_DIR)/EBOOT.BIN $(PS3_NPDRM_SELF)
+	@echo "built $@ and $(PS3_NPDRM_SELF)"
 
 # ---------------------------------------------------------------------------
 # staging directory for the .self plus the user's own 1.3.0.2 media

@@ -1011,15 +1011,21 @@ XMB. Root causes found by diffing against the known-good
    were compared field-by-field and are structurally identical (same magic,
    key revision/type, ECDSA sig shape, embedded ELF header).
 
-4. **EBOOT signing: fake (fself), not retail.** Still "Corrupted Data" after
-   the SFO fix. The hardware-verified oa EBOOT is old-fself (keyrev 0x0001,
-   invalid sig), while our shipped client EBOOT was retail-signed with the
-   real keys (valid sig, keyrev 0x0001) — on HEN the console treats a
-   retail-signed SELF as licensed NPDRM content and, finding no RAP, marks
-   the entry "Corrupted Data" and refuses the EBOOT. The packager now ships
-   `ac_client.fake.self` (fself, keyrev 0x8000) as the client EBOOT; the
-   server SELF was already fself-signed by build/Makefile.ps3.
-   `ACPS3_SIGNING=retail` opts back into the make_self-signed binary.
+4. **The EBOOTs were not NPDRM SELFs — the actual root cause.** Decrypting
+   both of our PKGs and reading the SELF headers showed self type **4**
+   (plain application) at offset 0x7c and no NPDRM/content-id block, while
+   the hardware-working ioquake3 EBOOT has self type **8** (NPDRM) with its
+   content id at 0x430. The PKG item table marks `USRDIR/EBOOT.BIN` as
+   NPDRM SELF, so the installer/XMB expects an NPDRM SELF carrying
+   `UP0001-ACPS3000x_00-0000000000000000` — a plain SELF fails that check:
+   "Corrupted Data" in the XMB and boot refusal (soft-launch). Fix: both
+   Makefiles now also run `make_self_npdrm <sprx.elf> EBOOT.BIN
+   <content-id>` (PSL1GHT tool) producing `*.npdrm.self`, and the packager
+   ships those as the EBOOTs (`ACPS3_SIGNING=fake|retail` for the other
+   variants). Verified: self type 8, content id at 0x430 matching the PKG
+   content id, keyrev 0x0001 — same shape as the working ioquake3 EBOOT;
+   RPCS3 boots the NPDRM client to `init: mainloop`, no faults.
+   (build/Makefile.ps3 also gained `-lsysfs` for the boot log's sysFs calls.)
 
 5. **Boot trace for hardware debugging.** The client now appends milestones
    to `/dev_hdd0/acps3-boot.log` via `sysFs` (`acps3_bootlog()`,
@@ -1037,10 +1043,10 @@ ioquake3's over `0x00..0xC0` except item count (5 vs 4: we also ship
 `PIC1.PNG`), sizes, the content-id string and the digest/signature region.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 928 736 bytes, 11 entries
-sha256  453de462f608c11f41b24a99935c6ef3baf5babc4bcb625c2c6be7e886847025
-ACPS30001.pkg 6 429 552 B  sha256 704da9625bf3700a11a4321a3a06b112e68e335d058f9e170799c65094eac417
-ACPS30002.pkg   538 112 B  sha256 9006f65b31b08aafe988458ddd82668171d4b88731ad8279ca2d4233c414da55
+ac-ps3-1.0.0-engine-only.zip   2 254 716 bytes, 11 entries
+sha256  6d649d620fd36520bea27b4e7e30fa8a9b8afd49ff21245817be6af0e45f8282
+ACPS30001.pkg 1 737 344 B  sha256 a9b4dc542dad9ed89d1cd0d13be7033e1c0c39035b3c24c18b54b69beae7b983
+ACPS30002.pkg   538 208 B  sha256 467599060431613700cd20d014ce8cd042b1d8e15f13ccfde327f0efb7eb751c
 ```
 
 Not verified: actual install/boot on CFW/HEN hardware (no console in the
