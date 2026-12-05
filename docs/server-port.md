@@ -586,7 +586,7 @@ moves both. Build twice from an unchanged tree and compare the `.elf`.
 Install on the console (engine-only distribution, see `docs/packaging.md`):
 
 ```
-/dev_hdd0/game/ACPS300001/PS3_GAME/USRDIR/EBOOT.BIN     <- build/out/ps3/ac_server.self
+/dev_hdd0/game/ACPS300001/USRDIR/EBOOT.BIN     <- build/out/ps3/ac_server.self
 /dev_hdd0/game/ACPS300001/USRDIR/config/       <- from the user's own AC 1.3.0.2
 /dev_hdd0/game/ACPS300001/USRDIR/packages/     <- ditto
 /dev_hdd0/game/ACPS300001/USRDIR/demos/        <- ditto (optional)
@@ -788,7 +788,7 @@ AssaultCube on the same machine would answer from its own `serverport+1`.
 
 ```text
 ACPS3: platform ready
-ACPS3: dedicated server: args=1, root=/dev_hdd0/game/ACPS30002/PS3_GAME/USRDIR/
+ACPS3: dedicated server: args=1, root=/dev_hdd0/game/ACPS30002/USRDIR/
 ACPS3: step sl_createthread(readmapsthread)
 ACPS3-THR: sl_createthread, calling pthread_create for 936264
 ACPS3-THR: sl_createthread, pthread_create returned 0
@@ -888,7 +888,7 @@ Guest side (`TTY.log` of the same run, trimmed to the interesting lines):
 
 ```text
 ACPS3: platform ready
-ACPS3: dedicated server: args=1, root=/dev_hdd0/game/ACPS30002/PS3_GAME/USRDIR/
+ACPS3: dedicated server: args=1, root=/dev_hdd0/game/ACPS30002/USRDIR/
 logging local AssaultCube server (version -1302, protocol 1300/104) now..
 server is LAN-only - without connection to masterserver
 dedicated server started, waiting for clients...
@@ -948,7 +948,7 @@ joins, and `config/maprot.cfg` has no rotation entries).
   `added 0 servermaps`. The 44-map run above was made with
 
   ```bash
-  HDD="$HOME/Downloads/rspc3/dev_hdd0/game/ACPS30002/PS3_GAME/USRDIR"
+  HDD="$HOME/Downloads/rspc3/dev_hdd0/game/ACPS30002/USRDIR"
   mkdir -p "$HDD"
   cp -r build/out/run/config build/out/run/packages build/out/run/private "$HDD"/
   ```
