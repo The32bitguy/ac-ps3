@@ -150,6 +150,23 @@ Pre-existing upstream (fix where cheap, wave 4 W4-C; else documented risk):
 | W5-C audio on RPCS3 (high) | src/ps3audio/**, src/ps3platform.*, docs/audio-port.md, build-ps3-logs/** | Load cellSysmodule audio, open cellAudio port, verify tone/menu music on RPCS3 client boot (TTY evidence); fix issues; latency defaults |
 | W5-D netplay harness (high) | scripts/netplay-*.sh, docs/netplay.md, tools/tests/netplay_probe.py, build-ps3-logs/** | Host↔host protocol-1300 test now (LAN mode, -Y key); script to point an RPCS3 client at a host server and vice versa; bots/demo smoke on host server; evidence |
 
+## Wave-5 results (committed as 22a051d)
+
+- **W5-A — M1 CLOSED**: RPCS3-booted `ac_server.self` answers a host UDP probe with a valid protocol-1300 pong in 2 s, `serverslice alive` for the whole run, 44 maps loaded, 0 access violations. Root causes: ENet's C code saw AC's tagged socket handles (`0x4000001a` → fd_set +128 MB OOB, fixed with `-Dsocket=acps3_enet_socket -Dselect=acps3_enet_select`) and lv2 `sys_net_select` write-back overflow (bounced through full-size buffer). Host server parity byte-identical reply.
+- **W5-B**: texture/data path routing fixed (`ps3_rwfromfile` via acps3_resolve_path); client on RPCS3 loads textures + map (`ac_desert`), reaches mainloop. **M2 blocked by R12**: RSX FIFO desync (`Verification failed (object: 0x0)`, `call 0x0000000`) on the first in-world frame — ps3gl emits a bad command stream for real geometry (wave-1 triangle was fine). Also R11: `genshadow()` `glReadPixels(GL_RED)` stalls (workaround `dynshadow 0`). ps3shot wired (cfg+env), host smoke PASS (40 853 colours).
+- **W5-C**: audio RUNS on RPCS3 — SYSMODULE_AUDIO loaded, cellAudio port open, feeder at 5.33 ms cadence for 131 s, selftest tone 37 632 frames, no starvation (`short 0`). Menu music unverified (client blocked at R12).
+- **W5-D**: host↔host netplay **PASS** (probe pong 1300, LAN join without account via `mandatory_auth:0` + `connectadmin`, server census sees client). Findings: bots are offline-only in AC 1.3.0.2 (no netplay bots); PS3 guest sockets bound but never sent (same ENet gap — fixed server-side by W5-A, client build needs the same `-D`s); scheduled cfg commands never fire in guest.
+- W3-C: host client regression PASS (smoke PNG 1 MB, 27k colours); account-auth note → LAN mode solved.
+
+## Wave-6 dispatch
+
+| Task | Owns | Goal |
+|------|------|------|
+| W6-A ps3gl FIFO fix + M2 (max) | src/ps3gl/**, src/ps3video.*, docs/renderer-integration.md, build-ps3-logs/** | Fix R12 (RSX FIFO desync on first in-world frame: inline-transfer length rounding, method payload counts, FIFO budget via ps3gl_stats) + R11 (GL_RED readback stall) → boot client on RPCS3, render a map, capture ps3shot PNG → **close M2** |
+| W6-B client netplay + ENet client fix (max) | build/Makefile.ps3client, build/config-client.mk, src/client*.cpp, src/clients2c.cpp, src/clientgame.cpp, docs/netplay.md, build-ps3-logs/** | Port W5-A's ENet `-D` fixes to the client build; fix "Error sending outgoing packets: Bad file number" and scheduled-command stall; RPCS3 client connects to host server (netplay-rpcs3-test.sh part B), plays, captures in-game PNG → M3 progress |
+| W6-C render polish/perf (high) | src/rendergl.cpp, rendercubes.cpp, renderhud.cpp, rendertext.cpp, renderparticles.cpp, rendermodel.cpp, shadow.cpp, src/menus.cpp, docs/renderer-integration.md (append) | dynshadow default decision, water reflection + fog verification, LARGEST_FACTOR cap (T01 open item), frame-time measurement on RPCS3 vs host; fix visual diffs found via ps3shot PNGs |
+| W6-D release + CI (high) | scripts/package-release.sh, scripts/make-sfo.py, .github/workflows/**, README.md, docs/packaging.md, docs/build-ps3.md (append CI), .gitignore | Real release zip (client+server SELFs + SFO + icons + README) with media gate; GitHub Actions CI building host tests + PS3 SELFs; final docs; install guide |
+
 ## References
 
 - Feasibility: `docs/feasibility-notes.md`
