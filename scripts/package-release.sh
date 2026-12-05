@@ -701,17 +701,21 @@ for title in ACPS30001 ACPS30002; do
     else
       say "   $title.pkg built but package_finalize unavailable - install with a CFW that accepts unsigned-finalized pkgs, or finalize on the console SDK"
     fi
-    # package_finalize writes Type=0x80000001 at offset 4, which the XMB rejects
-    # as "Corrupted data"; installable homebrew PKGs use Type=0x00000001
-    # (verified against ioquake3_ps3.pkg). Patch AFTER finalize, or it reverts.
+    # package_finalize writes Type=0x80000001 at offset 4 and appends a
+    # trailing SHA-1 (first 0x14 bytes of the last 0x20) computed over the
+    # whole file INCLUDING offset 4. Patching the Type without recomputing
+    # that hash makes the console reject the pkg with 0x80029563, so: set
+    # Type=0x00000001 (like known-good ioquake3_ps3.pkg) and re-hash.
+    # Must run AFTER package_finalize, which rewrites the Type byte itself.
     "$PYTHON" - "$OUT_DIR/${title}.pkg" <<'PYEOF2' || true
-import sys
+import hashlib, sys
 p = sys.argv[1]
 d = bytearray(open(p, "rb").read())
 if d[0:4] == bytes([0x7f]) + b"PKG" and d[4:8] == bytes([0x80, 0, 0, 1]):
     d[4:8] = bytes([0, 0, 0, 1])
+    d[-0x20:-0x0C] = hashlib.sha1(bytes(d[:-0x20])).digest()
     open(p, "wb").write(bytes(d))
-    print("   %s: pkg Type 0x80000001 -> 0x00000001 (post-finalize)" % p.rsplit("/", 1)[-1])
+    print("   %s: pkg Type 0x80000001 -> 0x00000001 + trailing SHA-1 recomputed" % p.rsplit("/", 1)[-1])
 PYEOF2
   fi
 done

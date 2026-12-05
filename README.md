@@ -209,8 +209,9 @@ layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 ac-ps3-1.0.0-engine-only.zip   2 253 918 bytes, 11 entries
 sha256  22f6dde7152f793e02bb1c5b4869e34aaac390441d1d143ca3239bbe610e3ac9
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-pkgs    ACPS30001.pkg 1 737 264 B  sha256 8dc11d326b8e39543897a747dbaf462c01b34f185d52831569f75a13047ae711
-        ACPS30002.pkg   538 112 B  sha256 fd8ecc2b2f6b325fffcf0441edbae3d7a9b06c08772d0175f8ed97d971f191cf
+pkgs    ACPS30001.pkg 1 737 264 B  sha256 1ce8dfdc7d92befe16c4233184c53a25257480e2a0d329c2b72518b5d7a42411
+        ACPS30002.pkg   538 112 B  sha256 d0e9a40c2c0921e910f7bae157822a10598d3766e70e5ecf615b82ab7604cf82
+        (EBOOT packed as NPDRM SELF, Type=0x00000001, trailing SHA-1 recomputed)
 inputs  client ac_client.self 1 721 280 B (retail-signed) sha256 127ea567…
         server ac_server.self   522 128 B (retail-signed) sha256 135c1137…
 ```

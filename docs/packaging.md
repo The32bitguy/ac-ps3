@@ -983,11 +983,14 @@ XMB. Root causes found by diffing against the known-good
    the installer rejects. Fix: invoke `pkg` with a trailing slash
    (`"$REL_DIR/$title/"`); verified: `pkg -l` then shows
    `NPDRM SELF:+ … USRDIR/EBOOT.BIN` and no leading slashes.
-2. **Type patch order.** `package_finalize` rewrites the PKG header Type at
-   offset 4 back to `0x80000001`; patching it before finalize (as the W7-C
-   script did) is undone. The `0x80000001` → `0x00000001` patch now runs
-   **after** `package_finalize` (both PKGs verified `Type: 00000001`, same
-   as ioquake3's).
+2. **Type patch order + trailing hash.** `package_finalize` rewrites the PKG
+   header Type at offset 4 to `0x80000001` and appends a trailing SHA-1
+   (first 0x14 bytes of the last 0x20) computed over the whole file
+   **including** offset 4. Patching the Type to `0x00000001` (like
+   ioquake3's pkg) *after* finalize without recomputing that hash is what
+   produced `0x80029563` again — the console verifies the trailing hash.
+   The packager now sets Type `0x00000001` **and** recomputes the trailing
+   SHA-1 after `package_finalize` (verified consistent on both PKGs).
 
 Also confirmed on this cut: `PARAM.SFO` has no `CONTENT_ID` key (matches
 ioquake3), `CATEGORY=HG`, `BOOTABLE=1`, `TITLE_ID=ACPS30001/ACPS30002`; both
@@ -1000,8 +1003,8 @@ ioquake3's over `0x00..0xC0` except item count (5 vs 4: we also ship
 ```text
 ac-ps3-1.0.0-engine-only.zip   2 253 918 bytes, 11 entries
 sha256  22f6dde7152f793e02bb1c5b4869e34aaac390441d1d143ca3239bbe610e3ac9
-ACPS30001.pkg 1 737 264 B  sha256 8dc11d326b8e39543897a747dbaf462c01b34f185d52831569f75a13047ae711
-ACPS30002.pkg   538 112 B  sha256 fd8ecc2b2f6b325fffcf0441edbae3d7a9b06c08772d0175f8ed97d971f191cf
+ACPS30001.pkg 1 737 264 B  sha256 1ce8dfdc7d92befe16c4233184c53a25257480e2a0d329c2b72518b5d7a42411
+ACPS30002.pkg   538 112 B  sha256 d0e9a40c2c0921e910f7bae157822a10598d3766e70e5ecf615b82ab7604cf82
 ```
 
 Not verified: actual install/boot on CFW/HEN hardware (no console in the
