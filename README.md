@@ -206,8 +206,8 @@ Both PKGs verified against the known-good `ioquake3_ps3.pkg`: same header
 layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 254 732 bytes, 11 entries
-sha256  440d298d60600e5cd8d8effc0baa6c93bdd1676e1e19d448b20be4aa18100db9
+ac-ps3-1.0.0-engine-only.zip   6 434 215 bytes, 11 entries
+sha256  6a0fb5bd31c4ff70b07f18810236c81f1f6768f49a74afd36730ab4fd8ad5464
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
 pkgs    ACPS30001.pkg 1 737 344 B  sha256 74ac5963d148a89ccdc3fe8448f40430de97214f88a3264cb122c6671b9ed8fa
         ACPS30002.pkg   538 208 B  sha256 d5d3867eec9774a6e429597c4828e38376ad6e85533620e6db797f3c5af5d2de
@@ -219,6 +219,10 @@ inputs  client EBOOT = ac_client.npdrm.self 1 721 408 B (NPDRM self type 8,
         content-id UP0001-ACPS30001_00-0000000000000000) sha256 f2440b44…
         server EBOOT = ac_server.npdrm.self   522 928 B (same, ACPS30002) sha256 64dd91b4…
         ACPS3_SIGNING=fake|retail ships the fself/make_self variants instead
+note    the zip's EBOOT.BIN is the fself build (keyrev 0x8000) for direct
+        multiMan/webMAN folder boot, while the PKGs carry the NPDRM build
+        (self type 8) for XMB install -- HEN refuses NPDRM EBOOTs on the
+        file-manager boot path and refuses plain SELFs on the XMB path
 ```
 
 The client binary carries an early boot trace: every boot appends milestones

@@ -1037,7 +1037,17 @@ XMB. Root causes found by diffing against the known-good
    SFO is layout-identical to the working one (same size 1040, same entry
    offsets and dmax values; only the LICENSE text differs, within its 0x200).
 
-6. **Boot trace for hardware debugging.** The client now appends milestones
+6. **Two boot routes, two EBOOT signings.** The PKG installs cleanly now but
+   HEN refuses an NPDRM-signed EBOOT on the file-manager boot path (and a
+   plain SELF on the XMB path), so the release is split: the **PKGs** carry
+   the NPDRM SELF (self type 8, content id — XMB icon route), the **zip**
+   carries the fself build (keyrev 0x8000 — multiMan/webMAN folder route at
+   `/dev_hdd0/game/ACPS30001/USRDIR/EBOOT.BIN`). A missing
+   `/dev_hdd0/acps3-boot.log` after a boot attempt means the loader refused
+   the SELF before our pre-main constructor ran — i.e. wrong signing for the
+   route used.
+
+7. **Boot trace for hardware debugging.** The client now appends milestones
    to `/dev_hdd0/acps3-boot.log` via `sysFs` (`acps3_bootlog()`,
    src/ps3platform.cpp — constructor fires pre-main), because a hardware boot
    that soft-launches back to the XMB otherwise leaves no trace. RPCS3
@@ -1053,8 +1063,8 @@ ioquake3's over `0x00..0xC0` except item count (5 vs 4: we also ship
 `PIC1.PNG`), sizes, the content-id string and the digest/signature region.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 254 732 bytes, 11 entries
-sha256  440d298d60600e5cd8d8effc0baa6c93bdd1676e1e19d448b20be4aa18100db9
+ac-ps3-1.0.0-engine-only.zip   6 434 215 bytes, 11 entries (EBOOT.BIN = fself build)
+sha256  6a0fb5bd31c4ff70b07f18810236c81f1f6768f49a74afd36730ab4fd8ad5464
 ACPS30001.pkg 1 737 344 B  sha256 74ac5963d148a89ccdc3fe8448f40430de97214f88a3264cb122c6671b9ed8fa
 ACPS30002.pkg   538 208 B  sha256 d5d3867eec9774a6e429597c4828e38376ad6e85533620e6db797f3c5af5d2de
 ```
