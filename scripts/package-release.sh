@@ -10,8 +10,8 @@
 #
 #   build/out/release/ac-ps3-<ver>-engine-only/
 #     README.txt  NOTICE.txt  SHA256SUMS.txt
-#     ACPS30001/{PARAM.SFO,ICON0.PNG,PIC1.PNG,USRDIR/EBOOT.BIN}   client
-#     ACPS30002/{PARAM.SFO,ICON0.PNG,PIC1.PNG,USRDIR/EBOOT.BIN}   dedicated server
+#     ACPS30001/{PARAM.SFO,ICON0.PNG,PIC1.PNG,PS3_GAME/USRDIR/EBOOT.BIN}   client
+#     ACPS30002/{PARAM.SFO,ICON0.PNG,PIC1.PNG,PS3_GAME/USRDIR/EBOOT.BIN}   dedicated server
 #   build/out/release/ac-ps3-<ver>-engine-only.zip
 #
 # The two folder names are the title IDs, so the tree drops straight onto the
@@ -371,10 +371,10 @@ You must supply your own legally obtained copy of AssaultCube 1.3.0.2
 (https://assault.cubers.net/download.html).  The port reads the game data from
 its own USRDIR, next to EBOOT.BIN:
 
-    /dev_hdd0/game/<TITLE_ID>/USRDIR/config/
-    /dev_hdd0/game/<TITLE_ID>/USRDIR/packages/
-    /dev_hdd0/game/<TITLE_ID>/USRDIR/demos/        (optional)
-    /dev_hdd0/game/<TITLE_ID>/USRDIR/EBOOT.BIN     <- from this package
+    /dev_hdd0/game/<TITLE_ID>/PS3_GAME/USRDIR/config/
+    /dev_hdd0/game/<TITLE_ID>/PS3_GAME/USRDIR/packages/
+    /dev_hdd0/game/<TITLE_ID>/PS3_GAME/USRDIR/demos/        (optional)
+    /dev_hdd0/game/<TITLE_ID>/PS3_GAME/USRDIR/EBOOT.BIN     <- from this package
 
 The engine resolves the relative paths it uses internally (\`./packages/...\`)
 against that install root, so copying the official 1.3.0.2 folders in is enough;
@@ -387,7 +387,7 @@ WHAT IS IN HERE
   ACPS30002   AssaultCube PS3 Dedicated  (server -- no renderer, no audio)
 
 Each title directory holds PARAM.SFO, ICON0.PNG, PIC1.PNG (XMB metadata) and
-USRDIR/EBOOT.BIN (the engine, already signed for CFW/HEN).
+PS3_GAME/USRDIR/EBOOT.BIN (the engine, already signed for CFW/HEN).
 
 
 INSTALL (CFW or HEN, folder copy -- the recommended way)
@@ -402,7 +402,7 @@ INSTALL (CFW or HEN, folder copy -- the recommended way)
   3. Copy your own AssaultCube 1.3.0.2 \`config\`, \`packages\` and (optionally)
      \`demos\` directories INTO each USRDIR:
          /dev_hdd0/game/ACPS30001/USRDIR/config/
-         /dev_hdd0/game/ACPS30001/USRDIR/packages/
+         /dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR/packages/
   4. Launch "AssaultCube PS3" from the XMB game column.
 
 No PKG and no re-signing is required.  Running from a USB stick works too: the
@@ -417,11 +417,11 @@ NOTES
   (CEX); ACPS30002 carries the dedicated server, fake-signed with fself.  Every
   CFW with signature checks disabled accepts both.
 * HEN: works the same way on HEN that allows homebrew launch; if your HEN build
-  refuses the folder app, launch USRDIR/EBOOT.BIN from a file manager that loads
+  refuses the folder app, launch PS3_GAME/USRDIR/EBOOT.BIN from a file manager that loads
   SELF/ELF directly (multiMAN, webMAN).
 * The dedicated server (optional) needs a writable log directory and UDP ports
   28762-28764 open on your network.  Start it from the XMB like the client; it
-  has no window (log goes to /dev_hdd0/game/ACPS30002/USRDIR/logs/).
+  has no window (log goes to /dev_hdd0/game/ACPS30002/PS3_GAME/USRDIR/logs/).
 * Nothing here is affiliated with or endorsed by Sony Computer Entertainment.
   Run homebrew only on hardware you own.
 
@@ -537,9 +537,9 @@ if magic != b"SCE\x00":
     sys.exit(1)
 print("   SELF ok: %s" % sys.argv[1])
 PY
-    mkdir -p "$REL_DIR/$title/USRDIR"
-    cp "$self" "$REL_DIR/$title/USRDIR/EBOOT.BIN" || die "cannot stage $title EBOOT.BIN"
-    say "   $title/USRDIR/EBOOT.BIN  <- $self ($(wc -c < "$self" | tr -d ' ') bytes)"
+    mkdir -p "$REL_DIR/$title/PS3_GAME/USRDIR"
+    cp "$self" "$REL_DIR/$title/PS3_GAME/USRDIR/EBOOT.BIN" || die "cannot stage $title EBOOT.BIN"
+    say "   $title/PS3_GAME/USRDIR/EBOOT.BIN  <- $self ($(wc -c < "$self" | tr -d ' ') bytes)"
   done
 
   step "4/5  README.txt + NOTICE.txt"
@@ -552,14 +552,14 @@ PY
     step "TEST HOOK: injecting game media into the release tree"
     if [ -n "$INJECT_LEAK" ]; then
       [ -f "$INJECT_LEAK" ] || die "--inject-leak: no such file $INJECT_LEAK"
-      cp "$INJECT_LEAK" "$REL_DIR/ACPS30001/USRDIR/zz-leak-probe.bin"
-      say "   copied $INJECT_LEAK -> ACPS30001/USRDIR/zz-leak-probe.bin (renamed, hash rule)"
+      cp "$INJECT_LEAK" "$REL_DIR/ACPS30001/PS3_GAME/USRDIR/zz-leak-probe.bin"
+      say "   copied $INJECT_LEAK -> ACPS30001/PS3_GAME/USRDIR/zz-leak-probe.bin (renamed, hash rule)"
     fi
     if [ -n "$INJECT_AS_PATH" ]; then
       [ -f "$INJECT_AS_PATH" ] || die "--inject-leak-as-path: no such file $INJECT_AS_PATH"
-      mkdir -p "$REL_DIR/ACPS30001/USRDIR/packages"
-      cp "$INJECT_AS_PATH" "$REL_DIR/ACPS30001/USRDIR/packages/$(basename "$INJECT_AS_PATH")"
-      say "   copied $INJECT_AS_PATH -> ACPS30001/USRDIR/packages/ (path rule)"
+      mkdir -p "$REL_DIR/ACPS30001/PS3_GAME/USRDIR/packages"
+      cp "$INJECT_AS_PATH" "$REL_DIR/ACPS30001/PS3_GAME/USRDIR/packages/$(basename "$INJECT_AS_PATH")"
+      say "   copied $INJECT_AS_PATH -> ACPS30001/PS3_GAME/USRDIR/packages/ (path rule)"
     fi
   fi
 
@@ -674,6 +674,31 @@ if bad:
     sys.exit(2)
 print("   PASS: archive contains no game media")
 PY
+
+# Optional installable PKGs (Package Manager -> Install -> guaranteed XMB entry).
+# Built with the ps3dev SDK tools when available: pkg + package_finalize.
+step "pkg (installable packages for the XMB)"
+pkg_tool() {
+  if command -v pkg >/dev/null 2>&1; then pkg "$@";
+  elif [ -x "$ROOT/scripts/wsl.sh" ]; then "$ROOT/scripts/wsl.sh" -c "pkg $*";
+  else say "   SKIP: ps3dev 'pkg' tool not found (install the SDK; zip layout is unaffected)"; return 1; fi
+}
+fin_tool() {
+  if command -v package_finalize >/dev/null 2>&1; then package_finalize "$@";
+  elif [ -x "$ROOT/scripts/wsl.sh" ]; then "$ROOT/scripts/wsl.sh" -c "package_finalize $*";
+  else return 1; fi
+}
+for title in ACPS30001 ACPS30002; do
+  cid="UP0001-${title}_00-$(printf '%016d' 1)"
+  if pkg_tool "--contentid=$cid" "$REL_DIR/$title" "$OUT_DIR/${title}.pkg"; then
+    # package_finalize runs on the Windows-hosted copy: copy back via wsl path if needed
+    if fin_tool "$OUT_DIR/${title}.pkg" 2>/dev/null || "$ROOT/scripts/wsl.sh" -c "package_finalize /mnt/c/${OUT_DIR#/c/}/${title}.pkg" 2>/dev/null; then
+      say "   $title.pkg  ($(wc -c < "$OUT_DIR/${title}.pkg" | tr -d ' ') bytes, content id $cid)"
+    else
+      say "   $title.pkg built but package_finalize unavailable - install with a CFW that accepts unsigned-finalized pkgs, or finalize on the console SDK"
+    fi
+  fi
+done
 
 step "done"
 say "   staging : $REL_DIR"

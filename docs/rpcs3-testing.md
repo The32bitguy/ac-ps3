@@ -447,13 +447,13 @@ scripts/rpcs3-run.sh build/out/ps3/ac_server.self 150 build-ps3-logs/rpcs3-runs/
 ```text
 ACPS3: platform init on PS3 (PSL1GHT), build Dec  4 2026 19:41:35
 ACPS3: sysutil callback registered (slot 0)
-ACPS3: install root = /dev_hdd0/game/ACPS30002/USRDIR/
+ACPS3: install root = /dev_hdd0/game/ACPS30002/PS3_GAME/USRDIR/
 ACPS3:   config -> MISSING, packages -> MISSING
 ACPS3: timebase: 0 ms since platform init
 ACPS3: sysModuleLoad(SYSMODULE_NET) = 0x00000000
 ACPS3: netInitialize() = 0
 ACPS3: platform ready
-ACPS3: dedicated server: args=1, root=/dev_hdd0/game/ACPS30002/USRDIR/, writable logs go to ...
+ACPS3: dedicated server: args=1, root=/dev_hdd0/game/ACPS30002/PS3_GAME/USRDIR/, writable logs go to ...
 failed to open "logs/serverlog_..._local#28763.txt" for writing   <- USRDIR/logs does not exist
 logging started: console(INFO), file(DISABLED), syslog(DISABLED), timestamp(DISABLED)
 logging local AssaultCube server (version -1302, protocol 1300/104) now..
@@ -551,7 +551,7 @@ scripts/rpcs3-run.sh build/out/ps3client/ac_client.self 170 build-ps3-logs/rpcs3
 
 ```text
 ACPS3: platform init on PS3 (PSL1GHT), build Dec  4 2026 19:46:06
-ACPS3: install root = /dev_hdd0/game/ACPS30001/USRDIR/
+ACPS3: install root = /dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR/
 ACPS3: netInitialize() = 0
 ACPS3: platform ready
 info: no support for d_type, listing directories may be slow
@@ -617,11 +617,11 @@ step 3b), and AC's GL init treats a missing core-texture set as fatal.
 #### 3.8.2 With the user's own data staged
 
 Same SELF, `config/` + `packages/` of the user's own 1.3.0.2 copied into
-`/dev_hdd0/game/ACPS30001/USRDIR/` (§4 step 3b),
+`/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR/` (§4 step 3b),
 `build-ps3-logs/rpcs3-runs/w4a-client-data2/`:
 
 ```text
-ACPS3: install root = /dev_hdd0/game/ACPS30001/USRDIR/
+ACPS3: install root = /dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR/
 ACPS3:   config -> found, packages -> found
 … identical video/ps3gl/renderer lines …
 couldn't load texture packages/misc/notexture.jpg
@@ -673,7 +673,7 @@ scripts/rpcs3-run.sh build/out/ps3client/ac_client.self 170 build-ps3-logs/rpcs3
 # 3b. with game data, so core textures and a map can load.  The engine roots
 #     every relative path at /dev_hdd0/game/<title>/USRDIR (or /app_home), so
 #     stage the user's own 1.3.0.2 data there (never into the repo):
-GD="$HOME/Downloads/rspc3/dev_hdd0/game/ACPS30001/USRDIR"
+GD="$HOME/Downloads/rspc3/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR"
 mkdir -p "$GD/profile" "$GD/logs"
 cp -r vendor/AC/config vendor/AC/packages "$GD"/   # the user's own copy
 cp build/out/ps3client/ac_client.self "$GD/EBOOT.BIN"

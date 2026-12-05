@@ -44,7 +44,7 @@ below are file-format, host-test and RPCS3 evidence — see
   Therefore this project ships an **engine-only binary** (`.self`). At runtime
   it reads the game data from the user's own legally-obtained AssaultCube
   1.3.0.2 installation, mounted under a known path (default
-  `/dev_hdd0/game/ACPS30001/USRDIR/` — see
+  `/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR/` — see
   [docs/packaging.md](docs/packaging.md) §2–§3). This mirrors what the AC3DS
   port does.
 - The policy is enforced **mechanically**: [scripts/package-release.sh](scripts/package-release.sh)
@@ -66,8 +66,8 @@ Full details, the signing differences and the release checklist:
    copy the two title folders to the console's `/dev_hdd0/game/` over FTP:
 
    ```text
-   ACPS30001/   PARAM.SFO  ICON0.PNG  PIC1.PNG  USRDIR/EBOOT.BIN   (client)
-   ACPS30002/   PARAM.SFO  ICON0.PNG  PIC1.PNG  USRDIR/EBOOT.BIN   (dedicated server)
+   ACPS30001/   PARAM.SFO  ICON0.PNG  PIC1.PNG  PS3_GAME/USRDIR/EBOOT.BIN   (client)
+   ACPS30002/   PARAM.SFO  ICON0.PNG  PIC1.PNG  PS3_GAME/USRDIR/EBOOT.BIN   (dedicated server)
    ```
 
 2. **Supply your own data**: copy the `config/`, `packages/` and (optionally)
@@ -81,7 +81,7 @@ Full details, the signing differences and the release checklist:
      (`fself`). Both are already signed in the zip — copy and run.
    - **HEN** (homebrew enabler on OFW): the folder install works the same way
      on a HEN build that allows homebrew launch; if yours refuses the folder
-     app, load `USRDIR/EBOOT.BIN` directly from a file manager that starts
+     app, load `PS3_GAME/USRDIR/EBOOT.BIN` directly from a file manager that starts
      SELF/ELF (multiMAN, webMAN) instead of from the XMB icon.
    - The dedicated server needs its own title because the XMB cannot pass a
      `-d` argument to an installed app ([docs/packaging.md](docs/packaging.md)
@@ -192,7 +192,7 @@ scripts/package-release.sh              # -> build/out/release/ac-ps3-<ver>-engi
 The 11-entry zip carries `README.txt` (install steps), `NOTICE.txt` (licenses),
 `SHA256SUMS.txt`, and the two title directories with `PARAM.SFO`
 (`ACPS30001`/`ACPS30002`), generated `ICON0.PNG`/`PIC1.PNG` and
-`USRDIR/EBOOT.BIN`. Publish the sha256 the script prints; `.self` files are not
+`PS3_GAME/USRDIR/EBOOT.BIN`. Publish the sha256 the script prints; `.self` files are not
 bit-reproducible (`make_self`/`fself` padding), the `.elf` is.
 
 **Current cut (W7-C, `HEAD = 8bcbb85`, 2026-12-05 05:15 UTC):** the first zip
@@ -200,7 +200,7 @@ carrying both binaries *after* the wave-6 M2 renderer work was committed.
 
 ```text
 ac-ps3-1.0.0-engine-only.zip   3 450 512 bytes, 11 entries
-sha256  5e41953637b337c666b342761912005a55d79fe4f4724ae88fa6800000d20838
+sha256  1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
 inputs  client ac_client.self 1 720 240 B / .elf 6 411 416 B sha256 8020cbd2…
         server ac_server.self 4 819 624 B / .elf 4 817 192 B sha256 3b23f30b…

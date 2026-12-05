@@ -44,7 +44,7 @@ ENET_OBJS   := $(addprefix $(OBJ_DIR)/enet_,$(addsuffix .o,$(ENET_SRCS)))
 # directory on a console).
 PS3_TITLE_ID    ?= ACPS30002
 PS3_APP_ID      ?= ACPS30001
-PS3_INSTALL_DIR := /dev_hdd0/game/$(PS3_TITLE_ID)/USRDIR
+PS3_INSTALL_DIR := /dev_hdd0/game/$(PS3_TITLE_ID)/PS3_GAME/USRDIR
 
 # ---------------------------------------------------------------------------
 # PSL1GHT environment

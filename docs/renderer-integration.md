@@ -783,7 +783,7 @@ there is no image file to mount. `ps3shot` writes with guest paths, so:
 |---|---|
 | `screenshots/ps3shot_1.png` (engine-relative) | resolved first, see below |
 | `<AC root>/screenshots/ps3shot_1.png` after `acps3_resolve_path()` | resolved first, see below |
-| `/dev_hdd0/game/ACPS30001/USRDIR/screenshots/ps3shot_1.png` | `%USERPROFILE%\Downloads\rspc3\dev_hdd0\game\ACPS30001\USRDIR\screenshots\ps3shot_1.png` |
+| `/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR/screenshots/ps3shot_1.png` | `%USERPROFILE%\Downloads\rspc3\dev_hdd0\game\ACPS30001\USRDIR\screenshots\ps3shot_1.png` |
 
 `<AC root>` is whatever `acps3_root()` picked at boot: `ACPS3_DEFAULT_ROOT` =
 `/dev_hdd0/game/ACPS300001/USRDIR` first, then `/app_home` (the running app's own
@@ -1031,7 +1031,7 @@ scripts/rpcs3-stage-data.sh --map ac_desert    # ...and boot into one known map
 scripts/rpcs3-stage-data.sh --restore-maps     # undo the map pruning + startup cfg
 ```
 
-Destination is `<RPCS3>/dev_hdd0/game/ACPS30001/USRDIR` (never inside the repo --
+Destination is `<RPCS3>/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR` (never inside the repo --
 the script refuses that case), source defaults to this checkout's `vendor/AC`
 (override with `--src <AC 1.3.0.2 dir>`), and `EBOOT.BIN` comes from
 `build/out/ps3client/ac_client.self`.

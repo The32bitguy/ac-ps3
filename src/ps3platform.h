@@ -19,8 +19,8 @@ This layer isolates all of that:
                             initialised platform)
   * filesystem root         acps3_root() + acps3_resolve_path(): every relative
                             engine path is rooted at the install directory
-                            (default /dev_hdd0/game/ACPS30001/USRDIR for the
-                            client, /dev_hdd0/game/ACPS30002/USRDIR for the
+                            (default /dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR for the
+                            client, /dev_hdd0/game/ACPS30002/PS3_GAME/USRDIR for the
                             server -- via -DACPS3_DEFAULT_ROOT -- with an
                             /app_home fallback).  ACPS3_PATH_WRAP additionally
                             rewrites the stdio/dirent call sites so unmodified
@@ -87,7 +87,7 @@ resolution logic off-console.
    no such directory can exist on a console.  build/Makefile.ps3 sets the
    server's value explicitly. */
 #ifndef ACPS3_DEFAULT_ROOT
-#define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS30001/USRDIR"
+#define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR"
 #endif
 
 /* Where to look for that data, in order.  "/app_home" is what PSL1GHT mounts

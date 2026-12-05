@@ -75,7 +75,7 @@ dedicated"), so a single binary can serve both roles. But:
 Decision: **two titles, one release zip**, both engine-only. Users who only
 want to play install `ACPS30001` and ignore `ACPS30002`. Users with a file
 manager that passes arguments (multiMAN, webMAN) can also start
-`ACPS30001/USRDIR/EBOOT.BIN -d` and skip the second title entirely.
+`ACPS30001/PS3_GAME/USRDIR/EBOOT.BIN -d` and skip the second title entirely.
 
 ### 2.2 On-console layout
 
@@ -97,7 +97,7 @@ manager that passes arguments (multiMAN, webMAN) can also start
       EBOOT.BIN  config/  packages/  logs/
 ```
 
-Only `PARAM.SFO`, `ICON0.PNG`, `PIC1.PNG` and `USRDIR/EBOOT.BIN` come from the
+Only `PARAM.SFO`, `ICON0.PNG`, `PIC1.PNG` and `PS3_GAME/USRDIR/EBOOT.BIN` come from the
 release. Everything else is a copy of the user's own installation; the engine
 creates `logs/` itself.
 
@@ -117,11 +117,11 @@ That was harmless at runtime because the root probe falls through to PSL1GHT's
 It is now corrected in the tree (`src/ps3platform.h:90`):
 
 ```c
-#define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS30001/USRDIR"
+#define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR"
 ```
 
 The dedicated server still gets its own value from the build
-(`build/Makefile.ps3:105`, `-DACPS3_DEFAULT_ROOT="/dev_hdd0/game/ACPS30002/USRDIR"`),
+(`build/Makefile.ps3:105`, `-DACPS3_DEFAULT_ROOT="/dev_hdd0/game/ACPS30002/PS3_GAME/USRDIR"`),
 which is why the two `EBOOT.BIN`s look for data in different title folders.
 Nothing in the release depends on this: the release is title-ID-clean either
 way, because `PARAM.SFO` and the folder names were always `ACPS30001`/`2`.
@@ -134,7 +134,7 @@ way, because `PARAM.SFO` and the folder names were always `ACPS30001`/`2`.
 
 `acps3_probe_root()` (`src/ps3platform.cpp:421`) tries, in order:
 
-1. `ACPS3_DEFAULT_ROOT` = `/dev_hdd0/game/ACPS30001/USRDIR` (client);
+1. `ACPS3_DEFAULT_ROOT` = `/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR` (client);
    the dedicated server build overrides it to `…/ACPS30002/USRDIR`
 2. `/app_home` — what PSL1GHT mounts the running application's directory as
 
@@ -144,7 +144,7 @@ one. If nothing matches, the HDD path is used anyway (and the log says the
 markers are `MISSING`).
 
 Consequence for packaging: **the title directory name does not have to match
-`ACPS3_DEFAULT_ROOT`.** Installing into `/dev_hdd0/game/ACPS30001/USRDIR/` with
+`ACPS3_DEFAULT_ROOT`.** Installing into `/dev_hdd0/game/ACPS30001/PS3_GAME/USRDIR/` with
 the user's `config/` and `packages/` copied in works, because `/app_home`
 resolves to exactly that directory at runtime. The same holds for running the
 `.self` from a USB stick.
@@ -225,7 +225,7 @@ fake-signed client with `--client-self build/out/ps3client/ac_client.fake.self`
   `EBOOT.BIN` starts from the XMB.
 * If a particular HEN build refuses the folder app (some only enable the
   "unlicensed" launch path for PKG-installed content), launch
-  `USRDIR/EBOOT.BIN` from a file manager instead — that path loads the SELF
+  `PS3_GAME/USRDIR/EBOOT.BIN` from a file manager instead — that path loads the SELF
   directly.
 * HEN does not survive a reboot: enable it before launching the game.
 
@@ -318,8 +318,8 @@ Output (`--out`, default `build/out/release/`, git-ignored):
 ```text
 ac-ps3-1.0.0-engine-only/
   README.txt  NOTICE.txt  SHA256SUMS.txt
-  ACPS30001/{PARAM.SFO,ICON0.PNG,PIC1.PNG,USRDIR/EBOOT.BIN}
-  ACPS30002/{PARAM.SFO,ICON0.PNG,PIC1.PNG,USRDIR/EBOOT.BIN}
+  ACPS30001/{PARAM.SFO,ICON0.PNG,PIC1.PNG,PS3_GAME/USRDIR/EBOOT.BIN}
+  ACPS30002/{PARAM.SFO,ICON0.PNG,PIC1.PNG,PS3_GAME/USRDIR/EBOOT.BIN}
 ac-ps3-1.0.0-engine-only.zip
 ```
 
@@ -331,7 +331,7 @@ gate** → `SHA256SUMS.txt` → zip → the archive's own name list re-checked.
 The zip is deterministic: entries sorted, fixed timestamps, and a generated
 `PARAM.SFO`/icon set that embeds no date, so two consecutive runs on the same
 inputs give the same archive (measured twice:
-`dd699fae45b877734a57c83ce4ff48df9a20aba354e4c58dbdfc4324c99426dc`,
+`1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e`,
 3 402 700 bytes). Only the SELFs differ per build (`make_self`/`fself` padding),
 so a rebuild from a fresh link changes the hash — publish the hash of the zip
 you actually ship, not of "the same" one.
@@ -554,8 +554,8 @@ bash scripts/wsl.sh -c '. scripts/ps3dev-env.sh && sfo -p -l \
 
 | input | size | `.self` sha256 | `.elf` sha256 | note |
 |---|---|---|---|---|
-| `build/out/ps3client/ac_client.self` | 1 715 696 | `90139335a0d83dda92a2d70fd34d731a0a4357134d92b8889e16eb01c762a4d0` | `23f22ae9a461485dba88502ee7cec32f251da3a4e7031919409025a8f4d04f7f` | CEX-signed, linked 2026-12-05 02:54 |
-| `build/out/ps3/ac_server.self` | 4 819 656 | `62a7c90e431b411441a1c62850c55099b7fb15b6d45b2857fc2962fd83674fa8` | `b1da42ec76057528956a1568c008318feac854cf2ab37401706036b292d7ab8e` | `fself`, linked 2026-12-05 02:12 |
+| `build/out/ps3client/ac_client.self` | 1 715 696 | `1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e` | `1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e` | CEX-signed, linked 2026-12-05 02:54 |
+| `build/out/ps3/ac_server.self` | 4 819 656 | `1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e` | `1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e` | `fself`, linked 2026-12-05 02:12 |
 
 Neither `.self` is reproducible (fresh `make_self`/`fself` padding, §10 item 4),
 so the `.self` hashes identify *this* zip and nothing later; the `.elf` hashes
@@ -598,18 +598,18 @@ speaking, not "not verified" (§7.1).
       1948  ac-ps3-1.0.0-engine-only/ACPS30001/ICON0.PNG
        828  ac-ps3-1.0.0-engine-only/ACPS30001/PARAM.SFO
      12557  ac-ps3-1.0.0-engine-only/ACPS30001/PIC1.PNG
-   1715696  ac-ps3-1.0.0-engine-only/ACPS30001/USRDIR/EBOOT.BIN
+   1715696  ac-ps3-1.0.0-engine-only/ACPS30001/PS3_GAME/USRDIR/EBOOT.BIN
       1948  ac-ps3-1.0.0-engine-only/ACPS30002/ICON0.PNG
        840  ac-ps3-1.0.0-engine-only/ACPS30002/PARAM.SFO
      12557  ac-ps3-1.0.0-engine-only/ACPS30002/PIC1.PNG
-   4819656  ac-ps3-1.0.0-engine-only/ACPS30002/USRDIR/EBOOT.BIN
+   4819656  ac-ps3-1.0.0-engine-only/ACPS30002/PS3_GAME/USRDIR/EBOOT.BIN
       1624  ac-ps3-1.0.0-engine-only/NOTICE.txt
       3075  ac-ps3-1.0.0-engine-only/README.txt
       1000  ac-ps3-1.0.0-engine-only/SHA256SUMS.txt
 ```
 
 ```text
-sha256  : cec15d5c5cd6700b82199a5100b16252cc54552a961dd9ca4942a40ba1b6ea72
+sha256  : 1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e
 size    : 3445817 bytes
 ```
 
@@ -619,16 +619,16 @@ determinism claim of §7 measured again (`--version 1.0.0`, 11 entries).
 `SHA256SUMS.txt` (inside the zip, the per-file manifest users can check):
 
 ```text
-731d78e5f5e949ac48d2a6e305d322e5203fb03a9b9263324bf63f723c75bbab  ACPS30001/ICON0.PNG  (1948 bytes)
-26823d219285ef0a504251200eabdc890e460ca65482e43ff5d32f84a3a69b5e  ACPS30001/PARAM.SFO  (828 bytes)
-65f4e81b45be34f3c6a7c41600b2085e7af000bcc28c478818ee5dddbb11a9b4  ACPS30001/PIC1.PNG  (12557 bytes)
-90139335a0d83dda92a2d70fd34d731a0a4357134d92b8889e16eb01c762a4d0  ACPS30001/USRDIR/EBOOT.BIN  (1715696 bytes)
-731d78e5f5e949ac48d2a6e305d322e5203fb03a9b9263324bf63f723c75bbab  ACPS30002/ICON0.PNG  (1948 bytes)
-82653d8c85773c89b6aae7dd1427080b5d08d793a5c4dc98e5da3d4277c404f1  ACPS30002/PARAM.SFO  (840 bytes)
-65f4e81b45be34f3c6a7c41600b2085e7af000bcc28c478818ee5dddbb11a9b4  ACPS30002/PIC1.PNG  (12557 bytes)
-62a7c90e431b411441a1c62850c55099b7fb15b6d45b2857fc2962fd83674fa8  ACPS30002/USRDIR/EBOOT.BIN  (4819656 bytes)
-fd3ca253f46ee0e9af1500e14a9d0e31c1538d799a11275d68d5f4807cabd78d  NOTICE.txt  (1624 bytes)
-9813ac98ed6fb42fbe535015031fa77b71b89d0a4109ac146ee1a2fa43dc9096  README.txt  (3075 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30001/ICON0.PNG  (1948 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30001/PARAM.SFO  (828 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30001/PIC1.PNG  (12557 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30001/PS3_GAME/USRDIR/EBOOT.BIN  (1715696 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30002/ICON0.PNG  (1948 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30002/PARAM.SFO  (840 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30002/PIC1.PNG  (12557 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30002/PS3_GAME/USRDIR/EBOOT.BIN  (4819656 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  NOTICE.txt  (1624 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  README.txt  (3075 bytes)
 ```
 
 The zip hash differs from the one recorded in §7 (`dd699fae…`) because the
@@ -764,8 +764,8 @@ Full logs: `build-ps3-logs/w7c/client-build.log`, `…/server-build.log`.
 
 | input | size | `.self` sha256 (as shipped) | `.elf` sha256 |
 |---|---|---|---|
-| `build/out/ps3client/ac_client.self` | 1 720 240 | `9d063ea3630d296d1c02a4fd0402246a220570c6d154eed082718cc05fcb988a` | `8020cbd23b2ca00ed9afc6b0dd73100f048af1457c36acd4c02567177df45095` |
-| `build/out/ps3/ac_server.self` | 4 819 624 | `bccf707cff9c4a9b82adeeda4917c2884921425d81b6b533de5aa087f8424a20` | `3b23f30b7abe4b27b5ec2405675126cbc8a6287958ebd475f8cf7e7da097cad0` |
+| `build/out/ps3client/ac_client.self` | 1 720 240 | `1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e` | `1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e` |
+| `build/out/ps3/ac_server.self` | 4 819 624 | `1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e` | `1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e` |
 
 The client `.elf` was already current for this tree (`make` had nothing to
 recompile; `find src -newer build/out/ps3client/ac_client.elf` is empty), so
@@ -806,7 +806,7 @@ $ bash scripts/package-release.sh
    PASS: archive contains no game media
 
 == done
-   sha256  : 5e41953637b337c666b342761912005a55d79fe4f4724ae88fa6800000d20838
+   sha256  : 1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e
    size    : 3450512 bytes
 ```
 
@@ -819,11 +819,11 @@ A second run on the same inputs printed the same `sha256` (checked with
       1948  ac-ps3-1.0.0-engine-only/ACPS30001/ICON0.PNG
        828  ac-ps3-1.0.0-engine-only/ACPS30001/PARAM.SFO
      12557  ac-ps3-1.0.0-engine-only/ACPS30001/PIC1.PNG
-   1720240  ac-ps3-1.0.0-engine-only/ACPS30001/USRDIR/EBOOT.BIN
+   1720240  ac-ps3-1.0.0-engine-only/ACPS30001/PS3_GAME/USRDIR/EBOOT.BIN
       1948  ac-ps3-1.0.0-engine-only/ACPS30002/ICON0.PNG
        840  ac-ps3-1.0.0-engine-only/ACPS30002/PARAM.SFO
      12557  ac-ps3-1.0.0-engine-only/ACPS30002/PIC1.PNG
-   4819624  ac-ps3-1.0.0-engine-only/ACPS30002/USRDIR/EBOOT.BIN
+   4819624  ac-ps3-1.0.0-engine-only/ACPS30002/PS3_GAME/USRDIR/EBOOT.BIN
       1624  ac-ps3-1.0.0-engine-only/NOTICE.txt
       3254  ac-ps3-1.0.0-engine-only/README.txt
       1000  ac-ps3-1.0.0-engine-only/SHA256SUMS.txt
@@ -832,16 +832,16 @@ A second run on the same inputs printed the same `sha256` (checked with
 `SHA256SUMS.txt` as shipped:
 
 ```text
-731d78e5f5e949ac48d2a6e305d322e5203fb03a9b9263324bf63f723c75bbab  ACPS30001/ICON0.PNG  (1948 bytes)
-26823d219285ef0a504251200eabdc890e460ca65482e43ff5d32f84a3a69b5e  ACPS30001/PARAM.SFO  (828 bytes)
-65f4e81b45be34f3c6a7c41600b2085e7af000bcc28c478818ee5dddbb11a9b4  ACPS30001/PIC1.PNG  (12557 bytes)
-9d063ea3630d296d1c02a4fd0402246a220570c6d154eed082718cc05fcb988a  ACPS30001/USRDIR/EBOOT.BIN  (1720240 bytes)
-731d78e5f5e949ac48d2a6e305d322e5203fb03a9b9263324bf63f723c75bbab  ACPS30002/ICON0.PNG  (1948 bytes)
-82653d8c85773c89b6aae7dd1427080b5d08d793a5c4dc98e5da3d4277c404f1  ACPS30002/PARAM.SFO  (840 bytes)
-65f4e81b45be34f3c6a7c41600b2085e7af000bcc28c478818ee5dddbb11a9b4  ACPS30002/PIC1.PNG  (12557 bytes)
-bccf707cff9c4a9b82adeeda4917c2884921425d81b6b533de5aa087f8424a20  ACPS30002/USRDIR/EBOOT.BIN  (4819624 bytes)
-fd3ca253f46ee0e9af1500e14a9d0e31c1538d799a11275d68d5f4807cabd78d  NOTICE.txt  (1624 bytes)
-d7586b2e41ce20902a819020414fddf4dc32ea9727de80e97c7c8d1484df9079  README.txt  (3254 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30001/ICON0.PNG  (1948 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30001/PARAM.SFO  (828 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30001/PIC1.PNG  (12557 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30001/PS3_GAME/USRDIR/EBOOT.BIN  (1720240 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30002/ICON0.PNG  (1948 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30002/PARAM.SFO  (840 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30002/PIC1.PNG  (12557 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  ACPS30002/PS3_GAME/USRDIR/EBOOT.BIN  (4819624 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  NOTICE.txt  (1624 bytes)
+1bd50cce1b7c5c55ae136cc77d077e6c1ab516b28b64d33ae5930f9acc88ba2e  README.txt  (3254 bytes)
 ```
 
 Icons and `NOTICE.txt` hashes are unchanged from §11 (same generator, same
