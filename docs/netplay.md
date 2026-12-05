@@ -1,15 +1,18 @@
-# Netplay: protocol 1300 on the wire (W5-D + W6-B)
+# Netplay: protocol 1300 on the wire (W5-D + W6-B + W7-B)
 
 How we prove that this port really speaks AssaultCube's retail **protocol 1300**
 (ext 104) — on the host today, and from an RPCS3-booted PS3 binary, which since
-W6-B *joins a host server* (§11). Everything here is a test harness: no `src/`
-file is patched by this document's scripts.
+W6-B *joins a host server* (§11) and since W7-B *plays on it* (§12). Everything
+here is a test harness: no `src/` file is patched by this document's scripts.
 
-* Files: `tools/tests/netplay_probe.py`, `scripts/netplay-host-test.sh`,
-  `scripts/netplay-rpcs3-test.sh`, this document.
+* Files: `tools/tests/netplay_probe.py` (probe, syslog listener, demo decoder),
+  `scripts/netplay-host-test.sh`, `scripts/netplay-rpcs3-test.sh`,
+  `scripts/rpcs3-gameplay.sh` (§12), this document.
 * Artefacts (gitignored): `build-ps3-logs/w5d/host/**`,
-  `build-ps3-logs/w5d/rpcs3/**` (written by the W5-D scripts) and
-  `build-ps3-logs/w6b/**` (the W6-B client bring-up, §11).
+  `build-ps3-logs/w5d/rpcs3/**` (written by the W5-D scripts),
+  `build-ps3-logs/w6b/**` (the W6-B client bring-up, §11) and
+  `build-ps3-logs/w7b/**` (the W7-B gameplay runs, §12).
+* Gameplay (bots, demo playback, the M3 matrix): **`docs/gameplay.md`**.
 * Related: `docs/server-port.md` §2.5 (the first hand-made pong), §6 (console
   port map), `docs/endian-audit.md` (wire byte order), `docs/host-client.md` §8
   (the account wall this document removes), `docs/rpcs3-testing.md` (emulator
@@ -24,7 +27,8 @@ file is patched by this document's scripts.
 | 3 | server-side bots on the netplay server (`addbot` in a server cfg) | **NOT POSSIBLE in 1.3.0.2** | `addbot` lives in `src/bot/botmanager.cpp` and is `botmode()`-gated (offline games only); the STANDALONE server compiles no `bot/` file (§7) |
 | 4 | RPCS3-booted `ac_server.self` answers a host probe | **PASS (was W5-A's)** | guest reaches `dedicated server started` and answers `127.0.0.1:28762/28764` with a valid protocol-1300 pong — `docs/server-port.md` §10.4 (M1 closed) |
 | 5 | RPCS3-booted `ac_client.self` joins a host server | **PASS** | `scripts/netplay-rpcs3-test.sh --only b` → client TTY `connected to server`, server census `{"players": 1, "namelist": ["unarmed"], "map": "ac_arctic2"}`, server log `[127.0.0.1] client connected` / `unarmed logged in (default)` (§11.4) |
-| 6 | cross-play with retail PC clients | **expected, unproven** | the same wire format and the same `mandatory_auth` switch a retail server uses; AC3DS ships cross-play on stock 1300 (`docs/feasibility-notes.md`) |
+| 6 | RPCS3 client **on the server's map**, exchanging gameplay | **PASS (W7-B)** | `scripts/rpcs3-gameplay.sh join` → census `{"players": 1, "map": "ac_desert", "mode": 2}`, server log `unarmed is now on the right map: revision 19/12629`, recorded demo `SV_POSC2` 1 220-1 390 per round, `SV_DIED` from the console-driven `suicide` (§12, `docs/gameplay.md`) |
+| 7 | cross-play with retail PC clients | **expected, unproven** | the same wire format and the same `mandatory_auth` switch a retail server uses; AC3DS ships cross-play on stock 1300 (`docs/feasibility-notes.md`) |
 
 Stages 1–2 are re-runnable at any time on this machine; 4–5 need the emulator and
 degrade to a printed SKIP with the reason, never to a silent pass. Getting 5 from
@@ -402,16 +406,17 @@ the server never saw, and a SKIP naming the responsible half otherwise.
 1. **PS3 net reply path** (§8) — **closed in W5-A** (`docs/server-port.md` §10.4:
    the RPCS3 server answers protocol-1300 probes). The same three ENet redirects
    are now in the *client* build too, which is what §11.1 is about.
-2. **RPCS3 client netplay** — **closed in W6-B** (§11): the guest joins a host
-   server and the server's own census sees it. What that run cannot show yet is
-   *gameplay*: the client is still on the server's "wrong map" (the map it is
-   told to load, `ac_arctic2`, is not in the staged `packages/`, and
-   `autodownload 0` is staged), so the 3-D world it renders is its local one and
-   no game state has been exchanged on the wire beyond SERVINFO/WELCOME/CONNECT.
-   A "plays" milestone needs (a) the map present on both sides and (b) a frame
-   loop that keeps running (the PASSING run reached frame 5 and `ps3shot`
-   presented a frame, but W6-A's RSX FIFO work is what makes that hold for
-   minutes rather than frames — §11.3).
+2. **RPCS3 client netplay** — **closed in W6-B** (§11, the join) and **closed
+   in W7-B** (§12, the gameplay on top of it). W6-B left the guest on the
+   server's "wrong map" (`ac_arctic2` was not staged, `autodownload 0`), so no
+   game state crossed the wire beyond SERVINFO/WELCOME/CONNECT. W7-B pins the
+   *server* to a staged map with `maprot`, drives the guest from the console and
+   measures the result: the census, the server ledger (`is now on the right
+   map`), ~18 position packets a second in the server's recorded demo, a
+   console-driven `suicide` that reaches the server, in-game `ps3shot` frames,
+   plus offline bots and demo playback on the same binary. The matrix and the
+   numbers are in `docs/gameplay.md`; what remains is a *second* client (for
+   `SV_SOUND`/`SV_SHOOT` between players) and hardware.
 3. **Account auth / master server.** A *listed* server (or one with
    `mandatory_auth:1`, the default) still requires a signed-in client: `sk` from
    `config/authprivate.cfg`, signed by the AC master server
@@ -723,3 +728,163 @@ Open, in the order they block a playable console game:
    `enet_ps3_recvmsg`, `enet_ps3_socketclose` still pass tagged handles and the
    64-bit msghdr). Both builds now bypass them, so this is cleanup for the
    overlay's owner, not a blocker.
+
+## 12. W7-B: gameplay across the emulator boundary (M3)
+
+W6-B stopped at "the guest is in the server's census". The next question is the
+one that decides whether this is a *game*: when both sides are on the same map,
+does the guest exchange gameplay, can it act, and do the offline paths work on
+the same binary? `scripts/rpcs3-gameplay.sh` runs all three legs (`join`, `bots`,
+`demo`) and collects the evidence; **`docs/gameplay.md`** is the full matrix and
+the numbers. This section is the part that belongs to netplay.
+
+### 12.1 Map agreement: pin the *server*, not the client
+
+The client cannot fetch a map on the console path (`autodownload 0`, no
+resolvable media server, §11.4), so the server has to run a map the guest has.
+`maprot` can do that with the documented `manual` keyword
+(`src/serverfiles.h`), and the server dumps its own decision to
+`logs/debug/maprot_debug_verbose.txt` before any client connects:
+
+```text
+build-ps3-logs/w7b/hostrun/w7b-maprot.cfg
+    * ctf|dm|htf|ktf|lss|osok|pf|surv|tdm|tktf|tlss|tosok|tpf|tsurv manual:1
+    ac_desert dm manual:0 time:1 minplayers:1
+```
+
+```text
+$ awk '/^maprot parameters for: /{m=$4} /modes_auto /{sub(/^  modes_auto /,""); print m": "$0}' \
+      build-ps3-logs/w7b/join-20261205-061552/hostrun/logs/debug/maprot_debug_verbose.txt | grep -v ': $'
+packages\maps\official\ac_desert: dm
+```
+
+44 maps scanned, one playable suggestion. `time:1` is part of the harness, not
+decoration: a round has to end for the server to finish and write its demo
+(`enddemorecord()` discards < 10 s of play), and that demo is the gameplay
+evidence in §12.2. The guest side is `scripts/rpcs3-stage-data.sh`
+(`--restore-maps` stages all 44 official maps as evidence, `--map ac_desert`
+parks 43 so the client's boot map is deterministic).
+
+With that in place the ledger reads:
+
+```text
+[127.0.0.1] client connected (--)
+[127.0.0.1] unarmed logged in (default), AC: -1302|1484
+[127.0.0.1] unarmed is on the wrong map: revision 0/0
+[127.0.0.1] unarmed is now on the right map: revision 19/12629
+```
+
+and the server's census (an `EXTPING_NAMELIST` it answers about itself) says
+`{"players": 1, "map": "ac_desert", "mode": 2 /* DM */, "protocol": 1300}`.
+The `wrong map` line is now transient: it is the guest's *local* map identity
+arriving before `SV_MAPCHANGE`.
+
+### 12.2 Gameplay on the wire: the demo census
+
+`demo_save:1` + `demo_path:demos/` (in `w7b-serverparams.cfg`) make the server
+record every round; a recording is a packet-level transcript of everything the
+server broadcast (`sendpacket(n<0)` → `recordpacket()`). W7-B added
+`netplay_probe.py demo` to decode one, so this is checkable without the emulator:
+
+```text
+$ python tools/tests/netplay_probe.py demo \
+      build-ps3-logs/w7b/join-20261205-061552/demos/20261205_0617_local_ac_desert_1min_DM.dmo
+  records : 1473 over 70.0 s (31719 bytes decoded)
+  messages:
+    SV_POSC2               1220      <- the guest's own position, ~17/s
+    SV_CLIENT               248
+    SV_DIED                   1      <- the console-driven suicide
+    SV_SETTEAM                1
+    SV_TIMEUP                 1
+    SV_WELCOME                1
+    SV_DEMOCHECKSUM           1
+```
+
+The same round in the W6-B run (the guest on the wrong map) contains four
+records and no gameplay at all — `SV_WELCOME`, `SV_CLIENT`, `SV_TIMEUP`,
+`SV_CDIS`. That contrast is the whole of §12.2: `c2sinfo()`'s position packets,
+`SV_CLIENT` state and a death event only appear once the maps agree.
+
+The guest sees the same thing from its side (`net-syscalls.txt`, from RPCS3's
+lv2 log): `sys_net_bnet_sendmsg` 5 432-6 858 per run, `bind`/`connect` once.
+`SV_SOUND`/`SV_SHOOT`/`SV_DAMAGE` do **not** appear, and that is expected with a
+single client: those messages exist to tell *other* players what one player did.
+They need a second client (host client or a second console) — `docs/gameplay.md`
+§6 item 2.
+
+### 12.3 Driving the guest: two cubescript traps
+
+The guest cannot be driven interactively under `--no-gui`, so the harness presses
+keys from `config/autoexec.cfg` (the key commands *are* engine commands:
+`src/physics.cpp` registers `forward`, `backward`, `left`, `right`, `jump`,
+`attack`, `crouch`; `suicide` is a client command). Two details cost a run each:
+
+1. **A quoted string, not a `[ ]` block**: cubescript evaluates a block when the
+   argument is fetched, so `sleep 12000 [ forward 1 ]` presses the key at
+   `exec()` time and then sleeps on the block's empty result. Symptom: ten sleeps
+   scheduled, all consumed, no `echo`, no input (`join-20261205-055454`).
+2. **The persist flag (third argument `1`)**: `resetmap()` calls
+   `resetsleep()`, which drops every non-persistent sleep, and a map load happens
+   at boot *and* again on the server's `SV_MAPCHANGE`. Symptom: the sleep queue
+   falls from 12 to 0 by frame 127 (`join-20261205-060759`, aborted).
+
+With both, the TTY shows `W7B-t12-forward-on … W7B-t57-attack-off-done` and the
+server answers `[127.0.0.1] unarmed suicided` — a client→server gameplay packet
+(`SV_SUICIDE`) that exists only because the console pressed a key, with the
+resulting `SV_DIED` broadcast in the demo of that round.
+
+### 12.4 Offline: bots and demo playback on the same binary
+
+Neither needs a server, so both are cheap regression checks for the client:
+
+```text
+$ grep -a "Waypoints for map\|Bot connected\|playing demo\|demo playback" \
+      build-ps3-logs/w7b/bots-20261205-063353/run/TTY.log.gz \
+      build-ps3-logs/w7b/demo-20261205-064013/run/TTY.log.gz
+Waypoints for map ac_desert loaded
+Bot Deathmatch: It's every man and A.I. for themselves! Dismantle those bots!
+Bot connected: Dodging_Bullet
+Bot connected: Tomahawk
+Bot connected: davek
+Bot connected: Kaltenberg
+Bot connected: zaiBan
+playing demo "demos/20261205_0621_local_ac_desert_0min_DM.dmo"
+demo playback finished
+```
+
+`mode 8` + `map <map> <minutes>` is the documented bot-game recipe
+(`config/admin.cfg` aliases `map` to a `SA_MAP` callvote, which a local server
+accepts) and `demo <name>` is the same alias with `mode -1` (`GMODE_DEMO`). One
+staging gotcha, fixed in W7-B: `bot/` (`bot_names.txt`, `bot_teams.txt`,
+`bot_skill.cfg`, `waypoints/*.wpt`) is game data at the AC root and has to be
+staged next to `config/`+`packages/`, otherwise the match runs with five bots
+called "Bot" and no waypoints.
+
+### 12.5 Artefacts and what is left
+
+| path (`build-ps3-logs/w7b/`) | what |
+|---|---|
+| `join-20261205-055454/` | same-map join, no scripted input: bright `ps3shot` frames (26 163 colours), 5 recorded rounds |
+| `join-20261205-061552/` | same-map join **with** scripted input: `SV_DIED`, census, ledger, `net-syscalls.txt` |
+| `join-20261205-064735/` | repeat of the previous run (PASS again), 8 frames |
+| `bots-20261205-062346/` vs `bots-20261205-063353/` | bots **before** and after staging `bot/` (nameless/static vs 5 named bots with waypoints) |
+| `demo-20261205-064013/` | demo playback on the guest |
+| `<run>/hostrun/` | each join run's server dir: `w7b-maprot.cfg`, `w7b-serverparams.cfg`, `logs/debug/maprot_debug_verbose.txt` (the maprot dump the awk one-liner above reads) |
+
+Open, in the order they block a playable console match:
+
+1. **A second client** — the only way to see `SV_SOUND`, `SV_SHOOT`,
+   `SV_DAMAGE`, `SV_EXPLODE` on the wire, and the only way to see a *netplay*
+   kill rather than a suicide.
+2. **Frame-dump freshness** — `ps3shot` dumps are valid 1280x720 scenes in one
+   run and near-black in the next, and consecutive dumps inside a run are
+   byte-identical, i.e. the readback returns stale content. Renderer owner
+   (W7-A), `docs/gameplay.md` §4.4.
+3. **Pinning the client binary** — concurrent waves relink
+   `build/out/ps3client/ac_client.self`; the 05:35 relink died on boot in
+   `cellGcmSetDefaultCommandBufferAndSegmentWordSize` (null import in RPCS3).
+   Use `scripts/rpcs3-gameplay.sh --self <known-good.self>`; the runs above are
+   sha256 `718672b4…38fe` (1 720 848 bytes).
+4. **Hardware**: `cellPad` input (the console path above bypasses the pad),
+   `cellAudio` for relayed sounds, a real LAN join, and `ps3shot` writing to a
+   real HDD.

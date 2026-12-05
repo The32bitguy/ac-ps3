@@ -101,22 +101,30 @@ Only `PARAM.SFO`, `ICON0.PNG`, `PIC1.PNG` and `USRDIR/EBOOT.BIN` come from the
 release. Everything else is a copy of the user's own installation; the engine
 creates `logs/` itself.
 
-### 2.3 The title ID in the code is one character longer (open item)
+### 2.3 The title ID in the code (fixed)
 
-`src/ps3platform.h:82` defines
+This section used to record a mismatch: `src/ps3platform.h` defined
 
 ```c
 #define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS300001/USRDIR"
 ```
 
-— `ACPS300001`, ten characters. A real PS3 title ID is **nine**
-(`ACPS30001`), which is what `PARAM.SFO` and any PKG `CONTENTID` must contain,
-so the docs and the packaging scripts use `ACPS30001`. The mismatch is
-harmless at runtime because the root probe falls through to PSL1GHT's
-`/app_home` (§3.1), which *is* the running app's own directory — but the
-one-line constant should be corrected to `/dev_hdd0/game/ACPS30001/USRDIR` in a
-wave where `src/` is in scope. `docs/server-port.md` §3.1/§5 quotes the same
-ten-character path.
+— `ACPS300001`, ten characters, while a real PS3 title ID is **nine**
+(`ACPS30001`), which is what `PARAM.SFO` and any PKG `CONTENTID` must contain.
+That was harmless at runtime because the root probe falls through to PSL1GHT's
+`/app_home` (§3.1), which *is* the running app's own directory.
+
+It is now corrected in the tree (`src/ps3platform.h:90`):
+
+```c
+#define ACPS3_DEFAULT_ROOT "/dev_hdd0/game/ACPS30001/USRDIR"
+```
+
+The dedicated server still gets its own value from the build
+(`build/Makefile.ps3:105`, `-DACPS3_DEFAULT_ROOT="/dev_hdd0/game/ACPS30002/USRDIR"`),
+which is why the two `EBOOT.BIN`s look for data in different title folders.
+Nothing in the release depends on this: the release is title-ID-clean either
+way, because `PARAM.SFO` and the folder names were always `ACPS30001`/`2`.
 
 ---
 
@@ -126,7 +134,8 @@ ten-character path.
 
 `acps3_probe_root()` (`src/ps3platform.cpp:421`) tries, in order:
 
-1. `ACPS3_DEFAULT_ROOT` = `/dev_hdd0/game/ACPS300001/USRDIR`
+1. `ACPS3_DEFAULT_ROOT` = `/dev_hdd0/game/ACPS30001/USRDIR` (client);
+   the dedicated server build overrides it to `…/ACPS30002/USRDIR`
 2. `/app_home` — what PSL1GHT mounts the running application's directory as
 
 A candidate is accepted only if **both** `config/` *and* `packages/` exist
@@ -184,9 +193,11 @@ PSL1GHT produces two kinds of SELF, and our Makefiles build both:
 | `build/out/ps3client/ac_client.fake.self` | `fself` (same Makefile) | "fake" SELF, no keys | what `build/Makefile.ps3` writes for the server, and the variant to try if a firmware refuses the CEX one |
 | `build/out/ps3/ac_server.self` | `fself` (`build/Makefile.ps3`) | "fake" SELF, no keys | CFW/HEN, RPCS3 — the shipped server default |
 
-The release ships `ac_client.self` (1 679 600 bytes) and `ac_server.self`
-(4 821 120 bytes), each renamed to `EBOOT.BIN`. Both are valid `SCE\0` SELFs;
-`scripts/package-release.sh` refuses anything that is not:
+The release ships `ac_client.self` (1 720 240 bytes in the current cut) and
+`ac_server.self` (4 819 624 bytes), each renamed to `EBOOT.BIN`. Sizes and
+hashes change with every relink (padding, §10 item 4); the numbers above are
+the §12 cut. Both are valid `SCE\0` SELFs; `scripts/package-release.sh` refuses
+anything that is not:
 
 ```
    SELF ok: build/out/ps3client/ac_client.self
@@ -449,10 +460,16 @@ Caveats, so nobody wastes a day on this:
 5. `scripts/package-release.sh --self-test` — the gate must pass one shape and
    refuse two.
 6. `scripts/package-release.sh --version 1.0.0` — writes the zip and prints its
-   sha256; publish that hash next to the download.
+   sha256; publish that hash next to the download. Run it twice: two runs on
+   the same inputs must print the same hash (§12.2).
 7. On a console: copy `ACPS30001`/`ACPS30002` to `/dev_hdd0/game/`, add the
-   user's own `config/` + `packages/`, launch. **Not yet done** — see §10.
-8. Distribution: the zip only. Never upload a `build/out/release/*-engine-only/`
+   user's own `config/` + `packages/`, launch. **Still not done** — no console
+   is available; see §10 and README "Known issues".
+8. Both SELFs must be newer than the last `src/` edit before you cut. Compare
+   `build/out/*/…self` timestamps against the sources (`find src -newer
+   build/out/ps3client/ac_client.elf`) — a stale `.elf` is silently reused by
+   `make`, and `make_self` will happily re-sign the old one (§12.1).
+9. Distribution: the zip only. Never upload a `build/out/release/*-engine-only/`
    tree that has had local media copied into it for testing; `--check-only`
    that tree first if you are unsure.
 
@@ -465,40 +482,56 @@ Verified (commands in this document, re-runnable):
 * `make-sfo.py` round-trips: it re-parses what it wrote and compares every
   field; `--dump` prints the layout; PSL1GHT's `sfo -l` reads the same file and
   agrees (`BOOTABLE 1`, `PARENTAL_LEVEL 3`, `RESOLUTION 63`,
-  `SOUND_FORMAT 279`, `TITLE_ID ACPS30001`).
+  `SOUND_FORMAT 279`, `TITLE_ID ACPS30001`). Both were re-run on the current
+  cut (§12.3).
 * Integer endianness and layout conventions match a retail PARAM.SFO and the
   SDK's generator (§5.1).
 * `package-release.sh` assembles a complete 11-entry release, generates valid
   PNGs (CRCs checked, 320×176 and 1920×1080, colour type 2), writes
-  `SHA256SUMS.txt`, and gates the tree both ways (§7.2, §7.3).
+  `SHA256SUMS.txt`, and gates the tree both ways (§7.2, §7.3; the current run
+  is in §12).
+* Both shipped SELFs boot on RPCS3 and execute code: the server binds UDP
+  28762–28764/28771 and answers a protocol-1300 info probe, the client (with
+  data staged) loads a map and presents rendered frames, and the client joins a
+  host server (`docs/rpcs3-testing.md` §3, `docs/netplay.md` §11). What this
+  does **not** prove is CFW/HEN signing acceptance, because RPCS3 does not
+  check signatures.
 
 Not verified — do not claim otherwise:
 
-* No `.self` has been booted: RPCS3 still does not start the guest PPU thread
-  (W3-A) and there is no console here. Everything above is file-format and
-  layout evidence.
+* **No `.self` has been booted on a PS3.** There is no console here; every
+  runtime claim is RPCS3. The first console boot is also the first test of the
+  folder install, `PARAM.SFO` interpretation by the XMB and the loader.
 * The icons are generated placeholders; nobody has looked at them on a TV.
 * The PKG path (§8) is documented from the toolchain, not exercised.
+* Nothing has been heard through cellAudio on hardware, and no pad has been
+  used on hardware (host tests only).
 
 Open items:
 
-1. `ACPS3_DEFAULT_ROOT` says `ACPS300001` (10 chars) while the docs and
-   `PARAM.SFO` use `ACPS30001` (9) — one-line fix in `src/ps3platform.h:82`
-   plus the quote in `docs/server-port.md` §3.1; `src/` is not W3-D's to edit.
-   Runtime impact: none, `/app_home` covers it (§3.1).
+1. ~~`ACPS3_DEFAULT_ROOT` says `ACPS300001`~~ — **fixed** in `src/ps3platform.h:90`
+   (`ACPS30001`, §2.3). Three documents still quote the old ten-character path
+   as the root probe (`docs/server-port.md` §3.1/§5,
+   `docs/renderer-integration.md` §12, `docs/rpcs3-testing.md` §3): the
+   behaviour is unchanged (`/app_home` covers it), the quotes are stale. Their
+   owners should update them.
 2. No user-facing data-path setting; `acps3_set_root()` is unused. A
    `-dataroot=<dir>` argument or an `ACPS3_ROOT` env var read in
    `acps3_platform_init()` would make "keep the official install elsewhere"
    real.
 3. The default client artifact is the CEX-signed `ac_client.self`; once a
    console is available, decide from evidence whether the fake-signed
-   `ac_client.fake.self` should be the shipped default (§4).
+   `ac_client.fake.self` should be the shipped default (§4). The server ships
+   the `fself` variant because that is what `make -f build/Makefile.ps3 self`
+   produces for it; both are "already signed" for CFW purposes.
 4. `make_self`/`fself` inject fresh padding, so the shipped `EBOOT.BIN` hash
    changes per build while the `.elf` is reproducible — publish the zip hash,
    not a promise of bit-reproducible SELFs (`docs/build-ps3.md` §9).
 5. Server title: no way to pass `-dedicated` arguments from the XMB, which is
    the whole reason for `ACPS30002`; if a launcher ever passes args, the second
    title can be dropped.
+6. The zip's `README.txt` describes the folder install only. If a PS3 user
+   cannot enable FTP, the PKG recipe (§8) is the fallback and is untested.
 
 ---
 
@@ -699,3 +732,235 @@ Regenerating the zip once those land is one command and needs no edits here:
 bash scripts/wsl.sh -c '. scripts/ps3dev-env.sh && make -f build/Makefile.ps3client all'
 bash scripts/package-release.sh            # prints the new sha256
 ```
+
+---
+
+## 12. Wave-7 re-cut: post-M2 binaries, gated and hashed (W7-C)
+
+The §11 zip was cut while the wave-6 renderer fixes were *uncommitted*; this cut
+is the first one whose inputs are the **committed** wave-6 tree, i.e. the first
+zip that carries the client that actually renders a map frame on RPCS3 (M2).
+
+### 12.1 Provenance and inputs
+
+* `git HEAD = 8bcbb85` ("PLAN: wave-6 results (M2 closed) + wave-7 dispatch"),
+  working tree **clean** at link time except for this wave's own
+  `scripts/package-release.sh` text edit (§12.6).
+* Both binaries were rebuilt through `scripts/wsl.sh` on that tree:
+
+```console
+$ bash scripts/wsl.sh -c '. scripts/ps3dev-env.sh >/dev/null 2>&1; make -f build/Makefile.ps3client all'
+/opt/ps3dev/bin/make_self build/out/ps3client/ac_client.sprx.elf build/out/ps3client/ac_client.self
+...
+/opt/ps3dev/bin/fself     build/out/ps3client/ac_client.sprx.elf build/out/ps3client/ac_client.fake.self
+$ bash scripts/wsl.sh -c '. scripts/ps3dev-env.sh >/dev/null 2>&1; make -f build/Makefile.ps3 self'
+...
+sprxlinked build/out/ps3/ac_server.sprx.elf
+/opt/ps3dev/bin/fself build/out/ps3/ac_server.sprx.elf build/out/ps3/ac_server.self
+built build/out/ps3/ac_server.self
+```
+
+Full logs: `build-ps3-logs/w7c/client-build.log`, `…/server-build.log`.
+
+| input | size | `.self` sha256 (as shipped) | `.elf` sha256 |
+|---|---|---|---|
+| `build/out/ps3client/ac_client.self` | 1 720 240 | `9d063ea3630d296d1c02a4fd0402246a220570c6d154eed082718cc05fcb988a` | `8020cbd23b2ca00ed9afc6b0dd73100f048af1457c36acd4c02567177df45095` |
+| `build/out/ps3/ac_server.self` | 4 819 624 | `bccf707cff9c4a9b82adeeda4917c2884921425d81b6b533de5aa087f8424a20` | `3b23f30b7abe4b27b5ec2405675126cbc8a6287958ebd475f8cf7e7da097cad0` |
+
+The client `.elf` was already current for this tree (`make` had nothing to
+recompile; `find src -newer build/out/ps3client/ac_client.elf` is empty), so
+only the signing step re-ran. It re-ran *twice* — once here (05:10 UTC) and once
+when a concurrent wave-7 build re-signed the same `.elf` (05:12 UTC) — and
+`make_self` adds fresh padding each time, so the first signature hashed
+`0d7b882d…` and the one that ended up in the zip hashes `9d063ea3…`. That is the
+same engine binary both times (`ac_client.elf` unchanged at 04:52,
+`8020cbd2…`), and it is exactly why §10 item 4 says to compare the `.elf`, never
+the `.self`. The value in the table is the file the archive carries.
+
+Difference from the §11 cut, stated so the docs are not silently rewritten: the
+client `.elf` changed (`23f22ae9…` → `8020cbd2…`) and the server `.elf` changed
+(`b1da42ec…` → `3b23f30b…`) because wave 6 landed the ps3gl FIFO/readback work
+after that snapshot.
+
+### 12.2 The cut (two identical runs)
+
+```console
+$ bash scripts/package-release.sh
+== 5/5  MEDIA POLICY CHECK (engine-only distribution)
+   files scanned : 10
+   hash denylist : 1834 files from vendor/AC/packages, vendor/AC/config, vendor/AC/demos, vendor/AC/mods, vendor/AC/bot
+   manifest audio      matches (160 files)
+   manifest crosshairs matches (16 files)
+   manifest maps       matches (92 files)
+   manifest misc       matches (50 files)
+   manifest models     matches (928 files)
+   manifest textures   matches (516 files)
+   PASS: no AssaultCube game media in build/out/release/ac-ps3-1.0.0-engine-only
+   SHA256SUMS.txt: 10 entries
+
+== zip
+   build/out/release/ac-ps3-1.0.0-engine-only.zip (11 entries, 3450512 bytes)
+
+== post-zip check: names inside the archive
+   11 entries inspected
+   PASS: archive contains no game media
+
+== done
+   sha256  : 4b7081e36de74080bfc0d0c097e91e2eb2d0735be4be582e0cc342d2230f3d07
+   size    : 3450512 bytes
+```
+
+A second run on the same inputs printed the same `sha256` (checked with
+`sha256sum` on both archives), so the determinism claim of §7 still holds.
+
+### 12.3 Contents
+
+```text
+      1948  ac-ps3-1.0.0-engine-only/ACPS30001/ICON0.PNG
+       828  ac-ps3-1.0.0-engine-only/ACPS30001/PARAM.SFO
+     12557  ac-ps3-1.0.0-engine-only/ACPS30001/PIC1.PNG
+   1720240  ac-ps3-1.0.0-engine-only/ACPS30001/USRDIR/EBOOT.BIN
+      1948  ac-ps3-1.0.0-engine-only/ACPS30002/ICON0.PNG
+       840  ac-ps3-1.0.0-engine-only/ACPS30002/PARAM.SFO
+     12557  ac-ps3-1.0.0-engine-only/ACPS30002/PIC1.PNG
+   4819624  ac-ps3-1.0.0-engine-only/ACPS30002/USRDIR/EBOOT.BIN
+      1624  ac-ps3-1.0.0-engine-only/NOTICE.txt
+      3254  ac-ps3-1.0.0-engine-only/README.txt
+      1000  ac-ps3-1.0.0-engine-only/SHA256SUMS.txt
+```
+
+`SHA256SUMS.txt` as shipped:
+
+```text
+731d78e5f5e949ac48d2a6e305d322e5203fb03a9b9263324bf63f723c75bbab  ACPS30001/ICON0.PNG  (1948 bytes)
+26823d219285ef0a504251200eabdc890e460ca65482e43ff5d32f84a3a69b5e  ACPS30001/PARAM.SFO  (828 bytes)
+65f4e81b45be34f3c6a7c41600b2085e7af000bcc28c478818ee5dddbb11a9b4  ACPS30001/PIC1.PNG  (12557 bytes)
+9d063ea3630d296d1c02a4fd0402246a220570c6d154eed082718cc05fcb988a  ACPS30001/USRDIR/EBOOT.BIN  (1720240 bytes)
+731d78e5f5e949ac48d2a6e305d322e5203fb03a9b9263324bf63f723c75bbab  ACPS30002/ICON0.PNG  (1948 bytes)
+82653d8c85773c89b6aae7dd1427080b5d08d793a5c4dc98e5da3d4277c404f1  ACPS30002/PARAM.SFO  (840 bytes)
+65f4e81b45be34f3c6a7c41600b2085e7af000bcc28c478818ee5dddbb11a9b4  ACPS30002/PIC1.PNG  (12557 bytes)
+bccf707cff9c4a9b82adeeda4917c2884921425d81b6b533de5aa087f8424a20  ACPS30002/USRDIR/EBOOT.BIN  (4819624 bytes)
+fd3ca253f46ee0e9af1500e14a9d0e31c1538d799a11275d68d5f4807cabd78d  NOTICE.txt  (1624 bytes)
+d7586b2e41ce20902a819020414fddf4dc32ea9727de80e97c7c8d1484df9079  README.txt  (3254 bytes)
+```
+
+Icons and `NOTICE.txt` hashes are unchanged from §11 (same generator, same
+text); `README.txt` changed because of §12.6.
+
+### 12.4 The gate says no, two more times
+
+```console
+$ bash scripts/package-release.sh --self-test
+SELF-TEST 1/3: clean release must pass
+   ok (exit 0) -- log: build/out/release/selftest.pass.log
+SELF-TEST 2/3: a renamed game file must be caught (hash rule)
+   ok (refused) -- log: build/out/release/selftest.hash.log
+SELF-TEST 3/3: a game file under packages/ must be caught (path rule)
+   ok (refused) -- log: build/out/release/selftest.path.log
+
+SELF-TEST OK: media check passes a clean tree and refuses both leak shapes.
+       MEDIA LEAK: 1 file(s) in …/leak-hash/… are AssaultCube game data:
+         - ACPS30001/USRDIR/zz-leak-probe.bin  (identical to vendor/AC/packages/misc/bullethole.png (game media renamed))
+       MEDIA LEAK: 1 file(s) in …/leak-path/… are AssaultCube game data:
+         - ACPS30001/USRDIR/packages/bullethole.png  (path component 'packages' is AssaultCube data)
+```
+
+### 12.5 `PARAM.SFO` on this cut, read by both parsers
+
+`python scripts/make-sfo.py --dump build/out/release/ac-ps3-1.0.0-engine-only/ACPS30001/PARAM.SFO`:
+
+```text
+  size 828 bytes, 13 entries, PSF version 0x00000101, key table @0xe4, data table @0x168
+  KEY                VALUE                 FMT    LEN/MAX
+  APP_VER            01.00                 utf8   6/8
+  ATTRIBUTE          0 (0x00000000)        int    4/4
+  BOOTABLE           1 (0x00000001)        int    4/4
+  CATEGORY           HG                    utf8   3/4
+  CONTENT_ID         UP0001-ACPS30001_00-0 utf8   37/40
+  LICENSE            AssaultCube PS3 engin utf8   351/352
+  PARENTAL_LEVEL     3 (0x00000003)        int    4/4
+  PS3_SYSTEM_VER     04.9300               utf8   8/8
+  RESOLUTION         63 (0x0000003f)       int    4/4
+  SOUND_FORMAT       279 (0x00000117)      int    4/4
+  TITLE              AssaultCube PS3       utf8   16/16
+  TITLE_ID           ACPS30001             utf8   10/12
+  VERSION            01.00                 utf8   6/8
+  layout: OK
+```
+
+The SDK reader (`/opt/ps3dev/bin/sfo`, which did not write the file), via
+`scripts/wsl.sh`:
+
+```text
+--- client ---
+{'APP_VER': '01.00', 'ATTRIBUTE': 0, 'BOOTABLE': 1, 'CATEGORY': 'HG',
+ 'CONTENT_ID': 'UP0001-ACPS30001_00-0000000000000000', 'LICENSE': 'AssaultCube PS3 engine-only port. …',
+ 'PARENTAL_LEVEL': 3, 'PS3_SYSTEM_VER': '04.9300', 'RESOLUTION': 63,
+ 'SOUND_FORMAT': 279, 'TITLE': 'AssaultCube PS3', 'TITLE_ID': 'ACPS30001', 'VERSION': '01.00'}
+--- server ---
+{'APP_VER': '01.00', 'ATTRIBUTE': 0, 'BOOTABLE': 1, 'CATEGORY': 'HG',
+ 'CONTENT_ID': 'UP0001-ACPS30002_00-0000000000000000', 'LICENSE': 'AssaultCube PS3 engine-only port. …',
+ 'PARENTAL_LEVEL': 3, 'PS3_SYSTEM_VER': '04.9300', 'RESOLUTION': 63,
+ 'SOUND_FORMAT': 279, 'TITLE': 'AssaultCube PS3 Dedicated', 'TITLE_ID': 'ACPS30002', 'VERSION': '01.00'}
+```
+
+Every field agrees between the two readers and with §5.1's retail comparison.
+
+### 12.6 The only packaging change in this wave
+
+`README.txt` used to say "the EBOOT.BIN is fake-signed (fself)" for **both**
+titles. That is true of `ACPS30002` and false of `ACPS30001`, which ships the
+CEX-signed client. The generator (`scripts/package-release.sh`,
+`write_readme_txt()`) now says:
+
+```text
+* CFW: both EBOOT.BIN files are already signed, so nothing has to be signed
+  again on your side.  ACPS30001 carries the client, signed with make_self
+  (CEX); ACPS30002 carries the dedicated server, fake-signed with fself.  Every
+  CFW with signature checks disabled accepts both.
+```
+
+No other line of the script changed; the gate, the manifest fingerprint and the
+zip layout are untouched.
+
+### 12.7 Version: stays 1.0.0 (decision)
+
+The zip is named `ac-ps3-1.0.0-engine-only.zip` again, on purpose:
+
+* nothing user-visible was added between §11 and §12 — M2 closed (the client
+  renders, the server answers, the client joins), which is a **quality** fix on
+  the same feature set, not a new feature;
+* wave 7's remaining work (fog, water reflection cost, FIFO/perf polish,
+  gameplay traffic, bots/demos) is exactly what a *next* version should label;
+* the hash, not the version string, identifies a build (§10 item 4), and both
+  hashes are recorded in this document.
+
+Bump the version when M3 (playable client) closes, and record the milestone
+commit next to the hash the way §11 and §12 do.
+
+### 12.8 Host suites re-run on this tree
+
+| suite | result |
+|---|---|
+| `run_endian_test.sh` | 393 checks, 0 failures |
+| `glshim_test.sh` | 106 checks, 0 failures |
+| `audio_test.sh` | 56 checks, 0 failures |
+| `audio_integration_test.sh` | 27 checks, 0 failures |
+| `input_test.sh` | 251 checks, 0 failures |
+| `security_test.sh` | 346 checks, 0 failures |
+| `shot_test.sh` | 47 checks, 0 failures |
+
+`glshim` is green on this tree (it was red while wave 6 was still editing
+`src/ps3gl/`). Three MinGW suites needed `rm -rf build/out/<suite>/` first,
+because they had picked up WSL-linked objects and died with `Exec format
+error`; that is a local build-directory artefact, not a test result.
+
+### 12.9 Still open after this cut
+
+Unchanged from §10, and repeated here because it decides whether the zip is
+shippable: **no console boot, no audible audio, no real RSX timing, no
+hardware pad, no PKG.** The zip is a correct, gated, hashed engine-only package
+whose two SELFs are known to boot and run under RPCS3; it is not a promise of
+CFW/HEN acceptance. The rendering gaps (fog, water reflection, shadows, flat
+lighting) and M3's gameplay work are listed in the README's "Known issues" and
+tracked in `docs/PLAN.md` "Project status".

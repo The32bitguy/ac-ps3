@@ -195,3 +195,78 @@ Pre-existing upstream (fix where cheap, wave 4 W4-C; else documented risk):
 - Emulator for testing: `%USERPROFILE%\Downloads\rspc3\rpcs3.exe`
 - GitHub user with more PS3 ports: https://github.com/Mayo1970 (IoQuake3-PS3,
   halo-ce-ps3, melee-ps3, xash3d-fwgs, …)
+
+---
+
+## Project status (final, wave 7)
+
+Recorded when the wave-7 release re-cut was made (`HEAD = 8bcbb85`,
+2026-12-05). Everything below is checkable from the tree: every claim names the
+commit and the file or log that carries the evidence.
+
+### Milestones
+
+| ID | milestone | state | commit | evidence |
+|---|---|---|---|---|
+| M0 | Foundation | **closed** | `7d05ee0` | wave-1 results above; `docs/porting-map.md`, `docs/build-ps3.md`, `docs/endian-audit.md` (393 checks), `docs/renderer-architecture.md` (68 checks), `docs/audio-port.md` (46 checks), `docs/server-port.md` (host server, protocol 1300) |
+| M1 | Server on PS3 | **closed** | `22a051d` | `ac_server.self` boots on RPCS3, binds UDP 28762–28764/28771, answers a protocol-1300 info probe in 2 s, `serverslice alive`, 44 maps; logs in `build-ps3-logs/w5a/`, `docs/server-port.md` |
+| M2 | Client first frame | **closed** | `2b866ce` | client renders a map on RPCS3: 10 000+ frames, no RSX thread death, `ps3shot_1..5.png` 1280x720 verified scene, `[ps3perf] 60 fps vsync / draw 2.0 ms`; `build-ps3-logs/w6a2/`, `docs/renderer-integration.md` §12.8 |
+| M3 | Playable client | **in progress** | partial at `656e1d9` | join proven (proto 1300, server census `players:1, namelist:[unarmed]`): `build-ps3-logs/w6b/part-b-pass/`, `docs/netplay.md` §11. Gameplay traffic, bots and demos are wave-7 work (W7-B) and have not landed at the time of this table. |
+| M4 | Package & release | **closed** | this wave (uncommitted at writing; last commit `8bcbb85`) | `build/out/release/ac-ps3-1.0.0-engine-only.zip`, 3 450 512 B, sha256 `4b7081e3…`, gate PASS, two-parser `PARAM.SFO` check, `docs/packaging.md` §11 (wave-6 cut) + §12 (this cut), README "Known issues" |
+
+M4's exit criteria (engine-only `.self`, install docs, media policy verified,
+README, known-issues list) are met. **No milestone requires a console boot**, so
+"closed" never means "runs on a PS3": nothing has been booted on hardware, and
+that stays the project's top unverified item (`docs/packaging.md` §10).
+
+### Test suite totals (re-run on this tree)
+
+| suite | checks | failures |
+|---|---|---|
+| endian | 393 | 0 |
+| glshim | 106 | 0 |
+| audio | 56 | 0 |
+| audio_integration | 27 | 0 |
+| input | 251 | 0 |
+| security | 346 | 0 |
+| shot | 47 | 0 |
+| **total** | **1 226** | **0** |
+
+Plus non-suite gates: `scripts/host-client-build.sh` + `tools/tests/render_smoke.sh`
+(host GL render, Xvfb/llvmpipe), `scripts/netplay-host-test.sh` (host↔host
+protocol-1300 PASS), `scripts/netplay-rpcs3-test.sh --only b`
+(RPCS3 client → host server), `scripts/package-release.sh --self-test`
+(media gate pass/refuse/refuse). CI (`.github/workflows/ci.yml`) runs the same
+suites on `ubuntu-latest` but **has never been executed on a runner**.
+
+### Remaining work, in the order that unblocks a playable console game
+
+1. **M3 gameplay on the wire** — with map agreement, exercise `SV_POS`,
+   `SV_CLIENT`, `c2sinfo`, `SV_SOUND`; then offline bots and demo playback on
+   RPCS3 (`docs/netplay.md` §11.5 items 1–2).
+2. **Frame-loop survival under load** — the wave-6 render run is 10k+ frames at
+   60 fps, but the FIFO still wraps 2–4 times per frame until
+   `gcmSetDefaultCommandBufferAndSegmentWordSize` is called before `SDL_Init`
+   (W7-A), and gameplay adds traffic on top.
+3. **Visual parity** — fog (no program consumes the uniforms), water
+   reflection cost (`GL_ARB_fragment_program` init order), flat-lighting
+   `modulate` fallback in world batches, and `dynshadow`/stencil shadows
+   (`docs/renderer-integration.md` §12.7 V1–V6, §12.9).
+4. **Hardware validation** — first CFW/HEN boot, audible cellAudio, DS3 on a
+   real console, real RSX timing, XMB icon quality, PKG path
+   (`docs/packaging.md` §8, §10).
+5. **Tooling debt** — CI has not run; a diagnostics-off client build does not
+   link (`docs/renderer-integration.md` §12.9 X1); `docs/server-port.md`,
+   `docs/renderer-integration.md` and `docs/rpcs3-testing.md` still quote the
+   old ten-character `ACPS300001` root path (`docs/packaging.md` §2.3, §10
+   item 1); `acps3_set_root()` has no user-facing switch.
+
+### Release history
+
+| cut | zip sha256 | size | client `.elf` | server `.elf` |
+|---|---|---|---|---|
+| wave 6 (W6-D, `docs/packaging.md` §11) | `cec15d5c5cd6700b82199a5100b16252cc54552a961dd9ca4942a40ba1b6ea72` | 3 445 817 | `23f22ae9…` | `b1da42ec…` |
+| wave 7 (W7-C, `docs/packaging.md` §12) | `4b7081e36de74080bfc0d0c097e91e2eb2d0735be4be582e0cc342d2230f3d07` | 3 450 512 | `8020cbd2…` | `3b23f30b…` |
+
+Version stays **1.0.0** for both cuts: no user-visible feature was added between
+them, only renderer correctness. Bump on M3.

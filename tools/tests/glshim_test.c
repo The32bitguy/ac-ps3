@@ -9,14 +9,17 @@
  *   3. push/pop stack depth and restore
  *   4. a textured quad with texenv MODULATE  -> 1 batch, 4 verts, key modulate
  *   5. a dual-TMU lightmap pass (MODULATE2)   -> key dual_modulate
- *   6. AC's overbright setuptmu(0,"T * P x 2") -> key overbright2x
- *   7. alpha-blended particles with AC's explosion texenv pair
+ *   6. AC's overbright setuptmu(0,"T * P x 2") -> key overbright2x, and again
+ *      with the *dirty* Arg2 the engine really leaves behind (the state that
+ *      signed as 00000000aa42c1a1 on RPCS3 and flattened every world batch)
+ *   7. AC's water reflection texenv pair -> key interp_refl
+ *   8. alpha-blended particles with AC's explosion texenv pair
  *      (setuptmu(0,"C * T","= Ca") + setuptmu(1,"P * Ta x 4")) -> key mod_alpha
- *   8. scissor + blend state land in the GL state block
- *   9. the GL_TEXTURE projective matrix is applied to emitted texcoords
- *  10. a display list records a draw and replays it
- *  11. glReadPixels fills the caller's buffer
- *  12. frame counters (batches, verts, ring bytes, peak batch)
+ *   9. scissor + blend state land in the GL state block
+ *  10. the GL_TEXTURE projective matrix is applied to emitted texcoords
+ *  11. a display list records a draw and replays it
+ *  12. glReadPixels fills the caller's buffer
+ *  13. frame counters (batches, verts, ring bytes, peak batch)
  *
  * Build + run: tools/tests/glshim_test.sh
  */
@@ -226,9 +229,14 @@ static unsigned char *level_source(int w, int h, int level)
     return src;
 }
 
+/* The word a texture level's first texel must hold.  Textures are RSX
+ * A8R8G8B8 *surfaces* (bytes A,R,G,B in memory, ps3gl_pack_texel()), not vertex
+ * attributes (bytes R,G,B,A, ps3gl_pack_color*()).  Getting that wrong is
+ * silent in a unit test and violet on screen: docs/renderer-integration.md
+ * section 13.1. */
 static uint32_t level_texel(int level)
 {
-    return ps3gl_pack_color_ub((uint8_t)level, (uint8_t)level, (uint8_t)level, 255);
+    return ps3gl_pack_texel((uint8_t)level, (uint8_t)level, (uint8_t)level, 255);
 }
 
 /* Upload level 0 plus the rest of the chain of a w x h image, one glTexImage2D
@@ -443,6 +451,98 @@ int main(void)
           "AC setuptmu(0,\"T * P x 2\") resolved to overbright2x");
     checkf("rgb scale 2 is live", ps3gl_rs_scale_rgb(), 2.0f, 1e-6f);
     glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+
+    /* ------------------------------------------------------------ */
+    /* 8b. the world pass as the *engine* actually leaves it          */
+    /* ------------------------------------------------------------ */
+    /* texture.cpp:parsetmufunc() only writes the sources and operands its string
+     * names, and setuptmu() commits what changed -- so TMU0's Arg2 is whatever
+     * the last setuptmu() left there.  water.cpp:167 ("T , K @ Ca") leaves
+     * PRIMARY/SRC_ALPHA, and the world pass that follows ("T * P x 2") then
+     * signs as sig0=00000000aa42c1a1: MODULATE{TEXTURE,PREVIOUS,PRIMARY}
+     * {SRC_COLOR,SRC_COLOR,SRC_ALPHA} x2.  No registry row matched it, every
+     * world batch of every map drew with plain modulate (no overbright) and the
+     * picture was flat on RPCS3 (docs/renderer-integration.md §13.1).
+     *
+     * The state below is exactly that signature; Arg2 is dead for MODULATE and
+     * must not take part in the lookup. */
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB_ARB, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB_ARB, GL_TEXTURE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB_ARB, GL_PREVIOUS_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE2_RGB_ARB, GL_PRIMARY_COLOR_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB_ARB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB_ARB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND2_RGB_ARB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE_ARB, 2);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA_ARB, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA_ARB, GL_TEXTURE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_ALPHA_ARB, GL_PREVIOUS_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE2_ALPHA_ARB, GL_CONSTANT_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA_ARB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_ALPHA_ARB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND2_ALPHA_ARB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 1);
+
+    quad(0.0f, 0.0f, 48.0f, 48.0f);
+    check(!strcmp(ps3gl_shader_name_current(), "overbright2x"),
+          "the engine's real world state (dirty Arg2, sig aa42c1a1) resolves to overbright2x");
+    check(ps3gl_stats()->texenv_unknown == 0,
+          "the engine's real world state is not a texenv fallback");
+
+    /* ------------------------------------------------------------ */
+    /* 8b2. the same signature with the offending leftover *absent*,  */
+    /*      so a future change cannot fix one and break the other     */
+    /* ------------------------------------------------------------ */
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE2_RGB_ARB, GL_CONSTANT_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND2_RGB_ARB, GL_SRC_COLOR);
+    quad(0.0f, 0.0f, 48.0f, 48.0f);
+    check(!strcmp(ps3gl_shader_name_current(), "overbright2x"),
+          "the clean world state still resolves to overbright2x");
+
+    /* ------------------------------------------------------------ */
+    /* 8c. water reflection pair (water.cpp:167 + TMU1 "P , T @ C~a") */
+    /* ------------------------------------------------------------ */
+    /* TMU0 "T , K @ Ca" with the alpha half "Ka * P~a" */
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB_ARB, GL_INTERPOLATE_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB_ARB, GL_TEXTURE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB_ARB, GL_CONSTANT_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE2_RGB_ARB, GL_PRIMARY_COLOR_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB_ARB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB_ARB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND2_RGB_ARB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE_ARB, 1);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA_ARB, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA_ARB, GL_CONSTANT_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_ALPHA_ARB, GL_PREVIOUS_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA_ARB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_ALPHA_ARB, GL_ONE_MINUS_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 1);
+
+    /* TMU1 "P , T @ C~a" */
+    glActiveTexture(GL_TEXTURE1_ARB);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, tex1);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB_ARB, GL_INTERPOLATE_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB_ARB, GL_PREVIOUS_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB_ARB, GL_TEXTURE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE2_RGB_ARB, GL_PRIMARY_COLOR_ARB);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB_ARB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB_ARB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND2_RGB_ARB, GL_ONE_MINUS_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE_ARB, 1);
+    glActiveTexture(GL_TEXTURE0_ARB);
+
+    quad(0.0f, 0.0f, 16.0f, 16.0f);
+    check(!strcmp(ps3gl_shader_name_current(), "interp_refl"),
+          "water reflection texenv pair resolved to interp_refl");
+
+    glActiveTexture(GL_TEXTURE1_ARB);
+    glDisable(GL_TEXTURE_2D);
+    glActiveTexture(GL_TEXTURE0_ARB);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 
     /* ------------------------------------------------------------ */
@@ -855,6 +955,32 @@ int main(void)
         }
 
         glDisableClientState(GL_VERTEX_ARRAY);
+    }
+
+    /* ------------------------------------------------------------ */
+    /* 13d. texel byte order (RSX A8R8G8B8 surface vs GL vertex attr) */
+    /* ------------------------------------------------------------ */
+    /* A texture block holds 0xAARRGGBB, i.e. bytes A,R,G,B in big-endian
+     * memory.  The vertex-attribute packer is one byte away from that
+     * (ps3gl_pack_color*() -> bytes R,G,B,A); using it for texels makes the RSX
+     * read A=R, R=G, G=B, B=255, so every texture gains a saturated blue
+     * channel -- the violet world of docs/renderer-integration.md 13.1. */
+    {
+        static const unsigned char px[3] = { 0x11, 0x22, 0x33 };
+        ps3gl_texture_t *t;
+        GLuint probe = 0;
+
+        glGenTextures(1, &probe);
+        glBindTexture(GL_TEXTURE_2D, probe);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 1, 1, 0, GL_RGB,
+                     GL_UNSIGNED_BYTE, px);
+        t = ps3gl_texture_find(probe);
+        check(t != NULL && t->data != NULL, "1x1 RGB probe uploaded");
+        check(t && t->data && ((const uint32_t *)t->data)[0] == 0xFF112233u,
+              "a texel is stored A,R,G,B (RSX A8R8G8B8), not R,G,B,A");
+        check(ps3gl_pack_texel(1, 2, 3, 4) == 0x04010203u,
+              "the texel packer puts alpha in the most significant byte");
+        glDeleteTextures(1, &probe);
     }
 
     /* ------------------------------------------------------------ */

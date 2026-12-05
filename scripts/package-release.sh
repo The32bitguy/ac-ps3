@@ -412,8 +412,10 @@ USRDIR does not exist.
 
 NOTES
 -----
-* CFW: the EBOOT.BIN is fake-signed (fself), which every CFW with signature
-  checks disabled accepts.
+* CFW: both EBOOT.BIN files are already signed, so nothing has to be signed
+  again on your side.  ACPS30001 carries the client, signed with make_self
+  (CEX); ACPS30002 carries the dedicated server, fake-signed with fself.  Every
+  CFW with signature checks disabled accepts both.
 * HEN: works the same way on HEN that allows homebrew launch; if your HEN build
   refuses the folder app, launch USRDIR/EBOOT.BIN from a file manager that loads
   SELF/ELF directly (multiMAN, webMAN).

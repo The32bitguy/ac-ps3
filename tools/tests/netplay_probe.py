@@ -45,6 +45,34 @@ import time
 
 PROTOCOL_VERSION = 1300          # SERVER_PROTOCOL_VERSION, src/protocol.h
 EXT_VERSION = 104                # src/protocol.h
+DEMO_HEADER_SIZE = 428   # sizeof(struct demoheader) = 426 + 2 bytes of
+                         # tail padding (4-byte alignment), src/protos.h
+
+# The SV_* enum, src/protocol.h, in order (index == message type byte).  Used by
+# the `demo` subcommand to name the packets a recorded match contains.
+SVNAMES = [
+    "SV_SERVINFO", "SV_SERVINFO_RESPONSE", "SV_SERVINFO_CONTD", "SV_WELCOME",
+    "SV_INITCLIENT", "SV_POS", "SV_POSC", "SV_POSC2", "SV_POSC3", "SV_POSC4",
+    "SV_POSN", "SV_TEXT", "SV_TEAMTEXT", "SV_TEXTME", "SV_TEAMTEXTME",
+    "SV_TEXTPRIVATE", "SV_SOUND", "SV_VOICECOM", "SV_VOICECOMTEAM", "SV_CDIS",
+    "SV_SHOOT", "SV_EXPLODE", "SV_SUICIDE", "SV_AKIMBO", "SV_RELOAD", "SV_GIBDIED",
+    "SV_DIED", "SV_GIBDAMAGE", "SV_DAMAGE", "SV_HITPUSH", "SV_SHOTFX",
+    "SV_THROWNADE", "SV_TRYSPAWN", "SV_SPAWNSTATE", "SV_SPAWN", "SV_SPAWNDENY",
+    "SV_FORCEDEATH", "SV_RESUME", "SV_DISCSCORES", "SV_TIMEUP", "SV_EDITENT",
+    "SV_ITEMACC", "SV_MAPCHANGE", "SV_ITEMSPAWN", "SV_ITEMPICKUP", "SV_PING",
+    "SV_PONG", "SV_CLIENTPING", "SV_EDITMODE", "SV_EDITXY", "SV_EDITARCH",
+    "SV_EDITBLOCK", "SV_EDITD", "SV_EDITE", "SV_NEWMAP", "SV_SENDMAP",
+    "SV_RECVMAP", "SV_REMOVEMAP", "SV_SERVMSG", "SV_SERVMSGVERB", "SV_ITEMLIST",
+    "SV_WEAPCHANGE", "SV_PRIMARYWEAP", "SV_FLAGACTION", "SV_FLAGINFO",
+    "SV_FLAGMSG", "SV_FLAGCNT", "SV_ARENAWIN", "SV_SETADMIN", "SV_SERVOPINFO",
+    "SV_CALLVOTE", "SV_CALLVOTESUC", "SV_CALLVOTEERR", "SV_VOTE", "SV_VOTERESULT",
+    "SV_SETTEAM", "SV_TEAMDENY", "SV_SERVERMODE", "SV_IPLIST", "SV_SPECTCN",
+    "SV_LISTDEMOS", "SV_SENDDEMOLIST", "SV_GETDEMO", "SV_SENDDEMO",
+    "SV_DEMOPLAYBACK", "SV_CONNECT", "SV_SWITCHNAME", "SV_SWITCHSKIN",
+    "SV_SWITCHTEAM", "SV_CLIENT", "SV_EXTENSION", "SV_MAPIDENT",
+    "SV_DEMOCHECKSUM", "SV_DEMOSIGNATURE", "SV_PAUSEMODE", "SV_GETVITA",
+    "SV_VITADATA",
+]
 
 # request payloads ---------------------------------------------------------
 PAYLOADS = {
@@ -182,13 +210,75 @@ def probe(host, port, payload, timeout, wait=0.0):
             if time.time() >= deadline:
                 return None, None, None, attempt
             time.sleep(0.25)
-        except OSError as e:
+        except OSError:
+            # A closed UDP port answers with an ICMP port-unreachable, which
+            # Windows surfaces as ConnectionResetError (WinError 10054) on the
+            # next recvfrom() instead of letting the read time out.  That is the
+            # same "nothing is listening" condition as a timeout, so treat it as
+            # a missing reply -- the harness probes before the server has bound.
             if time.time() >= deadline:
-                raise
+                return None, None, None, attempt
             time.sleep(0.25)
-            lastwarn = e
         finally:
             s.close()
+
+
+def demo_read(path):
+    """Decode an AssaultCube .dmo and return (header, [(gamemillis, chan, payload)]).
+
+    A recording is a gzip stream (src/server.cpp demoworkerthread(): the records
+    are written through opengzfile() into the file).  Inside it:
+
+        struct demoheader { char magic[16]; int version, protocol;
+                            char desc[80]; char plist[322]; }      -> 428 bytes,
+        little-endian on disk (lilswap_if(&version, 2) in src/protocol.cpp),
+        then records of 3 little-endian int32 -- gamemillis, channel, length --
+        each followed by `length` bytes of payload whose first byte is the SV_*
+        message type the server broadcast.  The last record is the end marker
+        { -1, -1, TIGERHASHSIZE + 64 } plus the tiger hash and the signature.
+
+    This is the server's own view of a match: every packet the server broadcast
+    to its clients (src/server.cpp sendpacket(n<0) -> recordpacket()), so a demo
+    is proof that gameplay traffic (SV_POS/SV_SOUND/...) really flowed.
+    """
+    import gzip
+    raw = gzip.decompress(open(path, "rb").read())
+    if len(raw) < DEMO_HEADER_SIZE:
+        raise ValueError("%s: shorter than a demo header (%d bytes)" % (path, len(raw)))
+    magic = raw[0:16].split(b"\0", 1)[0].decode("latin-1")
+    version, protocol = struct.unpack("<ii", raw[16:24])
+    desc = raw[24:104].split(b"\0", 1)[0].decode("latin-1")
+    plist = raw[104:426].split(b"\0", 1)[0].decode("latin-1")
+    recs = []
+    off = DEMO_HEADER_SIZE
+    while off + 12 <= len(raw):
+        ms, chan, ln = struct.unpack("<iii", raw[off:off + 12])
+        off += 12
+        if ms < 0 and chan < 0:            # end marker
+            break
+        if ln < 0 or off + ln > len(raw):
+            raise ValueError("%s: truncated record at offset %d (len %d)" % (path, off, ln))
+        recs.append((ms, chan, raw[off:off + ln]))
+        off += ln
+    return {"magic": magic, "version": version, "protocol": protocol,
+            "desc": desc, "plist": plist, "records": recs, "bytes": len(raw)}, recs
+
+
+def demo_summary(path):
+    """Per-message-type census of a demo: the gameplay-traffic matrix as data."""
+    hdr, recs = demo_read(path)
+    counts = {}
+    for _ms, _chan, payload in recs:
+        if not payload:
+            continue
+        t = payload[0]
+        name = SVNAMES[t] if 0 <= t < len(SVNAMES) else "UNKNOWN_%d" % t
+        counts[name] = counts.get(name, 0) + 1
+    span = (recs[-1][0] - recs[0][0]) / 1000.0 if recs else 0.0
+    return {"file": path, "magic": hdr["magic"], "version": hdr["version"],
+            "protocol": hdr["protocol"], "desc": hdr["desc"], "players": hdr["plist"],
+            "records": len(recs), "seconds": round(span, 1),
+            "raw_bytes": hdr["bytes"], "messages": counts}
 
 
 def syslog_listen(port, out, seconds):
@@ -245,11 +335,41 @@ def main(argv=None):
         a2 = ap2.parse_args(argv[1:])
         return syslog_listen(a2.port, a2.out, a2.seconds)
 
+    if argv and argv[0] == "demo":
+        ap3 = argparse.ArgumentParser(
+            prog="netplay_probe.py demo",
+            description="decode an AssaultCube .dmo (a server or client recording) "
+                        "and print the SV_* packet census: the gameplay-traffic "
+                        "evidence for a match, straight out of the file")
+        ap3.add_argument("file")
+        ap3.add_argument("--json", action="store_true", help="print one JSON object")
+        a3 = ap3.parse_args(argv[1:])
+        try:
+            d = demo_summary(a3.file)
+        except (OSError, ValueError, EOFError) as e:
+            print("netplay_probe: %s" % e, file=sys.stderr)
+            return 3
+        if a3.json:
+            print(json.dumps(d, sort_keys=True))
+            return 0
+        print("demo      : %s" % d["file"])
+        print("  magic   : %s  version %d  protocol %d"
+              % (d["magic"], d["version"], d["protocol"]))
+        print("  desc    : %r" % d["desc"])
+        print("  players : %r" % d["players"])
+        print("  records : %d over %.1f s (%d bytes decoded)"
+              % (d["records"], d["seconds"], d["raw_bytes"]))
+        print("  messages:")
+        for name, n in sorted(d["messages"].items(), key=lambda kv: (-kv[1], kv[0])):
+            print("    %-20s %6d" % (name, n))
+        return 0
+
     ap = argparse.ArgumentParser(
         description="AssaultCube protocol-1300 server info probe (UDP)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="exit: 0 pong ok, 2 no reply, 3 unparsable reply, 4 wrong protocol, 5 usage\n"
-               "subcommand: netplay_probe.py syslog [--port 514] [--out FILE] [--seconds N]")
+               "subcommands: netplay_probe.py syslog [--port 514] [--out FILE] [--seconds N]\n"
+               "            netplay_probe.py demo <file.dmo> [--json]")
     ap.add_argument("host_pos", nargs="?", help="server address (default 127.0.0.1)")
     ap.add_argument("port_pos", nargs="?", type=int, help="server port (default 28762, the LAN-info port)")
     ap.add_argument("--host", default=None)

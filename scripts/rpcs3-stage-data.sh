@@ -32,6 +32,7 @@
 # ----------------
 #   <RPCS3>/dev_hdd0/game/<title>/USRDIR/config/      <- <src>/config
 #   <RPCS3>/dev_hdd0/game/<title>/USRDIR/packages/    <- <src>/packages
+#   <RPCS3>/dev_hdd0/game/<title>/USRDIR/bot/         <- <src>/bot  (names, waypoints)
 #   <RPCS3>/dev_hdd0/game/<title>/USRDIR/EBOOT.BIN    <- build/out/ps3client/ac_client.self
 #   <RPCS3>/dev_hdd0/game/<title>/USRDIR/{profile,logs,screenshots}/   (empty)
 #
@@ -116,6 +117,22 @@ do_one() { # do_one <description>: print, then run unless --dry-run
   if [ "$dry" = 1 ]; then printf '    would %s\n' "$what"; else "$@"; printf '    %s\n' "$what"; fi
 }
 
+# drop_cfg_block <file> -- remove our marked startup-settings block, which is
+# always the *last* thing in the file (it is only ever appended).
+#
+# sed is not used here on purpose: CFG_MARK starts with "//", and building a sed
+# script out of it needs "//" escaped, which bash's ${var//pat/rep} does not do
+# the way it looks like it does ("sed: -e expression #1, char 3: unknown command
+# `/'" and, worse, silently kept every old block, so autoexec.cfg grew a new
+# `dynshadow 0` group on every stage run -- W7-B).
+drop_cfg_block() {
+  local f="$1" n
+  [ -f "$f" ] || return 0
+  grep -qF "$CFG_MARK" "$f" || return 0
+  n=$(grep -nF "$CFG_MARK" "$f" | head -1 | cut -d: -f1)
+  head -n "$((n - 1))" "$f" > "$f.w7b-tmp" && mv -f "$f.w7b-tmp" "$f"
+}
+
 # ---------------------------------------------------------------------------
 # --restore-maps: only undo the --map pruning
 # ---------------------------------------------------------------------------
@@ -125,7 +142,7 @@ if [ "$restore" = 1 ]; then
 
   cfg="$usrdir/config/autoexec.cfg"
   if [ -f "$cfg" ] && grep -qF "$CFG_MARK" "$cfg"; then
-    sed -i "/${CFG_MARK//\//\/}/,\$d" "$cfg"
+    drop_cfg_block "$cfg"
     echo "  dropped the startup-settings block from config/autoexec.cfg"
   fi
 
@@ -174,6 +191,22 @@ else
   do_one "copy packages/" cp -rf "$src/packages" "$usrdir/"
 fi
 
+# bot/ (W7-B): bot_names.txt, bot_teams.txt, bot_skill.cfg and waypoints/*.wpt.
+# It is game data like config/ and packages/, and the client only finds it at the
+# AC root, so without it an offline bot match runs with nameless bots that have no
+# waypoints to walk ("Warning: Couldn't load bot names file", "Waypoint file
+# bot/waypoints/ac_desert.wpt does not exist", every bot called "Bot").  Copied
+# into the emulator's HDD only, never into the repo -- same policy as the rest.
+if [ -d "$src/bot" ]; then
+  if [ -d "$usrdir/bot" ] && [ "$force" = 0 ]; then
+    echo "    bot/ already present (use --force to refresh)"
+  else
+    do_one "copy bot/ (names, teams, skills, waypoints)" cp -rf "$src/bot" "$usrdir/"
+  fi
+else
+  echo "    warning: $src/bot is missing -- offline bots will be nameless and static"
+fi
+
 if [ "$copy_self" = 1 ]; then
   self="$root/build/out/ps3client/ac_client.self"
   if [ -f "$self" ]; then
@@ -220,7 +253,7 @@ if [ "$startup_cfg" = 1 ]; then
   else
     [ -f "$cfg" ] || : > "$cfg"
     if grep -qF "$CFG_MARK" "$cfg"; then
-      sed -i "/${CFG_MARK//\//\/}/,\$d" "$cfg"
+      drop_cfg_block "$cfg"
     fi
     {
       printf '%s

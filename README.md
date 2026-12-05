@@ -2,16 +2,32 @@
 
 A console port of AssaultCube 1.3.0.2 (Cube engine, zlib-style license) to the
 Sony PlayStation 3 running custom firmware (CFW) or HEN, using **PSL1GHT** as
-the SDK, **SDL2 (SDL_PSL1GHT)** for windowing/input where useful, **RSXGL**
-(OpenGL 3.1 core on the RSX) as the GL backend, and **ps3libraries** for
-zlib/libpng/libjpeg/libvorbis/libogg.
+the SDK, **SDL2 (SDL_PSL1GHT)** for windowing/input where useful, and **ps3gl**
+(an OpenGL 1.x fixed-function implementation written directly against RSX/GCM)
+as the renderer.
 
-Status: the engine builds for the PS3 (client + dedicated server SELFs), the
-porting layers (endian, renderer shim, audio, input, net) have host-runnable
-test suites, and an engine-only release zip is produced and gated. **Nothing
-has been booted on hardware**, and RPCS3 does not yet start the guest PPU
-thread — see [docs/PLAN.md](docs/PLAN.md) and
-[docs/packaging.md](docs/packaging.md) §10.
+**Where the project stands:** the engine builds for the PS3 as two signed SELFs
+(client + dedicated server), the renderer draws a real map frame on RPCS3 at a
+vsync-capped 60 fps, the dedicated server answers the protocol-1300 info probe
+and the client joins it, every porting layer (endian, renderer shim, audio,
+input, net, screenshot) has a host-runnable suite that is green, and an
+engine-only release zip is assembled, media-gated and hash-recorded.
+
+**What is *not* proven:** nothing has been booted on real hardware, audio has
+never been heard (only the cellAudio feeder measured), the pad has never been
+touched, and M3 (a *playable* client: same map on both sides, live gameplay
+traffic, bots, demos) is still in progress. Gameplay, input and timing claims
+below are file-format, host-test and RPCS3 evidence — see
+[docs/packaging.md](docs/packaging.md) §10 and §12, and
+[docs/PLAN.md](docs/PLAN.md) "Project status".
+
+| milestone | state | commit | evidence |
+|---|---|---|---|
+| M0 Foundation (porting map, toolchain, endian, ps3gl, audio, platform+host server) | **closed** | `7d05ee0` | [docs/PLAN.md](docs/PLAN.md) "Wave-1 results", [docs/porting-map.md](docs/porting-map.md), [docs/build-ps3.md](docs/build-ps3.md), [docs/endian-audit.md](docs/endian-audit.md) |
+| M1 Server on PS3 (runs, binds ports, answers protocol 1300) | **closed** | `22a051d` | [docs/server-port.md](docs/server-port.md), [docs/PLAN.md](docs/PLAN.md) "Wave-5 results" |
+| M2 Client first frame (renders a map frame via ps3gl) | **closed** | `2b866ce` | [docs/renderer-integration.md](docs/renderer-integration.md) §12.8, [docs/rpcs3-testing.md](docs/rpcs3-testing.md) |
+| M3 Playable client (join + gameplay + bots + demos) | **in progress** | — | [docs/netplay.md](docs/netplay.md) §11 (join proven, gameplay traffic not yet exercised) |
+| M4 Package & release (engine-only SELF + docs + gate + known issues) | **closed** | this cut | [docs/packaging.md](docs/packaging.md) §11–§12, "Release" below |
 
 ---
 
@@ -31,24 +47,23 @@ thread — see [docs/PLAN.md](docs/PLAN.md) and
   `/dev_hdd0/game/ACPS30001/USRDIR/` — see
   [docs/packaging.md](docs/packaging.md) §2–§3). This mirrors what the AC3DS
   port does.
-- The policy is enforced **mechanically**: `scripts/package-release.sh`
+- The policy is enforced **mechanically**: [scripts/package-release.sh](scripts/package-release.sh)
   assembles the release from an explicit list of inputs and fails the build
   (`exit 2`) if any file in the tree looks like game data — a data directory in
   the path, a media file extension, or a SHA-256 that matches the official
   `vendor/AC/packages` tree under any name. `scripts/package-release.sh
   --self-test` proves the gate passes a clean tree and refuses both leak
-  shapes; see [docs/packaging.md](docs/packaging.md) §7.
+  shapes; see [docs/packaging.md](docs/packaging.md) §7 and §12.4.
 
 ---
 
-## Quick start: PS3 install (CFW/HEN)
+## Quick start: PS3 install (CFW + HEN)
 
-Full details, CFW-vs-HEN signing differences and the release checklist:
+Full details, the signing differences and the release checklist:
 **[docs/packaging.md](docs/packaging.md)**. The short version:
 
-1. **Get the release** `ac-ps3-<ver>-engine-only.zip`
-   (built by `scripts/package-release.sh`, §"Release" below) and copy the two
-   title folders to the console's `/dev_hdd0/game/` over FTP:
+1. **Get the release** `ac-ps3-1.0.0-engine-only.zip` (§"Release" below) and
+   copy the two title folders to the console's `/dev_hdd0/game/` over FTP:
 
    ```text
    ACPS30001/   PARAM.SFO  ICON0.PNG  PIC1.PNG  USRDIR/EBOOT.BIN   (client)
@@ -60,12 +75,17 @@ Full details, CFW-vs-HEN signing differences and the release checklist:
    `USRDIR/` next to `EBOOT.BIN`. The engine roots every relative path it opens
    (`./packages/...` → `<USRDIR>/packages/...`) at that directory, so a plain
    copy is enough — no config, no symlinks. Launch from the XMB game column.
-3. **No PKG and no re-signing** is needed on CFW or HEN. `ACPS30001` ships the
-   CEX-signed client SELF (`--client-self
-   build/out/ps3client/ac_client.fake.self` packages the fake-signed variant if
-   your firmware prefers it); `ACPS30002` is the `-DSTANDALONE` dedicated
-   server, which needs its own title because the XMB cannot pass a `-d`
-   argument to an installed app.
+3. **No PKG and no re-signing** is needed:
+   - **CFW** (signature checks patched): `ACPS30001` carries the CEX-signed
+     client (`make_self`), `ACPS30002` the fake-signed dedicated server
+     (`fself`). Both are already signed in the zip — copy and run.
+   - **HEN** (homebrew enabler on OFW): the folder install works the same way
+     on a HEN build that allows homebrew launch; if yours refuses the folder
+     app, load `USRDIR/EBOOT.BIN` directly from a file manager that starts
+     SELF/ELF (multiMAN, webMAN) instead of from the XMB icon.
+   - The dedicated server needs its own title because the XMB cannot pass a
+     `-d` argument to an installed app ([docs/packaging.md](docs/packaging.md)
+     §2.1). A `-DSTANDALONE` build is installed, not a flag.
 4. **RPCS3** needs no install at all: `rpcs3.exe --no-gui
    build/out/ps3client/ac_client.self`. RPCS3 does not check signatures, so it
    is not a test of the CFW/HEN path
@@ -91,11 +111,12 @@ attributed to the port rather than to the console. Two supported flavours:
 | PS3 **client** SELF | `bash scripts/wsl.sh -c 'make -f build/Makefile.ps3client all'` | `build/out/ps3client/ac_client.{elf,self,fake.self}` |
 | PS3 **server** SELF | `bash scripts/wsl.sh -c 'make -f build/Makefile.ps3 self'` | `build/out/ps3/ac_server.{elf,self}` |
 
-All PS3 cross-builds go through `scripts/wsl.sh`, which re-enters the `ps3dev`
-WSL2 distro; the toolchain itself is documented in
+All PS3 cross-builds go through [scripts/wsl.sh](scripts/wsl.sh), which
+re-enters the `ps3dev` WSL2 distro; the toolchain itself is documented in
 **[docs/build-ps3.md](docs/build-ps3.md)** (prebuilt SDK install is
-`scripts/01-…` + `scripts/02-…`, ~2 minutes). `bash
-scripts/ps3dev-env.sh` sets `PS3DEV`/`PSL1GHT`/`PATH` for any shell.
+`scripts/01-…` + `scripts/02-…`, ~2 minutes). `bash scripts/ps3dev-env.sh` sets
+`PS3DEV`/`PSL1GHT`/`PATH` for any shell; the Makefiles do not need it, a manual
+`ppu-gcc` invocation does.
 
 Host client details and the Xvfb recipe:
 [docs/host-client.md](docs/host-client.md).
@@ -104,26 +125,32 @@ Host client details and the Xvfb recipe:
 
 ## Testing
 
-Seven host suites, each with the script that runs it — no console, no RPCS3:
+Seven host suites, each with the script that runs it — no console, no RPCS3.
+Totals below were re-run on this tree (`HEAD = 8bcbb85`, 2026-12-05) while the
+release was cut:
 
-| suite | command | covers |
-|---|---|---|
-| endian | `sh tools/tests/run_endian_test.sh g++` | big-endian wire/disk formats, forced-swap paths (393 checks) |
-| glshim | `sh tools/tests/glshim_test.sh` | the GL1.x → RSXGL shim ([docs/renderer-architecture.md](docs/renderer-architecture.md)) |
-| audio | `sh tools/tests/audio_test.sh` | ps3audio mixer/OpenAL shim ([docs/audio-port.md](docs/audio-port.md)) |
-| audio_integration | `sh tools/tests/audio_integration_test.sh` | AC's own audio TUs against the shim (MinGW host) |
-| input | `sh tools/tests/input_test.sh` | pad/kb/mouse mapping, 251 checks ([docs/input.md](docs/input.md)) |
-| security | `sh tools/tests/security_test.sh g++` | untrusted map/demo/server input ([docs/security-hardening.md](docs/security-hardening.md)) |
-| shot | `sh tools/tests/shot_test.sh` | PNG screenshots of the RSX colour buffer ([src/ps3shot.c](src/ps3shot.c)) |
+| suite | command | result | covers |
+|---|---|---|---|
+| endian | `sh tools/tests/run_endian_test.sh g++` | **393 checks, 0 failures** | big-endian wire/disk formats, forced-swap paths ([docs/endian-audit.md](docs/endian-audit.md)) |
+| glshim | `sh tools/tests/glshim_test.sh` | **106 checks, 0 failures** | the GL1.x → RSXGL/ps3gl shim ([docs/renderer-architecture.md](docs/renderer-architecture.md)) |
+| audio | `sh tools/tests/audio_test.sh` | **56 checks, 0 failures** | ps3audio mixer/OpenAL shim ([docs/audio-port.md](docs/audio-port.md)) |
+| audio_integration | `sh tools/tests/audio_integration_test.sh` | **27 checks, 0 failures** | AC's own audio TUs against the shim (MinGW host) |
+| input | `sh tools/tests/input_test.sh` | **251 checks, 0 failures** | pad/kb/mouse mapping ([docs/input.md](docs/input.md)) |
+| security | `sh tools/tests/security_test.sh g++` | **346 checks, 0 failures** | untrusted map/demo/server input ([docs/security-hardening.md](docs/security-hardening.md)) |
+| shot | `sh tools/tests/shot_test.sh` | **47 checks, 0 failures** | PNG screenshots of the RSX colour buffer ([src/ps3shot.c](src/ps3shot.c)) |
 
 Plus the renderer smoke (`scripts/host-client-run.sh`, Xvfb + llvmpipe) and the
 netplay harness (`scripts/netplay-host-test.sh`,
 `scripts/netplay-rpcs3-test.sh` — see [docs/netplay.md](docs/netplay.md)).
+If a suite reports `cannot execute binary file: Exec format error`, a stale
+WSL-built object tree is being linked by the MinGW run: delete
+`build/out/<suite>/` and re-run (this happened for `audio`, `input` and `shot`
+on the Windows host).
 
 CI runs the same suites on `ubuntu-latest` and cross-builds both SELFs:
 [.github/workflows/ci.yml](.github/workflows/ci.yml), explained in
-[docs/build-ps3.md](docs/build-ps3.md) §11.1. **The workflow has not been run
-on a runner yet.**
+[docs/build-ps3.md](docs/build-ps3.md) §11.1. **The workflow has not been run on
+a runner yet** — it is YAML- and bash-validated only.
 
 ---
 
@@ -133,9 +160,9 @@ on a runner yet.**
 look, left/right click to fire/alt-fire, `R` reload, `Q` previous weapon,
 `E` use, `T` chat, `Tab` scores, `Esc` menu.
 
-**DualShock 3 / Sixaxis**: mapped in `src/ps3input.cpp` and documented with the
-bit table in [docs/input.md](docs/input.md) §4. No `config.cfg` edit is needed
-— every pad button sends a stock AC keycode:
+**DualShock 3 / Sixaxis**: mapped in [src/ps3input.cpp](src/ps3input.cpp) and
+documented with the bit table in [docs/input.md](docs/input.md) §4. No
+`config.cfg` edit is needed — every pad button sends a stock AC keycode:
 
 | DS3 | action | DS3 | action |
 |---|---|---|---|
@@ -148,7 +175,9 @@ bit table in [docs/input.md](docs/input.md) §4. No `config.cfg` edit is needed
 | SELECT | scores | D-pad | forward / back / strafe |
 
 The pad and the mouse share `sensitivity`/`invmouse`, because the stick is
-scaled into AC mouse units rather than into its own axis.
+scaled into AC mouse units rather than into its own axis. The pad map is
+host-tested (251 checks) but has **never been exercised on hardware** — see
+"Known issues".
 
 ---
 
@@ -164,37 +193,91 @@ The 11-entry zip carries `README.txt` (install steps), `NOTICE.txt` (licenses),
 `SHA256SUMS.txt`, and the two title directories with `PARAM.SFO`
 (`ACPS30001`/`ACPS30002`), generated `ICON0.PNG`/`PIC1.PNG` and
 `USRDIR/EBOOT.BIN`. Publish the sha256 the script prints; `.self` files are not
-bit-reproducible (`make_self`/`fself` padding).
+bit-reproducible (`make_self`/`fself` padding), the `.elf` is.
 
-Wave-6 cut (two consecutive runs on the same inputs gave the same hash):
+**Current cut (W7-C, `HEAD = 8bcbb85`, 2026-12-05 05:15 UTC):** the first zip
+carrying both binaries *after* the wave-6 M2 renderer work was committed.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   3 445 817 bytes, 11 entries
-sha256  cec15d5c5cd6700b82199a5100b16252cc54552a961dd9ca4942a40ba1b6ea72
-gate    PASS with all three rules live (path, name, hash) + post-zip PASS
+ac-ps3-1.0.0-engine-only.zip   3 450 512 bytes, 11 entries
+sha256  4b7081e36de74080bfc0d0c097e91e2eb2d0735be4be582e0cc342d2230f3d07
+gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
+inputs  client ac_client.self 1 720 240 B / .elf 6 411 416 B sha256 8020cbd2…
+        server ac_server.self 4 819 624 B / .elf 4 817 192 B sha256 3b23f30b…
 ```
 
-Inputs, gate log, per-file sums: [docs/packaging.md](docs/packaging.md) §11.
+Two consecutive runs printed the same hash. The superseded wave-6 cut was
+`cec15d5c…` (3 445 817 B): the client `.elf` changed
+(`23f22ae9…` → `8020cbd2…`) because wave 6 landed renderer fixes after that
+snapshot. Inputs, gate log and per-file sums:
+[docs/packaging.md](docs/packaging.md) §11 (wave-6 cut) and §12 (this cut).
+
+Version policy: the zip stays **1.0.0**. Nothing user-visible has been added
+since the wave-6 cut — wave 7 is visual/perf and gameplay work on the same
+feature set, so a bump would mislabel it. The version is bumped when M3 closes.
 
 ---
 
 ## Known issues
 
-1. **Nothing has been booted**: RPCS3 stops before the guest PPU thread starts
-   and no console is available. All claims in these docs are file-format,
-   layout and host-test evidence — a `.self` that packages cleanly is not a
-   `.self` that runs.
-2. **`tools/tests/glshim_test.sh` is red** while `src/ps3gl/` is being reworked
-   (`ps3gl_main.c` does not preprocess at the time of writing). It is the gate,
-   not something to work around.
-3. **The PS3 client link regressed once during wave 6**
-   (`acps3_debugputval()` declared only under `#ifdef ACPS3_THREAD_DEBUG` in
-   `src/tools.h`). It builds again — the release zip above carries a client
-   linked *after* the fix — but check the timestamps in
-   [docs/packaging.md](docs/packaging.md) §11.1 before publishing a re-cut.
-4. `ACPS3_DEFAULT_ROOT` spells the title ID `ACPS300001` (ten characters) while
-   the docs and `PARAM.SFO` use `ACPS30001`; harmless because `/app_home`
-   covers it ([docs/packaging.md](docs/packaging.md) §2.3, §10).
+**Rendering / gameplay gaps (RPCS3-visible, no console needed to reproduce)**
+
+1. **Fog is not applied.** `GL_FOG` is tracked and the `fog_color`/`fog_params`
+   uniforms are uploaded, but no shipped fragment program consumes them (linear
+   fog needs a per-vertex factor the shared vertex program does not pass, and
+   the RSX has no fog unit). Maps therefore read as a hard horizon at the clear
+   colour, with a slightly early far-plane pop
+   ([docs/renderer-integration.md](docs/renderer-integration.md) §6.5, R4, V2/V6).
+2. **Water reflection/refraction is off.** `GL_ARB_fragment_program` is not
+   advertised at init order, so AC keeps water off ([docs/renderer-integration.md](docs/renderer-integration.md)
+   §12.3, R13); with it forced on, a full-frame reflection capture is a
+   readback + transfer per frame that has not been costed yet.
+3. **No shadows on PS3.** `dynshadow` defaults to 0 because `genshadow()` reads
+   back `GL_RED`, and stencil shadows never run because `stencilbits` stays 0
+   although the GCM surface is Z24S8. Both are one-line/one-readback fixes owned
+   by the renderer ([docs/renderer-integration.md](docs/renderer-integration.md)
+   §12.7 V3/V4).
+4. **Flat lighting in world batches** — some world geometry falls back to
+   `modulate` instead of AC's per-vertex lighting (signature
+   `00000000aa42c1a1`), under active work in wave 7
+   ([docs/renderer-integration.md](docs/renderer-integration.md) §6).
+5. **M3 is open**: the client joins a server that runs a map it has staged
+   ([docs/netplay.md](docs/netplay.md) §11.4), but the gameplay packets
+   (`SV_POS`, `c2sinfo`, `SV_SOUND`), bots and demo playback have not been
+   exercised on the console side.
+
+**Hardware-only items — cannot be closed here**
+
+6. **Nothing has been booted on a PS3.** All runtime evidence is RPCS3. A
+   `.self` that packages and boots in the emulator is not a `.self` that runs on
+   CFW/HEN; the first console boot is the real test of `PARAM.SFO`, the folder
+   install and the loader ([docs/packaging.md](docs/packaging.md) §10).
+7. **Real RSX timing is unknown.** `[ps3perf] 60 fps (vsync) / draw 2.0 ms` is
+   measured in RPCS3, which is not a timing reference for RSX/GCM throughput.
+8. **Audio has never been heard.** The cellAudio port opens, the feeder runs at
+   a 5.33 ms cadence for 131 s with no starvation (`short 0`) and a 37 632-frame
+   selftest tone is produced — nobody has listened on a TV/speakers, and menu
+   music is unverified ([docs/audio-port.md](docs/audio-port.md)).
+9. **The DualShock 3 map is untested on hardware.** The bit tables are
+   host-tested; pad enumeration and deadzones on a real console are not.
+10. **XMB/PKG packaging is documented, not exercised.** Folder install is the
+    recommended path; §8's PKG recipe has never been built
+    ([docs/packaging.md](docs/packaging.md) §8).
+11. **The icons are generated placeholders** (valid PNGs, CRCs checked) —
+    nobody has looked at them on a TV.
+
+**Build / tooling**
+
+12. A *quiet* client build (diagnostics off) does not link: `src/server.cpp`
+    calls `acps3_debugputval()`, declared only under `ACPS3_THREAD_DEBUG`
+    ([docs/renderer-integration.md](docs/renderer-integration.md) §12.9 X1). The
+    default `scripts/wsl.sh -c 'make -f build/Makefile.ps3client all'` links and
+    signs, which is what the release ships.
+13. `scripts/.gitattributes` pins `scripts/` to LF, but the rest of the tree
+    follows the checkout (`core.autocrlf=true` here), so a CRLF-restored
+    `tools/tests/*.sh` must be `dos2unix`-ed before WSL's `sh` will accept it.
+14. On the Windows host, stale WSL-built objects make a MinGW suite fail with
+    `Exec format error`; delete `build/out/<suite>/` (see "Testing").
 
 ---
 
@@ -202,22 +285,22 @@ Inputs, gate log, per-file sums: [docs/packaging.md](docs/packaging.md) §11.
 
 | document | what it covers |
 |---|---|
-| [docs/PLAN.md](docs/PLAN.md) | master plan: phases, milestones, decisions, task register |
+| [docs/PLAN.md](docs/PLAN.md) | master plan, decisions, waves, **final "Project status" section** (milestones + commits + remaining work) |
 | [docs/feasibility-notes.md](docs/feasibility-notes.md) | why this port is possible at all |
 | [docs/intake-notes.md](docs/intake-notes.md) | upstream intake: what is where in the 1.3.0.2 tree |
 | [docs/porting-map.md](docs/porting-map.md) | generated subsystem / GL-call / endian inventory |
 | [docs/build-ps3.md](docs/build-ps3.md) | SDK install, samples, ELF→SELF signing, pinned commits, **CI (§11.1)** |
 | [docs/endian-audit.md](docs/endian-audit.md) | big-endian serialization audit and the fixes |
-| [docs/renderer-architecture.md](docs/renderer-architecture.md) | GL 1.x-on-RSXGL shim design |
-| [docs/renderer-integration.md](docs/renderer-integration.md) | renderer bring-up, dynshadow, fog, water, perf |
-| [docs/audio-port.md](docs/audio-port.md) | OpenAL → cellAudio shim design |
+| [docs/renderer-architecture.md](docs/renderer-architecture.md) | GL 1.x-on-RSXGL/ps3gl shim design |
+| [docs/renderer-integration.md](docs/renderer-integration.md) | renderer bring-up, dynshadow, fog, water, perf, **visual diffs (§12.7)** |
+| [docs/audio-port.md](docs/audio-port.md) | OpenAL → cellAudio shim design, RPCS3 audio evidence |
 | [docs/input.md](docs/input.md) | pad/keyboard/mouse mapping, on-screen keyboard, SDL2 path |
 | [docs/server-port.md](docs/server-port.md) | platform layer, path rooting, dedicated server |
-| [docs/netplay.md](docs/netplay.md) | ENet on PS3, host/RPCS3 netplay harness |
+| [docs/netplay.md](docs/netplay.md) | ENet on PS3, host/RPCS3 netplay harness, **client join (§11)** |
 | [docs/host-client.md](docs/host-client.md) | the Linux host client + Xvfb regression harness |
 | [docs/rpcs3-testing.md](docs/rpcs3-testing.md) | RPCS3 setup and what it can/cannot prove |
 | [docs/security-hardening.md](docs/security-hardening.md) | untrusted-input hardening and the SDK pin |
-| [docs/packaging.md](docs/packaging.md) | install layout, PARAM.SFO, CFW/HEN signing, media gate, **release §11** |
+| [docs/packaging.md](docs/packaging.md) | install layout, PARAM.SFO, CFW/HEN signing, media gate, **release runs §11–§12** |
 
 ---
 
@@ -232,6 +315,7 @@ ac-ps3/
   build/               <- Makefiles (host, host-client, PS3 server, PS3 client) + config.mk
   scripts/             <- toolchain/build scripts, ci helpers, make-sfo.py, package-release.sh
   tools/tests/         <- host-runnable test suites (endian, glshim, audio, input, security, shot)
+  build-ps3-logs/      <- per-wave evidence (RPCS3 logs, TTY sources, screenshots, notes)
   .github/workflows/   <- ci.yml (host suites, PS3 SELFs, release zip)
 ```
 
