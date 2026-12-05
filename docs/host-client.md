@@ -93,7 +93,11 @@ What the script sets up (all inside `build/out/`; `vendor/` stays read-only):
 * `build/out/hostclient/run/` — a **copy** of `vendor/AC/config`, a **symlink**
   to `vendor/AC/packages`, `screenshots/`, and a throwaway `profile/` homedir
   (`--home=`), so `config/saved.cfg`, `clientlog.txt`, screenshots and the
-  entropy file all land under `build/out/`.
+  entropy file all land under `build/out/`. The profile is seeded with a one-line
+  `profile/config/saved.cfg`; without it `main()` runs `config/defaults.cfg`'s
+  first-run block, which pops the `[welcome]` setup menu over the map (and
+  `mapstartonce` re-shows it a second after the map starts) — that menu would be
+  what the screenshot shows.
 * `Xvfb :<first free 90..120>` at `client+96 x client+160 x24`, **plus
   fluxbox**. The window manager is not optional: with a bare Xvfb the client
   keeps showing the loading screen (measured: 1 295 distinct colours, 91 % pure
@@ -122,7 +126,7 @@ $ scripts/host-client-build.sh --no-deps
 g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 ...
 built build/out/hostclient/ac_client
--rwxrwxrwx 1 root root 9176008 build/out/hostclient/ac_client
+-rw-r--r-- 1 root root 9193368 build/out/hostclient/ac_client
 ```
 
 Every engine TU compiles from the current `src/`; the only warnings are upstream
@@ -132,19 +136,29 @@ in an unmodified upstream build with g++ 13.
 
 ### 4.2 Run — rendered map frame
 
-`build-ps3-logs/host-client/ac_client_smoke.png` (1024×768, 1 053 785 bytes) is
-the artefact of `scripts/host-client-run.sh`: AC showing `ac_desert` with the
-shotgun viewmodel, HUD, minimap, sky and the main menu.
+`build-ps3-logs/host-client/ac_client_smoke.png` (1024×768, 1 035 220 bytes) is
+the artefact of `scripts/host-client-run.sh`: AC standing in `ac_desert` — brick
+walls, crates, the lit interior, shotgun viewmodel, HUD (health 100 / MTP-57 ammo
+20+40), minimap, `fps 129` — with the console echo and the main menu on top. The
+map was loaded by the script (`--loadmap=ac_desert`), not by hand.
 
 ```
 $ scripts/host-client-run.sh
 == Xvfb :90 1024x768 + fluxbox (Mesa software rasteriser) =======
 == running host client (map ac_desert) ==================================
 == waiting for a rendered frame (budget 150s) =================
-== captured: X11 window grab (58843 colours, top 0%) -> build-ps3-logs/host-client/ac_client_smoke.png
+   probe: 295 distinct colours, top colour 90% of the frame    <- empty X screen
+   probe: 16780 distinct colours, top colour 1% of the frame   <- rendered map
+== captured: X11 window grab (16780 colours, top 1%) -> build-ps3-logs/host-client/ac_client_smoke.png
 == artefact: build-ps3-logs/host-client/ac_client_smoke.png
--rwxrwxrwx 1 root root 1053785 ... ac_client_smoke.png
+-rwxrwxrwx 1 root root 1035220 ... ac_client_smoke.png
 ```
+
+The frame depends on where the player spawns and which menus are up, so the
+colour count varies between runs: 16 780 – 58 843 distinct colours observed over
+six runs of the same script (a bare-Xvfb loading screen is 1 295 colours, 91 %
+pure black; an empty X screen ~300 colours at 90 %). The assertion thresholds are
+chosen to accept every real frame above and still reject those two.
 
 Client log excerpt (`build-ps3-logs/host-client/run-*.log`):
 
@@ -164,7 +178,7 @@ init: models
 init: docs
 init: localconnect
 init: mainloop
-read map packages/maps/official/ac_desert.cgz rev 19 (24 milliseconds)
+read map packages/maps/official/ac_desert.cgz rev 19 (25 milliseconds)
 Desert Village by Arghvark & makkE
 loaded textures (191 milliseconds)
 loaded mapmodels (452 milliseconds)
@@ -175,13 +189,8 @@ game mode is "TDM"
 Frame analysis of the artefact (the same numbers `render_smoke.sh` asserts on):
 
 ```
-size (1024, 768) distinct colours 58843, most common colour ~0.9 % of the frame
-top5: [(6736,(60,82,129)), (6686,(0,0,0)), (5768,(5,5,5)), (5520,(61,83,130)), (4761,(69,96,149))]
+size (1024, 768), 16780 distinct colours, most common colour (29,29,29) = 1.0 % of the frame
 ```
-
-For comparison, the loading screen that a bare Xvfb produces is 1 295 colours
-with 91 % pure black — the smoke test's thresholds (≥ 4 000 distinct colours and
-no colour above 70 % of the frame) separate the two cleanly.
 
 ### 4.3 Smoke test
 
@@ -191,19 +200,25 @@ $ tools/tests/render_smoke.sh
 == 2/5 run (headless, Xvfb + Mesa software rasteriser) ==============
 ...
 == 3/5 artefact ====================================================
-  PASS  PNG exists, 1053785 bytes (> 20000)
+  PASS  PNG exists, 1035220 bytes (> 20000)
   PASS  PNG signature ok
 == 4/5 image content ===============================================
-  image: 1024x768, 58843 distinct colours, most common colour (60, 82, 129) covers 0.8% of the frame
-  PASS  58843 distinct colours (>= 256)
-  PASS  no single colour dominates (0.8%)
+  image: 1024x768, 16780 distinct colours, most common colour (0, 0, 0) covers 1.0% of the frame
+  PASS  16780 distinct colours (>= 256)
+  PASS  no single colour dominates (1.0%)
 == 5/5 log =========================================================
+  log: build-ps3-logs/host-client/run-20261205-015530.log
   PASS  map ac_desert was loaded
   renderer: llvmpipe (LLVM 20.1.2, 256 bits) (Mesa)
   PASS  no fatal/abort/segfault in the log
 ====================================================================
-RESULT: PASS
+RESULT: PASS  (build-ps3-logs/host-client/ac_client_smoke.png)
 ```
+
+Exit code 0; a blank frame, a fatal, a missing map load or a truncated PNG each
+turn this into `RESULT: FAIL` with exit code 1. Transcripts:
+`build-ps3-logs/host-client/final-verify*.txt` (clean `make clean` + full rebuild +
+smoke), `smoke-run.txt`, `net-run.txt`.
 
 ## 5. `glReadPixels` — why the harness grabs the window
 
@@ -276,19 +291,56 @@ either from Git Bash or inside WSL.
 4. **`readdepth()` per-frame readback is a llvmpipe hot spot** (§5). On the PS3
    build this is `ps3gl`'s `glReadPixels` → `PS3_RSX_GetColorBuffer`; check that
    path's cost/batching separately, because it cannot be timed here.
-5. **Network: see §8** — a local dedicated server + client connect works only
-   through `lanconnect`; the account-based `connect` path cannot be exercised
-   offline.
+5. **Network: see §8** — client ↔ local dedicated server reaches
+   "connected to server" and is then stopped by AC 1.3.0.2's account requirement
+   (`server requires a valid game account to connect`). ENet/UDP, the protocol
+   1300 handshake and the server-side accept all work; a full join would need a
+   signed-in client, and no such credentials exist offline.
 
 ## 8. Network smoke (client ↔ local dedicated server)
 
 `scripts/host-client-run.sh -N` starts the same binary as a dedicated server
-(`ac_client -d`, UDP 28762) and has the client join with `lanconnect`:
+(`ac_client -d`, UDP 28762) and has the client join with `lanconnect`. Measured
+result (`build-ps3-logs/host-client/net-run.txt`, `server-*.log`, artefact
+`ac_client_smokenet.png`, 933 436 bytes / 26 132 colours):
 
-* `lanconnect` (`src/client.cpp`) calls `connectserv_(NULL)` → ENet broadcast,
-  i.e. no AC account. The normal `connect` command is gated on a signed-in
-  account (`sk`, from `config/authprivate.cfg`), which does not exist on a
-  regression host — `connect` would pop the login menu and never reach the
-  server.
-* Logs: `build-ps3-logs/host-client/server-*.log` and `run-*.log`; the artefact is
-  `ac_client_smokenet.png`.
+```
+# client log (tail)
+init: localconnect
+init: mainloop
+could not read "private/authprivate.cfg"
+attempting to connect over LAN
+connected to server
+server requires a valid game account to connect
+please authenticate or create a new game account
+disconnected
+read map packages/maps/official/ac_desert.cgz rev 19 (33 milliseconds)
+
+# server log (tail)
+added servermap packages/maps/official/ac_werk
+read 0 map rotation entries from 'config/maprot.cfg'
+[172.25.30.24] client connected (XI)
+[172.25.30.24] disconnected client  cn 0, 0 seconds played
+```
+
+So the whole transport path works end to end on the host build: ENet over UDP,
+the protocol-1300 `SV_SERVINFO` handshake (`connected to server`, and the server
+logs the peer by IP), and a clean disconnect. What stops the session from going
+further is AC 1.3.0.2's **account requirement**: the server sets `req_auth` in
+`SV_SERVINFO`, and `src/clients2c.cpp:297` drops the link when the client has no
+signed-in account (`sk`, which needs `config/authprivate.cfg` and the AC master
+server — there is no server-side switch to relax it in this tree, and no account
+is available offline).
+
+Notes for whoever repeats this:
+
+* `lanconnect` (`src/client.cpp:139`) calls `connectserv_(NULL)` → ENet broadcast,
+  i.e. it is the only connect command that does not first demand an account;
+  `connect`/`connectadmin` would pop the login menu instead.
+* The client's own listen server (`localconnect`, always on at startup) is
+  unaffected and is what the map screenshots show, so gameplay/renderer
+  regressions can still be exercised fully without a network peer.
+* A real join needs a signed-in client. Options if that is ever needed: pass a
+  pre-generated `private/authprivate.cfg`/`authkeys.cfg` into the run dir's
+  `profile/`, or run the server with the `PRODUCTION`-off build's
+  `authsetup unarmed` test key (see `src/crypto.cpp`).

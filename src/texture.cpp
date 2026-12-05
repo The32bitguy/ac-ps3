@@ -325,6 +325,29 @@ void scalesurface(SDL_Surface *s, float scale)
 
 bool silent_texture_load = false;
 
+#ifdef PS3
+// SDL_RWFromFile() with the engine path resolved first.
+//
+// IMG_Load() opens its argument itself: IMG_Load -> SDL_RWFromFile -> stdio,
+// all inside the prebuilt libSDL2_image, where ACPS3_PATH_WRAP cannot rewrite
+// anything (ps3platform.h only reaches our own translation units).  The path AC
+// hands over is relative ("packages/misc/notexture.jpg", "profile/...",
+// "packages/maps/..."), and the PS3 has no chdir() to move the process root, so
+// sys_fs_open() resolves it against "/" and returns CELL_ENOENT -- which is what
+// stopped the first client boot (docs/rpcs3-testing.md section 3.8.2).
+//
+// Fix: keep AC's file search exactly as it is (findfile(), so zip:// and the
+// profile/mod directories still win when they exist) and only translate the
+// result once, here.  acps3_resolve_path() leaves absolute paths and "zip://"
+// alone and roots everything else at the install directory, so SDL always gets
+// an absolute console path.
+static SDL_RWops *ps3_rwfromfile(const char *path, const char *mode = "rb")
+{
+    char resolved[ACPS3_MAXPATH];
+    return SDL_RWFromFile(acps3_resolve_path(path, resolved, (int)sizeof(resolved)), mode);
+}
+#endif
+
 VARFP(hirestextures, 0, 1, 1, initwarning("texture resolution", INIT_LOAD));
 bool uniformtexres = !hirestextures;
 
@@ -354,7 +377,17 @@ GLuint loadsurface(const char *texname, int &xs, int &ys, int &bpp, int clamp = 
             delete z;
         }
     }
-    else if(!s) s = IMG_Load(ffile);
+    else if(!s)
+    {
+#ifdef PS3
+        // Not through IMG_Load(): that opens `ffile` relatively inside SDL2_image
+        // (see ps3_rwfromfile above).  Same decode, one absolute path earlier.
+        SDL_RWops *rw = ps3_rwfromfile(ffile);
+        if(rw) s = IMG_Load_RW(rw, 1); // 1 = SDL closes the RWops for us
+#else
+        s = IMG_Load(ffile);
+#endif
+    }
     if(!s)
     {
         if(trydl) requirepackage(PCK_TEXTURE, file);

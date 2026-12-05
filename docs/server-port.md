@@ -732,3 +732,242 @@ Two notes for the platform layer, neither a defect of it:
    PPU inherits the same bound: `ppu-g++ -fsyntax-only` of `src/server.cpp` in the
    dedicated-server configuration passes (evidence in
    `docs/security-hardening.md` §5.5).
+
+## 10. Runtime bring-up on RPCS3: the eight bugs between "banner" and "serving" (W5-A)
+
+Wave 4 got the SELF to print its banner and bind UDP 28762-64 and then stop at the
+third `pthread_create()` in `src/server.cpp`. That was **not** one bug but eight,
+each hidden behind the previous one. All eight are fixed now (files:
+`src/tools.cpp`, `src/tools.h`, `src/server.cpp`, `build/Makefile.ps3`); the guest
+creates all four threads, enters `for(;;) serverslice(5)`, binds 28762-64 and
+answers a host info probe with a valid protocol-1300 pong (§10.4). Items 1-5 are
+the table below, 6-8 are in §10.3.
+
+| # | symptom (RPCS3) | cause | fix |
+|---|---|---|---|
+| 1 | `pthread_create()` for the 2nd/3rd engine thread never returned although the child thread was already running; one guest thread spun in `sys_semaphore_trywait` + `sys_ppu_thread_get_value` + `sys_ppu_thread_yield` at ~4.3 M syscalls/s | PSL1GHT's pthread-emb-ps3 has no blocking LV2 wait behind `sem_wait()`: it polls. AC's `readmapsthread` and `logworkerthread` both park in `sl_semaphore::wait()` (a 0-count semaphore), so two threads burned the PPU | `sl_semaphore::wait()` on PS3 is now `sem_trywait()` + `sl_sleep(1)` (`src/tools.cpp`) - same semantics, no spin. `pthread_attr_*` cannot help: `pte_osThreadCreate` hardcodes priority 3071 and a 64 KB stack (`li r6,3071`, `li r7,0x10000` in the disassembly; RPCS3 logs `prio=3071, stacksize=0x10000`) |
+| 2 | `VM: Access violation writing location 0x1809eea8` the moment the loop started - i.e. `&sockset + 128 MB` | PSL1GHT tags socket handles with `SOCKET_FD_MASK` (`0x40000000`, `<net/socket.h>`), and its `fd_set` is a bitmap of **32-bit** words, while newlib's `FD_SET()` indexes by `__fd_mask == long` (**64-bit**, and the bit then lands in the wrong 32-bit word on a big-endian PPU) | `FD_SET`/`FD_ISSET`/`FD_CLEAR` are redefined for the PS3 build (`src/tools.h`) to `acps3_fdset_*()` (`src/tools.cpp`): mask the handle, 32-bit words, bounds-checked |
+| 3 | `sys_net_bnet_recvmsg(s=1073741850, ...)` then `VM: Access violation reading location 0xd4100130` | ENet's LV2 overlay hands `netRecvMsg()`/`netSendMsg()` the *tagged* handle and a `struct msghdr` with 64-bit pointers, where lv2 wants its own `struct net_msghdr` with 32-bit addresses | `sendmsg`/`recvmsg`/`close` are redirected (`build/Makefile.ps3`) to `acps3_sendmsg()`/`acps3_recvmsg()`/`acps3_socketclose()` (`src/tools.cpp`): strip the tag, use `sendto()`/`recvfrom()` for the single-iovec case every ENet packet has, `sin_len` fix on the destination |
+| 4 | `VM: Access violation reading 0xd4100130` again, now inside `enet_time_get()` | `gettimeofday()` on PSL1GHT is newlib's generic `ENOSYS` stub (`newlib/libc/syscalls/sysgettod.c`), so ENet's clock ran on uninitialised stack - and `acps3_microseconds()` (the obvious replacement) calls `sysGetTimebaseFrequency()`, a PSL1GHT `LV2_INLINE` that leaves the caller's `r1` with `0x40000000` OR-ed in on this toolchain (RPCS3: `0xd4100130` == `r1 + 176` with `r1 = 0xd4100080`) | `gettimeofday()` is provided by `src/tools.cpp` over `sysGetCurrentTime()` - the syscall `ps3platform.cpp`'s `clock_gettime()` already uses successfully |
+| 5 | guest reaches `servermsinit()` and exits with `could not create server info socket` | not a bug: the ports it wants were held by another `ac_server.exe` (a leftover from my own host-side check) | run the boot with 28762-64 free (§10.1) |
+
+Two build-system fixes came out of this as well:
+
+* `build/Makefile.ps3` compiles the engine with `-MMD -MP` and `-include`s the
+  `.d` files. Without it an edit to a *header* (the `fd_set` shim in
+  `src/tools.h`) rebuilt nothing, which looks exactly like "my fix has no
+  effect" under the emulator - that cost one whole debug cycle here.
+* `PS3_BRINGUP_DEBUG=1` (the default) adds `-DACPS3_THREAD_DEBUG` and
+  `-DACPS3_SERVER_LOOP_DEBUG`: one TTY line per `sl_semaphore`/`sl_createthread`
+  call, one per startup step in `src/server.cpp`, and a `serverslice alive` line
+  every 5 s. They are written with `write(1,...)` and no stdio at all, so a
+  diagnostic can neither be lost to, nor cause, a stdio lock. `PS3_BRINGUP_DEBUG=0`
+  builds the quiet release binary.
+
+### 10.1 How to boot and probe it
+
+```bash
+# 1. build (WSL)
+scripts/wsl.sh -c 'make -f build/Makefile.ps3 self'
+
+# 2. make sure nothing else owns 28762-64 (another agent's host server does!)
+tasklist | grep -i ac_server;  netstat -ano | grep -E "2876[2-4]"
+
+# 3. boot it (waits for a free emulator log, then boots the SELF, then probes)
+build-ps3-logs/w5a/boot-and-probe.sh build/out/ps3/ac_server.self 110 \
+      build-ps3-logs/rpcs3-runs/w5a-pong17
+```
+
+`build-ps3-logs/w5a/udp-probe.py` sends the 16-byte extended request
+`01 01 01 01 80 14 05 00 00 0a 00 00 06 00 01 00` (and the plain `00 00 05 14`) to
+28762/28764/28763 and only accepts a reply whose **source port is 28764** - AC's
+`serverms()` always answers from `pongsock` (`serverport+1`), and a second
+AssaultCube on the same machine would answer from its own `serverport+1`.
+
+### 10.2 What the TTY shows
+
+```text
+ACPS3: platform ready
+ACPS3: dedicated server: args=1, root=/dev_hdd0/game/ACPS30002/USRDIR/
+ACPS3: step sl_createthread(readmapsthread)
+ACPS3-THR: sl_createthread, calling pthread_create for 936264
+ACPS3-THR: sl_createthread, pthread_create returned 0
+ACPS3: step readmapsthread created
+ACPS3: step sl_createthread(readserverconfigsthread)
+ACPS3-THR: sl_createthread, pthread_create returned 0
+ACPS3: step readserverconfigsthread created
+ACPS3: step sl_createthread(demoworkerthread)
+ACPS3-THR: sl_createthread, pthread_create returned 0
+ACPS3: step demoworkerthread created, entering serverslice()
+ACPS3: pongsock 1073741848
+ACPS3: lansock 1073741849
+ACPS3: mastersock -1
+ACPS3: sizeof(ENetSocketSet) 128
+ACPS3: sizeof(fd_set) 64
+ACPS3-THR: thread body entered, fn 936336
+ACPS3-THR: thread body entered, fn 936792
+ACPS3-THR: thread body entered, fn 935904
+ACPS3-THR: thread body entered, fn 934848
+```
+
+All four `pthread_create()` calls return, `main` enters `serverslice()`, and the
+sockets carry PSL1GHT's tag (`1073741848` = `0x40000018` = 24). With 28762-64 free
+the guest binds them (RPCS3: `sys_net: [Native] Trying to bind
+0.0.0.0:28764/28762/28763`) and `serverms()` starts polling them from the main
+loop, which is exactly the code path items 2, 3, 6 and 7 used to kill. The full
+"it serves now" transcript is in §10.4.
+
+### 10.3 Three more bugs between "polling" and "serving" (same wave)
+
+Getting from "the loop polls the sockets" to "the loop answers them" took three
+more fixes. Two of them are the *same* class of bug as items 2 and 3, one level
+deeper: they are inside ENet itself, which is C and never sees AC's `src/tools.h`.
+
+| # | symptom (RPCS3) | cause | fix |
+|---|---|---|---|
+| 6 | `VM: Access violation reading location 0xd4100130`, with the PC right after `bl enet_time_get` and `r3 = 0x4000001a`, `r8 = 0x4000000`, `r9 = 0xd41000f0` | ENet builds **its own** `fd_set` in `vendor/AC/source/enet/unix.c:enet_socket_wait()`, with newlib's `FD_SET()` - i.e. indexed by the *tagged* handle (`0x4000001a >> 6` = 0x1000000 words = 128 MB past the buffer) and handing `select()` `nfds = socket + 1 = 0x4000001b` | the vendored ENet is compiled with `-Dsocket=acps3_enet_socket` (`build/Makefile.ps3` -> `src/tools.cpp`), so its handles are plain lv2 fds (26): `26 >> 6` is word 0 and bit 26, exactly the layout `sys_net_select` reads. `-Dselect=acps3_enet_select` additionally masks `nfds` and bounds it. `-DFD_SET=...` **cannot** work here: `<sys/select.h>` `#define`s the macro after the `-D`, so the redirect is silently lost (that is why the attempt with `-DFD_SET` changed nothing and the disassembly still showed `srdi r9,r3,6`) |
+| 7 | `VM: Access violation writing location 0x40` a few ms after `select()` returned, with `r31 == r29 == 0` (in `enet_host_service()` `r31` is the `ENetHost *`) | lv2's `sys_fd_set` covers 1024 fds = **128 bytes** and `sys_net_select()` writes the whole set back, while ENet's local `readSet`/`writeSet` are newlib's **64-byte** `fd_set`. The write-back of `writeSet` ran over the saved `r29`/`r31` of `enet_socket_wait()`'s frame, so `host` came back as 0 and `host->serviceTime = ...` faulted at `0x40` | `acps3_enet_select()` now bounces every set through a full-size (128-byte) local buffer and copies only the caller's 64 bytes back, so nothing outside the caller's set is ever written |
+| 8 | the reply arrived but its "pong" looked like an echo of the request (`80 14 05 00 ...`) | not a bug in the server: AC's `getint()`/`putint()` (`src/protocol.cpp`) use a **variable-length** encoding - one byte for -1..252, three bytes for -256..65279 (`0x80` then the low 16 bits little-endian) and five bytes otherwise. `80 14 05` **is** 1300. My first probe decoder assumed fixed 32-bit big-endian ints and reported the (already correct) reply as "undecodable" | `build-ps3-logs/w5a/udp-probe.py` decodes the real format and only reports VALID for `protocol == 1300` |
+
+Two notes that cost time and are worth keeping:
+
+* `make` cannot see a `-D` change. After adding `-Dselect=...` the SELF was
+  relinked from a **stale** `enet_unix.o` (mtime hours old) and the emulator
+  showed the identical fault - the fix looked useless. `build/Makefile.ps3` now
+  makes every object (engine *and* ENet) depend on the makefile itself.
+  Careful: that dependency has to read `$(word 1,$(MAKEFILE_LIST))`; by the time
+  the rule is parsed the `-include`d `.d` files are already in `MAKEFILE_LIST`,
+  so `$(lastword ...)` silently expands to a `.d` file.
+* `sys_net_select()` writing back a 128-byte set is also why AC's own
+  `ENetSocketSet` (`sizeof == 128`) was fine while ENet's `fd_set` was not.
+
+### 10.4 M1 CLOSED: the RPCS3-booted server answers a host UDP info probe
+
+Verified 2026-12-05 with the artifacts in `build-ps3-logs/rpcs3-runs/w5a-pong17/`
+(`TTY.log`, `RPCS3.log`, `probe.txt`, `summary.txt`).
+
+```bash
+# host build + tests (unchanged code paths, must stay green)
+$ make -f build/Makefile.host all check
+30 checks, 0 failures
+
+# PS3 cross build (ELF -> sprxlinker -> SELF)
+$ scripts/wsl.sh -c 'make -f build/Makefile.ps3 self'
+built build/out/ps3/ac_server.elf
+sprxlinked build/out/ps3/ac_server.sprx.elf
+built build/out/ps3/ac_server.self            # 4.8 MB, PS3_BRINGUP_DEBUG=1
+
+# boot in the user's own RPCS3 and probe 127.0.0.1:28762-64 from Windows
+$ build-ps3-logs/w5a/boot-and-probe.sh build/out/ps3/ac_server.self 110 \
+      build-ps3-logs/rpcs3-runs/w5a-pong17
+```
+
+Probe transcript (`probe.txt`), host side, `python3` UDP to `127.0.0.1`:
+
+```text
+== AC-PS3 UDP info probe: host=127.0.0.1, request 0101010180140500000a000006000100 (protocol 1300) ==
+  port 28762 LAN discovery (CUBE_SERVINFO_PORT_LAN) -> 28 bytes from 127.0.0.1:28764 via 16-byte ext request
+    reply hex: 0101010180140500000a00000600010080140500000a000006000100
+    pong hex : 80140500000a000006000100
+    decoded  : VALID protocol=1300 mode=0 players=0 minremain=10 map='' desc='' maxclients=6 pongflags=0x0
+  port 28764 pong/extinfo (serverport+1)            -> 28 bytes from 127.0.0.1:28764 via 16-byte ext request
+    reply hex: 0101010180140500000a00000600010080140500000a000006000100
+    pong hex : 80140500000a000006000100
+    decoded  : VALID protocol=1300 mode=0 players=0 minremain=10 map='' desc='' maxclients=6 pongflags=0x0
+== RESULT: valid protocol-1300 pong from the guest after 2.0 s ==
+```
+
+Reading it: `80 14 05` is AC's 3-byte encoding of **1300** (0x0514, low 16 bits
+little-endian), then `00` mode, `00` players, `0a` minremain (= 10, the
+demo-server default), `00` mapname (empty - see the map note below), `00`
+servdesc, `06` maxclients, `00` pongflags, and `01 00` = the `EXTPING_NAMELIST`
+query echoed with an empty namelist. The request echo in front of the pong is
+`serverms()` behaviour, not a bug.
+
+Guest side (`TTY.log` of the same run, trimmed to the interesting lines):
+
+```text
+ACPS3: platform ready
+ACPS3: dedicated server: args=1, root=/dev_hdd0/game/ACPS30002/USRDIR/
+logging local AssaultCube server (version -1302, protocol 1300/104) now..
+server is LAN-only - without connection to masterserver
+dedicated server started, waiting for clients...
+Ctrl-C to exit
+ACPS3: step readmapsthread created
+ACPS3: step readserverconfigsthread created
+ACPS3: step demoworkerthread created, entering serverslice()
+ACPS3: pongsock 1073741848
+ACPS3: lansock 1073741849
+ACPS3: mastersock -1
+ACPS3: sizeof(ENetSocketSet) 128
+ACPS3: sizeof(fd_set) 64
+ACPS3: serverms enter, serverhost 1342429600
+ACPS3: serverms enter, timeout 5
+added 0 servermaps
+ACPS3: serverslice alive, slices: 895
+ACPS3: serverslice alive, ms: 5002
+...
+ACPS3: serverslice alive, slices: 896
+ACPS3: serverslice alive, ms: 5003
+```
+
+That last pair is `ACPS3_SERVER_LOOP_DEBUG`'s heartbeat (`src/server.cpp`): ~895
+`slices` per 5000 ms of guest time, i.e. one `serverslice(5)` every ~5.6 ms, for
+the whole run - the loop no longer crashes, and RPCS3 logs **no** access
+violation at all (`grep -c "Access violation" RPCS3.log` -> 0).
+
+**M1 is closed**: ENet, the big-endian packet encoding, the filesystem layer and
+the pthread layer are all proven at runtime on the emulator, and a host process
+gets a valid protocol-1300 pong back.
+
+The Windows host build answers the *identical* 28 bytes to the same probe
+(`./build/out/ac_server.exe & python3 build-ps3-logs/w5a/udp-probe.py 127.0.0.1`),
+so the reply above is the port's real wire format and not an emulator artifact.
+
+**All 44 maps.** The same boot with the game data staged into the emulator's
+install dir (see §10.5) reports:
+
+```text
+added 44 servermaps
+read 0 map rotation entries from 'config/maprot.cfg'
+```
+
+i.e. the guest's `readmapsthread` walked `packages/maps/official/` over LV2
+`sys_fs_*`, decompressed and registered every one of the 44 official maps (the
+host build loads the same 44), and the pong stayed valid and byte-identical
+(`build-ps3-logs/rpcs3-runs/w5a-pong18-maps/probe.txt`, still
+`VALID protocol=1300 ...`, 0 access violations). `map=''` in the pong is correct:
+no map is *active* yet (the server sits in the demo/idle state until a client
+joins, and `config/maprot.cfg` has no rotation entries).
+
+### 10.5 What M1 does not cover yet
+
+* **Game data staging (done for the 44-map run, not part of the repo).** The
+  emulator has no `dev_hdd0/game/ACPS30002/` title dir until it is created, so a
+  fresh boot prints `config -> MISSING, packages -> MISSING` and
+  `added 0 servermaps`. The 44-map run above was made with
+
+  ```bash
+  HDD="$HOME/Downloads/rspc3/dev_hdd0/game/ACPS30002/USRDIR"
+  mkdir -p "$HDD"
+  cp -r build/out/run/config build/out/run/packages build/out/run/private "$HDD"/
+  ```
+
+  (`build/out/run/` is the host build's data tree: 44 `.cgz` maps, 49 MB.) A
+  packaging step that fills `USRDIR` from the repo belongs to whoever owns
+  `scripts/`; the server itself needs nothing else.
+* **`config/maprot.cfg` is empty**, so `read 0 map rotation entries`: a client
+  that joins gets no map change until a rotation is shipped. Same data task.
+* **`scripts/enet-ps3-compat/enet_host_backend.c`** still contains the unmasked
+  `sendmsg`/`recvmsg`/`close` wrappers from item 3, and its `enet_socket_wait`
+  question is now settled by item 6. `build/Makefile.ps3` bypasses the wrappers
+  via `-D` redirects into `src/tools.cpp`; the overlay's owner should adopt the
+  same fix, after which the `-Dsendmsg`/`-Drecvmsg`/`-Dclose` lines can go.
+* **`sysGetTimebaseFrequency()` / `acps3_microseconds()`** (`src/ps3platform.cpp`,
+  not a W5-A file): item 4's `LV2_INLINE` leaves the caller with `r1 | 0x40000000`
+  on this toolchain. `src/tools.cpp`'s `gettimeofday()` sidesteps it over
+  `sysGetCurrentTime()`, but anything else that calls `acps3_microseconds()` on
+  PS3 is still exposed.
+* `PS3_BRINGUP_DEBUG=1` is the default, so a boot's TTY is ~78 000 lines (mostly
+  the `ACPS3-SEL`/`ACPS3-TOD` startup trace). `make -f build/Makefile.ps3 self
+  PS3_BRINGUP_DEBUG=0` builds the quiet release SELF.

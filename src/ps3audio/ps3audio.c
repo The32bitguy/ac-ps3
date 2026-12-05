@@ -35,8 +35,12 @@
 */
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(PS3AUDIO_HOST_NULL)
+#include <unistd.h>   /* usleep() in the console bring-up self test */
+#endif
 
 #include "AL/al.h"
 #include "AL/alc.h"
@@ -475,9 +479,126 @@ void ps3audio_pump(void)
 {
     int available = ps3audio_dev_ring_available();
     int need = PS3AUDIO_MIXAHEAD_FRAMES - available;
+    int written = 0;
 
-    if(need > 0) ps3audio_render(need);
+#ifndef PS3AUDIO_HOST_NULL
+    static unsigned pumps;
+#endif
+
+    if(need > 0) written = ps3audio_render(need);
+
+#ifndef PS3AUDIO_HOST_NULL
+    /* Console-build counter (see PS3AUDIO_PUMP_LOG_EVERY in ps3audio.h): the
+       mixer side of the TTY.log proof.  Only compiled into the cellAudio build
+       so the host tests' output stays byte-identical.  The first pump always
+       prints: it is the one the device setup itself triggers, and on RPCS3 it is
+       the only one that happens until the client reaches its first frame. */
+    pumps++;
+    if(pumps == 1 || (pumps % PS3AUDIO_PUMP_LOG_EVERY) == 0)
+    {
+        unsigned silent = 0, partial = 0;
+        int s, playing = 0;
+
+        for(s = 0; s < PS3AUDIO_MAX_SOURCES; s++)
+            if(sources[s].id && sources[s].state == AL_PLAYING) playing++;
+
+        ps3audio_dev_stats(&silent, &partial);
+        printf("audio: mixer: pump %u, %d sources playing, %d/%d frames mixed, ring %d/%d ahead, feeder silent %u short %u\n",
+               (unsigned int)pumps, playing, written, need, available,
+               PS3AUDIO_MIXAHEAD_FRAMES, silent, partial);
+    }
+#else
+    (void)written;
+#endif
 }
+
+#if !defined(PS3AUDIO_HOST_NULL) && !defined(PS3AUDIO_NO_SELFTEST)
+/* ---- console bring-up self test -----------------------------------------
+
+   The mixer is driven by the engine's frame loop (audiomanager::updateaudio()
+   -> alcProcessContext() -> ps3audio_pump()), so on a boot that never reaches
+   its first frame there is nothing to hear and no proof that the last leg -
+   S16 ring -> feeder S16->f32 -> cellAudio port - works.  This plays one tone
+   through exactly that path during device setup: a real AL buffer and source,
+   the mixer's 22050 -> 48000 resample, the ring, the feeder thread.  It also
+   proves cellAudio really consumes non-silent blocks (the feeder's `silent`
+   counter stops growing while it runs).
+
+   Console build only, and only a bring-up aid: define PS3AUDIO_NO_SELFTEST to
+   compile it out (a shipping build wants it out), PS3AUDIO_SELFTEST_MS to change
+   the length.  The host build never sees it. */
+#if !defined(PS3AUDIO_SELFTEST_MS) || (PS3AUDIO_SELFTEST_MS + 0) <= 0
+#define PS3AUDIO_SELFTEST_MS 600
+#endif
+#define SELFTEST_RATE 22050 /* AC's shipped media rate: the resampler is the normal path */
+
+static void selftestTone(void)
+{
+    ALuint buffer = 0, source = 0;
+    short *pcm;
+    int i, frames, pumps = 0, rendered = 0;
+    unsigned silent0 = 0, partial0 = 0, silent1 = 0, partial1 = 0;
+
+    frames = SELFTEST_RATE * PS3AUDIO_SELFTEST_MS / 1000;
+    pcm = (short *)malloc((size_t)frames * sizeof(short));
+    if(!pcm) return;
+
+    for(i = 0; i < frames; i++)
+    {
+        /* 10 ms fade in/out so the tone itself cannot click */
+        const int fade = SELFTEST_RATE / 100;
+        float env = 1.0f;
+        float t = (float)i / (float)SELFTEST_RATE;
+
+        if(i < fade) env = (float)i / (float)fade;
+        else if(i > frames - fade) env = (float)(frames - i) / (float)fade;
+
+        pcm[i] = (short)(8000.0f * env * sinf(6.28318530f * 440.0f * t));
+    }
+
+    alGenBuffers(1, &buffer);
+    alGenSources(1, &source);
+    if(!buffer || !source)
+    {
+        free(pcm);
+        return;
+    }
+
+    alBufferData(buffer, AL_FORMAT_MONO16, pcm, frames * (int)sizeof(short), SELFTEST_RATE);
+    free(pcm);                                   /* alBufferData copies */
+
+    alSourcei(source, AL_SOURCE_RELATIVE, AL_TRUE);
+    alSourcef(source, AL_GAIN, 0.5f);
+    alSourcei(source, AL_BUFFER, (ALint)buffer);
+
+    ps3audio_dev_stats(&silent0, &partial0);
+    alSourcePlay(source);
+
+    printf("audio: selftest: %d ms 440 Hz tone, %d frames mono %d Hz -> mixer -> feeder\n",
+           PS3AUDIO_SELFTEST_MS, frames, SELFTEST_RATE);
+
+    /* 20 ms per pump with the tone's length plus a fade tail: the feeder
+       consumes in real time, so this is a real playback, not a loopback. */
+    for(i = 0; i < PS3AUDIO_SELFTEST_MS / 10 + 20; i++)
+    {
+        int before = ps3audio_dev_ring_available();
+        ps3audio_pump();                          /* the frame loop's own call */
+        rendered += ps3audio_dev_ring_available() - before;
+        pumps++;
+        usleep(10 * 1000);
+    }
+
+    alSourceStop(source);
+    alSourcei(source, AL_BUFFER, 0);
+    alDeleteSources(1, &source);
+    alDeleteBuffers(1, &buffer);
+
+    ps3audio_dev_stats(&silent1, &partial1);
+    if(rendered < 0) rendered = 0;
+    printf("audio: selftest: done, %d pumps rendered %d frames; feeder silent %u->%u short %u->%u\n",
+           pumps, rendered, silent0, silent1, partial0, partial1);
+}
+#endif /* !PS3AUDIO_HOST_NULL && !PS3AUDIO_NO_SELFTEST */
 
 void ps3audio_shutdown(void)
 {
@@ -1226,6 +1347,21 @@ ALCboolean alcMakeContextCurrent(ALCcontext *context)
     currentContext = context;
     if(context) context->suspended = 0;
     if(context) ps3audio_pump(); /* prime the ring before the first frame */
+
+#if !defined(PS3AUDIO_HOST_NULL) && !defined(PS3AUDIO_NO_SELFTEST)
+    /* The device is fully open at this point: prove the whole chain once
+       (selftestTone()), so a boot whose frame loop never starts still shows the
+       mixer and the feeder doing real work in TTY.log. */
+    {
+        static int selftestDone;
+        if(context && !selftestDone)
+        {
+            selftestDone = 1;
+            selftestTone();
+        }
+    }
+#endif
+
     return ALC_TRUE;
 }
 

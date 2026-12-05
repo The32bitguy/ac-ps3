@@ -67,11 +67,14 @@ CLIENT_SRCS := \
 
 BOT_SRCS := bot botmanager bot_ai bot_util bot_waypoint ac_bot ac_bot_ai
 
-# ps3gl is C (the GL 1.1 subset on RSX/GCM); ps3video and ps3audio are C too,
-# ps3platform.cpp is the C++ platform layer.
+# ps3gl is C (the GL 1.1 subset on RSX/GCM); ps3video, ps3shot and ps3audio are
+# C too, ps3platform.cpp is the C++ platform layer.
 PS3GL_SRCS  := ps3gl_draw ps3gl_glapi ps3gl_list ps3gl_main ps3gl_matrices \
                ps3gl_shaders ps3gl_states ps3gl_textures ps3gl_vertices
-PS3VIDEO_SRCS := ps3video
+# ps3video is the RSX/display layer; ps3shot is the in-guest frame dump
+# (src/ps3shot.c) the client polls every frame.  Both are plain C at src/*.c
+# and share the ps3video_%.o rule in build/Makefile.ps3client.
+PS3VIDEO_SRCS := ps3video ps3shot
 PS3AUDIO_SRCS := ps3audio ps3audio_device
 PS3PLATFORM_SRCS := ps3platform
 

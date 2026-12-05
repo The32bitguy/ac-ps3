@@ -25,10 +25,12 @@
  * are exercised byte-for-byte off-console -- that is what
  * tools/tests/shot_test.c does.
  *
- * Wiring (wave 5, not in this file): the AC command `/ps3shot` and the
- * ACPS3_SHOT_FRAMES=N boot trigger both end up calling ps3shot_capture_numbered()
- * once per frame after the first map load.  See docs/renderer-integration.md,
- * "Frame dump / screenshots (wave 4)".
+ * Wiring (wave 5): src/main.cpp calls ps3shot_tick() once per presented frame,
+ * right after ps3video_present(), and ps3shot_tick() reads ps3shot.cfg (or
+ * ACPS3_SHOT_FRAMES/ACPS3_SHOT_DIR) and calls ps3shot_capture_numbered() for as
+ * many frames as it asks for, but only once a map has loaded.  The interactive
+ * `/ps3shot` command is not wired yet (it needs src/console.cpp).  See
+ * docs/renderer-integration.md, "Frame dump / screenshots (wave 4/5)".
  */
 
 #ifndef PS3SHOT_H
@@ -94,6 +96,22 @@ int ps3shot_capture(const char *path);
  * `dir` == NULL or "" means PS3SHOT_DEFAULT_DIR.  This is the entry point the
  * frame dump loop in wave 5 calls N times. */
 int ps3shot_capture_numbered(const char *dir, unsigned index);
+
+/* Automatic trigger: the client calls this once per *presented* frame, right
+ * after ps3video_present(), with `mapready` != 0 once a map has loaded
+ * (src/main.cpp passes getclientmap()[0]).
+ *
+ * The first call reads the boot configuration -- `ps3shot.cfg` in the AC
+ * install root ("<root>/ps3shot.cfg", keys `frames N`, `every N`, `dir D`, and
+ * the diagnostic `warm N` = dump N frames before a map is up);
+ * ACPS3_SHOT_FRAMES / ACPS3_SHOT_DIR in the environment override it.  From then
+ * on it counts frames and calls ps3shot_capture_numbered() until it has written
+ * that many files, so a dump costs one printf per frame and nothing else.
+ *
+ * Nothing is dumped while `mapready` is 0 (loading screen / empty world), and a
+ * frames value of 0 (the default when there is no cfg file and no env) turns
+ * the trigger off completely.  No-op in the host-null build. */
+void ps3shot_tick(int mapready);
 
 /* ------------------------------------------------------------------------- */
 /* the pieces (used by the pipeline above and by tools/tests/shot_test.c)     */

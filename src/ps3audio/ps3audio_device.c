@@ -36,6 +36,8 @@
 
 #ifndef PS3AUDIO_HOST_NULL
 
+#include <stdio.h>
+
 #include <sys/types.h>
 #include <sys/thread.h>
 #include <sys/event_queue.h>
@@ -47,6 +49,13 @@
 #define RING_FRAMES PS3AUDIO_RING_FRAMES
 #define RING_MASK   (RING_FRAMES - 1)
 #define CHANNELS    2
+
+/* Every Nth cellAudio block the feeder prints one counter line (512 blocks =
+   2.73 s of playback at 5.33 ms per block): the TTY.log proof that the port is
+   really being clocked and that the mixer keeps it fed.  The feeder is the only
+   thread that can see both sides (blocks consumed, ring ahead), so the counter
+   lives here; the mixer side prints its own line from ps3audio.c. */
+#define FEEDER_LOG_BLOCKS 512
 
 /* one writer (ps3audio_render on the main thread) and one reader (the feeder,
    or the host test): free-running frame counters, wrap-safe by unsigned
@@ -70,6 +79,7 @@ static sys_ipc_key_t    queueKey;
 static sys_ppu_thread_t feederThread;
 static volatile int     feederQuit;
 static int              portRunning;
+static volatile unsigned feederBlocks;
 
 static void feederMain(void *arg)
 {
@@ -87,6 +97,8 @@ static void feederMain(void *arg)
 
     if(!readIndex || !portData || !blockCount)
     {
+        printf("audio: feeder: unusable port config (readIndex=%p dataStart=%p blocks=%u)\n",
+               (void *)readIndex, (void *)portData, (unsigned int)blockCount);
         sysThreadExit(1);
         return;
     }
@@ -120,8 +132,37 @@ static void feederMain(void *arg)
         }
 
         memcpy(portData + block * PS3AUDIO_BLOCK_FRAMES * CHANNELS, staging, sizeof(staging));
+
+        /* Proof the port is being clocked: the first block and then one line
+           every FEEDER_LOG_BLOCKS (2.73 s) with both starvation counters and how
+           far ahead of the feeder the mixer is running. */
+        feederBlocks++;
+        if(feederBlocks == 1)
+            printf("audio: feeder: first block written (block %u of %u, %d/%d frames from ring)\n",
+                   (unsigned int)block, (unsigned int)blockCount, frames, PS3AUDIO_BLOCK_FRAMES);
+        else if((feederBlocks % FEEDER_LOG_BLOCKS) == 0)
+        {
+            /* A ring that is always empty while every block is silent means the
+               mixer is not being pumped - the engine calls alcProcessContext()
+               once per frame, so this is the signature of a client that has not
+               reached its frame loop yet (or of a dead main thread).  Say it
+               once instead of leaving it to be inferred from the counters. */
+            static int idleWarned;
+
+            printf("audio: feeder: %u blocks consumed (%.1f s of audio), ring %d frames ahead, silent %u, short %u\n",
+                   (unsigned int)feederBlocks, feederBlocks * 0.005333f,
+                   ps3audio_dev_ring_available(), (unsigned int)silentBlocks, (unsigned int)partialBlocks);
+
+            if(!idleWarned && ps3audio_dev_ring_available() == 0 && silentBlocks == feederBlocks)
+            {
+                idleWarned = 1;
+                printf("audio: feeder: mixer idle - the ring has been empty for every block; the engine is not calling alcProcessContext() yet\n");
+            }
+        }
     }
 
+    printf("audio: feeder: stopped after %u blocks, silent %u, short %u\n",
+           (unsigned int)feederBlocks, (unsigned int)silentBlocks, (unsigned int)partialBlocks);
     sysThreadExit(0);
 }
 
@@ -139,9 +180,12 @@ int ps3audio_dev_open(void)
     if(portRunning) return 1;
 
     result = sysModuleLoad(SYSMODULE_AUDIO);
+    printf("audio: sysModuleLoad(SYSMODULE_AUDIO) = 0x%08x%s\n", (unsigned int)result,
+           result == 0 ? "" : (result == (s32)SYSMODULE_ERR_DUPLICATE ? " (already loaded)" : " (FAILED)"));
     if(result != 0 && result != (s32)SYSMODULE_ERR_DUPLICATE) return 0;
 
     result = audioInit();
+    printf("audio: cellAudioInit (audioInit) = 0x%08x\n", (unsigned int)result);
     if(result != 0) return 0;
 
     memset(&params, 0, sizeof(params));
@@ -151,6 +195,9 @@ int ps3audio_dev_open(void)
     params.level       = 1.0f;
 
     result = audioPortOpen(&params, &portNumber);
+    printf("audio: cellAudio port open = 0x%08x (port %u, %d ch, %d blocks, init level %.2f)\n",
+           (unsigned int)result, (unsigned int)portNumber, (int)params.numChannels,
+           (int)params.numBlocks, params.level);
     if(result != 0)
     {
         audioQuit();
@@ -164,6 +211,10 @@ int ps3audio_dev_open(void)
         audioQuit();
         return 0;
     }
+
+    printf("audio: port config: %u blocks, readIndex %u, dataStart 0x%08x\n",
+           (unsigned int)portConfig.numBlocks, (unsigned int)portConfig.readIndex,
+           (unsigned int)portConfig.audioDataStart);
 
     result = audioCreateNotifyEventQueue(&eventQueue, &queueKey);
     if(result != 0)
@@ -182,9 +233,12 @@ int ps3audio_dev_open(void)
         return 0;
     }
 
+    printf("audio: notify event queue set (key 0x%08x)\n", (unsigned int)queueKey);
+
     sysEventQueueDrain(eventQueue);
 
     result = audioPortStart(portNumber);
+    printf("audio: cellAudio port start = 0x%08x\n", (unsigned int)result);
     if(result != 0)
     {
         audioRemoveNotifyEventQueue(queueKey);
@@ -198,6 +252,7 @@ int ps3audio_dev_open(void)
     __sync_synchronize();
     silentBlocks = partialBlocks = 0;
     feederQuit = 0;
+    feederBlocks = 0;
     portRunning = 1;
 
     /* Priority 100: above the engine's main thread. A block that misses its
@@ -206,6 +261,7 @@ int ps3audio_dev_open(void)
     if(sysThreadCreate(&feederThread, feederMain, NULL, 100, 0x4000,
                        THREAD_JOINABLE, feederName) != 0)
     {
+        printf("audio: feeder thread create FAILED\n");
         portRunning = 0;
         audioPortStop(portNumber);
         audioRemoveNotifyEventQueue(queueKey);
@@ -215,6 +271,8 @@ int ps3audio_dev_open(void)
         return 0;
     }
 
+    printf("audio: feeder thread started (prio 100, stack 0x4000), 2ch 48 kHz, %d x %d-frame blocks\n",
+           PS3AUDIO_PORT_BLOCKS, PS3AUDIO_BLOCK_FRAMES);
     return 1;
 }
 

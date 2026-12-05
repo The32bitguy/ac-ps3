@@ -16,6 +16,49 @@ VARP(serverdebug, 0, 0, 1);
 
 #include "signal.h"
 
+// ---------------------------------------------------------------------------
+// PS3 bring-up diagnostics (docs/server-port.md §8)
+// ---------------------------------------------------------------------------
+// Off on every platform but the PS3 server build, which defines
+// -DACPS3_SERVER_LOOP_DEBUG and -DACPS3_THREAD_DEBUG in build/Makefile.ps3.
+// What they answer, on the emulator's TTY:
+//   * which of the three startup pthreads (server.cpp, "start file-IO threads")
+//     the guest is in when it stops, and
+//   * whether the for(;;) serverslice(5) main loop at the end of initserver()
+//     is running at all - serverslice() is what calls serverms(), i.e. what
+//     answers a protocol-1300 info request with a pong.
+// Both use a raw write() on fd 1 instead of printf(): if the guest were stuck
+// on a newlib stdio lock, a diagnostic that took the same lock would never be
+// seen.
+#if defined(PS3) && defined(ACPS3_SERVER_LOOP_DEBUG)
+    #ifndef ACPS3_SERVER_LOOP_DEBUG_MS
+        #define ACPS3_SERVER_LOOP_DEBUG_MS 5000
+    #endif
+
+    // one line per call, no stdio (acps3_debugput* in src/tools.cpp)
+    static void acps3_debug_step(const char *what) // "main thread got here"
+    {
+        acps3_debugput(what);
+    }
+
+    static void acps3_debug_slice() // once per serverslice(), prints every 5 s
+    {
+        static int loopcount = 0, looptime = -1;
+        int now = (int)enet_time_get();
+
+        loopcount++;
+        if(looptime < 0) { looptime = now; return; } // enet_time_set(0) has just run
+        if(now - looptime < ACPS3_SERVER_LOOP_DEBUG_MS) return;
+        acps3_debugputval("ACPS3: serverslice alive, slices:", loopcount);
+        acps3_debugputval("ACPS3: serverslice alive, ms:", now - looptime);
+        loopcount = 0;
+        looptime = now;
+    }
+#else
+    #define acps3_debug_step(what)
+    #define acps3_debug_slice()
+#endif
+
 struct servergame
 {
     int mastermode;
@@ -4650,11 +4693,26 @@ void serverslice(uint timeout)   // main server update, called from cube main lo
 
     ENetEvent event;
     bool serviced = false;
+#ifdef PS3
+    static int acps3_dbg_ms = 0;
+    if(acps3_dbg_ms < 6)
+    {
+        acps3_dbg_ms++;
+        acps3_debugputval("ACPS3: serverms enter, serverhost", (long)serverhost);
+        acps3_debugputval("ACPS3: serverms enter, timeout", (long)timeout);
+    }
+#endif
     while(!serviced)
     {
         if(enet_host_check_events(serverhost, &event) <= 0)
         {
+#ifdef PS3
+            int acps3_svc = enet_host_service(serverhost, &event, timeout);
+            if(acps3_dbg_ms < 8) acps3_debugputval("ACPS3: serverms enet_host_service ->", (long)acps3_svc);
+            if(acps3_svc <= 0) break;
+#else
             if(enet_host_service(serverhost, &event, timeout) <= 0) break;
+#endif
             serviced = true;
         }
         entropy_add_byte(event.type);
@@ -5008,18 +5066,43 @@ void initserver(bool dedicated)
         enet_time_set(0);
 
         // start file-IO threads
+        acps3_debug_step("ACPS3: step readmapsthread_sem = new sl_semaphore");
         readmapsthread_sem = new sl_semaphore(0, NULL);
         defformatstring(readmapslogfilename)("%sreadmaps_log.txt", scl.logfilepath);
+        acps3_debug_step("ACPS3: step sl_createthread(readmapsthread)");
         sl_createthread(readmapsthread, (void *)path(readmapslogfilename));
+        acps3_debug_step("ACPS3: step readmapsthread created");
         defformatstring(_modeinfologfilename)("%smisc/modeinfo.txt", scl.logfilepath);
         modeinfologfilename = path(_modeinfologfilename);
 
+        acps3_debug_step("ACPS3: step readserverconfigsthread_sem = new sl_semaphore");
         readserverconfigsthread_sem = new sl_semaphore(0, NULL);
+        acps3_debug_step("ACPS3: step sl_createthread(readserverconfigsthread)");
         sl_createthread(readserverconfigsthread, NULL);
+        acps3_debug_step("ACPS3: step readserverconfigsthread created");
 
+        acps3_debug_step("ACPS3: step sl_createthread(demoworkerthread)");
         sl_createthread(demoworkerthread, NULL);
+        acps3_debug_step("ACPS3: step demoworkerthread created, entering serverslice()");
+#ifdef ACPS3_SERVER_LOOP_DEBUG
+        {
+            // W5-A: the first serverms() call dereferences these; print them once
+            // so a bad socket value (or a wrong fd_set size) is visible instead of
+            // appearing as a mystery VM fault in RPCS3.
+            extern ENetSocket pongsock, lansock, mastersock;
+            acps3_debugputval("ACPS3: pongsock", pongsock);
+            acps3_debugputval("ACPS3: lansock", lansock);
+            acps3_debugputval("ACPS3: mastersock", mastersock);
+            acps3_debugputval("ACPS3: sizeof(ENetSocketSet)", (long)sizeof(ENetSocketSet));
+            acps3_debugputval("ACPS3: sizeof(fd_set)", (long)sizeof(fd_set));
+        }
+#endif
 
-        for(;;) serverslice(5);
+        for(;;)
+        {
+            serverslice(5);
+            acps3_debug_slice();
+        }
     }
 }
 

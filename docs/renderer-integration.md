@@ -829,6 +829,10 @@ Three triggers, all ending in `ps3shot_capture_numbered()`:
 3. **`/ps3shot` cubescript command** for interactive use: `/ps3shot` dumps the
    current frame, `/ps3shot 5` the next five.
 
+**Wave-5 status: the cfg reading, the frame-count state machine and the frame-loop
+hook are implemented in `src/ps3shot.c`/`src/main.cpp` -- see section 11.2; only
+the `/ps3shot` command is still open.**
+
 Wave-5 wiring, three edits and no new logic: add `ps3shot` to `PS3VIDEO_SRCS` in
 `build/config-client.mk`; read `ps3shot.cfg` once after the platform init in
 `src/main.cpp` and, after the first `ps3video_present()` that follows a map load,
@@ -916,3 +920,282 @@ renders a frame (§8) plus the wave-5 call site.
 | S3 | `ps3shot` does not synchronise the RSX itself -- `glReadPixels()` calls `ps3gl_flush_imm()` + `ps3gl_wait_idle()` first. A dump taken mid-frame could tear, so call it right after `ps3video_present()`; if wave 5 needs it elsewhere, do the same wait there | wave 5 |
 | S4 | Nothing throttles a large `frames N` on a full HDD: a 1080p PNG is 1-3 MB, so 60 frames is ~100 MB. `sysFsWrite` short writes are handled, the budget is not | future |
 | S5 | No downscaling or JPEG: `jpegenc.h` exists for AC's own screenshots, but PNG is lossless and exact pixels are the point of a frame dump | future |
+
+---
+
+## 11. Data paths, the frame-dump call site, and M2 (wave 5)
+
+Owner: W5-B (wave 5). Files: `src/texture.cpp`, `src/ps3shot.c/.h`,
+`src/main.cpp` (the ps3shot hook only), `build/config-client.mk`, this section,
+`scripts/rpcs3-shot.sh`, `scripts/rpcs3-stage-data.sh`, `build-ps3-logs/w5b/**`.
+
+Milestone M2 ("client first frame") is **not closed**. What does work now: the
+client boots on RPCS3, finds its install root, loads the user's own textures,
+models, sounds and a whole official map, and reaches its main loop. What does
+not: the first *presented* frame -- RPCS3's RSX thread aborts on the client's
+first GCM command stream and freezes the emulation (11.5), so no colour buffer is
+ever presented and `ps3shot` has nothing to dump. 11.1-11.4 are the work that got
+the client to that point; 11.5 is the defect and what it needs.
+
+### 11.1 The relative-open bug, fixed at the one call site that mattered
+
+Wave 4 stopped at (`docs/rpcs3-testing.md`, 3.8.2):
+
+```text
+couldn't load texture packages/misc/notexture.jpg
+could not find core textures (hint: run AssaultCube from the parent of the bin directory)
+```
+
+with `sys_fs_open(path="packages/misc/notexture.jpg")` -- a *relative* open, from
+inside prebuilt `libSDL2_image`. `ACPS3_PATH_WRAP` (`src/ps3platform.h`) rewrites
+`fopen`/`stat`/`opendir` in this project's translation units only, and PSL1GHT has
+no `chdir()`, so that path could never resolve.
+
+The engine's file search was already correct: `findfile()` (`src/stream.cpp:249`)
+tests each candidate with `fileexists()` -> `stat` -> **wrapped** -> the file *is*
+found, and what it hands to `IMG_Load()` is an engine path
+(`packages/misc/notexture.jpg`, `profile/...`, `packages/maps/...`). So the fix is
+one translation at the boundary -- a wrapper next to the call site:
+
+```c
+/* src/texture.cpp, #ifdef PS3 only */
+static SDL_RWops *ps3_rwfromfile(const char *path, const char *mode = "rb")
+{
+    char resolved[ACPS3_MAXPATH];
+    return SDL_RWFromFile(acps3_resolve_path(path, resolved, (int)sizeof(resolved)), mode);
+}
+```
+
+and in `loadsurface()` the `IMG_Load(ffile)` fallback became
+
+```c
+#ifdef PS3
+    SDL_RWops *rw = ps3_rwfromfile(ffile);
+    if(rw) s = IMG_Load_RW(rw, 1);      // 1 = SDL closes the RWops
+#else
+    s = IMG_Load(ffile);
+#endif
+```
+
+`IMG_Load(path)` *is* `IMG_Load_RW(SDL_RWFromFile(path, "rb"), 1)`, so the decode
+path is identical; only the path is absolute now. The `zip://` branch above it is
+untouched (it goes through AC's own stream, which is wrapped). The host build
+keeps `IMG_Load` verbatim -- the `#else` arm is the old line, character for
+character.
+
+This was the only relative-open call site inside a prebuilt library: sound and
+music opens go through `openfile()`/`oggstream::open()` -> `stream` -> wrapped
+`fopen`, and map/demo/cfg opens go through `findfile()`/`openfile()` the same
+way. (`src/main.cpp:1558` still calls `IMG_Load("packages/misc/icon.png")` for
+the *window icon*; that one fails harmlessly -- `SDL_SetWindowIcon()` returns
+immediately on a NULL surface -- and is outside this wave's files: open item O7.)
+
+### 11.2 The call site: `ps3shot_tick()`
+
+`src/ps3shot.c` gained one function and `src/main.cpp` one line, right after the
+present (inside the existing `#ifdef PS3` bracket of the frame loop):
+
+```c
+            ps3video_frame_begin();
+            gl_drawframe(...);
+            ps3video_present();
+            ps3shot_tick(getclientmap()[0] != 0);   // <- wave 5
+```
+
+`ps3shot_tick(mapready)` (`src/ps3shot.c`) owns everything else, so the engine
+file stays clean:
+
+| part | what it does |
+|---|---|
+| first call | reads `<AC root>/ps3shot.cfg` (`frames N`, `every N`, `dir D`, plus the diagnostic `warm N`), then `ACPS3_SHOT_FRAMES` / `ACPS3_SHOT_DIR` from the environment, which win. Once, with a log line: `[ps3shot] read /dev_hdd0/.../ps3shot.cfg: frames 3, every 1, warm 0, dir screenshots` |
+| every frame | one increment and a modulo, plus a heartbeat every 120 frames (`[ps3shot] 120 frame(s) presented, map loaded`) so a log says how far a run got |
+| after a map | `ps3shot_capture_numbered(dir, ++index)` for the configured count, one dump per `every` presented frames, then it stops. `frames 0` (no cfg) means off |
+| `warm N` | dumps the first N frames *before* a map is up -- the diagnostic for exactly the case in 11.5, off by default |
+
+The interactive `/ps3shot` command is still not registered: it lives in
+`src/console.cpp`, which this wave does not own (S1 stays open for the command
+only).
+
+`build/config-client.mk` now builds the file: `PS3VIDEO_SRCS := ps3video
+ps3shot` (both are plain C at `src/*.c` and share the `ps3video_%.o` rule), so
+`build/out/ps3client/obj/ps3video_ps3shot.o` is in the link line.
+
+### 11.3 `scripts/rpcs3-stage-data.sh`
+
+Stages the user's own data next to the client inside the emulated HDD -- the step
+the wave-4 recipe did by hand, now one command:
+
+```bash
+scripts/rpcs3-stage-data.sh                    # config/ + packages/ + EBOOT.BIN
+scripts/rpcs3-stage-data.sh --map ac_desert    # ...and boot into one known map
+scripts/rpcs3-stage-data.sh --restore-maps     # undo the map pruning + startup cfg
+```
+
+Destination is `<RPCS3>/dev_hdd0/game/ACPS30001/USRDIR` (never inside the repo --
+the script refuses that case), source defaults to this checkout's `vendor/AC`
+(override with `--src <AC 1.3.0.2 dir>`), and `EBOOT.BIN` comes from
+`build/out/ps3client/ac_client.self`.
+
+Two things it learned the hard way:
+
+* **There is no `map` cubescript command in AC 1.3.0.2** (upstream registers
+  none), and `--loadmap=<map>` is an argv switch the `.lnk` launcher cannot pass
+  to an installed game. The client always loads one official map at startup
+  (`rndmapname()`, `src/main.cpp:1206`), so `--map` makes a run reproducible by
+  *parking the other 43* `packages/maps/official/*.cgz` in `official.off/` until
+  one candidate is left.
+* **`dynshadow 0` in `config/autoexec.cfg` is load-bearing** (11.4). The script
+  keeps that block up to date (marker comment; `--no-cfg` to skip).
+
+### 11.4 `dynshadow 0`: the preload stall
+
+With the data paths fixed, the first run froze during `init: models` -- the guest
+stopped issuing *any* syscall for nine minutes while the audio feeder thread kept
+ticking, and the last thing it printed was four
+
+```text
+[ps3gl] WARNING: glReadPixels(0x1903,0x1401) unsupported; AC only asks for GL_RGB/GL_UNSIGNED_BYTE
+```
+
+`0x1903` is `GL_RED`: that is `vertmodel.h:1024`, i.e. `genshadow()` -- AC
+generates dynamic model-shadow textures at preload time
+(`preload_playermodels()` -> `genshadows()` -> one model render plus a
+`glReadPixels(GL_RED)` per animation frame per model). Turning AC's own
+`dynshadow` off (0; default is 40) skips that whole path, and the client then
+boots straight through `init: models` -> `init: docs` -> `init: localconnect` ->
+`init: mainloop` and loads a map. R11 hands the `GL_RED` readback path itself to
+the renderer owner.
+
+### 11.5 The M2 blocker: the first frame desynchronises the RSX FIFO
+
+With 11.1 + 11.4 in place, two runs with the user's data staged went all the way
+through the map load. This is the whole client log up to the stop
+(`build-ps3-logs/w5b/tty-m2-textures-map-loaded.log`):
+
+```text
+init: cfg
+init: models
+init: docs
+init: localconnect
+init: mainloop
+could not read "private/authprivate.cfg"
+resolving hostname packages.cubers.net failed (0.0.0.0)
+successfully pinged 0 media servers, 1 failure, 0 disabled
+read map packages/maps/official/ac_desert.cgz rev 19 (8 milliseconds)
+Desert Village by Arghvark & makkE
+loaded textures (262 milliseconds)
+loaded mapmodels (297 milliseconds)
+loaded mapsounds (650 milliseconds)
+game mode is "TDM"
+time remaining: 15 minutes
+```
+
+20 ms later RPCS3 kills the RSX thread and freezes the emulation
+(`build-ps3-logs/w5b/freeze-evidence.txt`):
+
+```text
+F 0:01:00.550450 {RSX [0x000101c]} SIG: Thread terminated due to fatal error: Verification failed (object: 0x0)
+(in file ...\Emu\RSX\RSXFIFO.cpp:183[:5], in function 'rsx::FIFO::FIFO_control::fetch_u32(uint)')
+W 0:01:00.550930 {RSX [0x000101c]} SYS: Emulation has been frozen! ...
+
+Call stack:
+0x0000101c (0x0) called
+[0000101c] (x)    ?? ?? (0x66616661)      <- "fafa": payload read as a command
+[00001020] (x)    call 0x0000000
+[00001030] ( )    NV4097_SET_ZCULL_CONTROL0
+[00001044] (2)    Texture 0: Offset: 0x0, W: 8, H: 8, Pitch: 8, Depth: 1
+...
+```
+
+What the evidence says:
+
+* The main thread is **not hung in a library call**: it stops issuing syscalls
+  because `cellGcmSet*` writes straight into RSX memory, and it is busy drawing
+  (the audio feeder keeps running throughout).
+* The RSX parser hits a word it cannot decode (`(x) ?? ??`) *inside* what should
+  be a payload, then a `call 0` into uninitialised RSX memory. That is a
+  **desynchronised FIFO**, not one bad command: whoever builds the command stream
+  advanced the put pointer by an amount the emitted commands do not account for.
+* It is not the map: `ac_douze` (5.7 KB) freezes identically
+  (`build-ps3-logs/w5b/tty-run5-final.log`).
+* It is not the texture data: `loaded textures (262 ms)` covers 100+ uploads
+  before the first draw, and the same upload path works in the wave-1 triangle
+  sample.
+* **No present ever completes**, so `ps3shot_tick()` is never reached (not one
+  `[ps3shot]` line, not even the 120-frame heartbeat) and no PNG can be written.
+  That is why 11.6 has no picture.
+
+Where to look next: use the reference port's instrumentation (owner: whoever
+owns `src/ps3gl/**` and `src/ps3video.c` -- not W5-B's files).
+
+The Halo port (`vendor/samples/halo-ps3-port/src/ps3_gpu.c`) drives a whole game
+frame through librsx exactly as we do -- same `rsxInit`, same
+`COMMAND_BUFFER_SIZE (1 MiB)` / `HOST_BUFFER_SIZE (8 MiB)`, same librsx draw
+calls -- and it is the file to copy the missing pieces from:
+
+| what Halo does | where | what we have |
+|---|---|---|
+| chains the librsx segment callback, logging the command buffer's begin/end/size (`the command buffer's segment: 0x… to 0x… (n bytes)`) | `segment_flush()` :413-421, installed :2033-2037 | nothing: `context->callback` is left to librsx, and nothing logs the segment. So librsx *does* switch segments for us -- the wrap is not missing, we just cannot see it |
+| writes a **front-end** command label per checkpoint and keeps a serial ring, so a dump names the block the RSX stopped at ("the front end took N (the X; next the Y)") | `rsxSetWriteCommandLabel(context, CHECKPOINT_LABEL, serial)` :247, report :262-300 | only `rsxSetWriteBackendLabel` (ps3gl_main.c:201, ps3gl_vertices.c:136). A back-end label says what *finished*; with no front-end label a freeze has no position in it |
+| reads `gcmGetControlRegister()` and prints `FIFO get 0x…, put 0x…, ref 0x…` on every report | :271-294 | never. `ref` is the exact pointer RPCS3 validates in `RSXFIFO.cpp:183 fetch_u32`, so this one line would settle overflow-vs-bad-command in a single run |
+
+Concretely, in ps3gl: after each `rsxDrawVertexArray` (ps3gl_draw.c:64) write
+`rsxSetWriteCommandLabel(ctx, PS3GL_LABEL_CMD, ++serial)`; print
+`gcmGetControlRegister()->get/put/ref` and the label from `ps3gl_begin_frame()`
+next frame. The freeze then reports the batch number, and `put` vs the segment
+end says whether the buffer ran out or a command is malformed.
+
+Halo also weakens the simplest theory: it pushes a full game frame through the
+same 1 MiB buffer, so 1 MiB *per frame* is evidently enough for a draw-heavy
+title. Keep the buffer-size experiment (`RSX_CB_SIZE` 1 -> 8 MiB,
+src/ps3video.c:41) as the cheap first try -- one line, one run -- but expect the
+answer to be a single malformed command, localised by the labels above.
+
+A cheap A/B once a fix is attempted: `ps3shot.cfg` with `warm 1`. The first
+`[ps3shot]` line (or its absence) says whether a frame was presented at all, and
+the PNG that appears is the RSX colour buffer, not a screenshot.
+
+### 11.6 Evidence inventory (W5-B)
+
+| path | what it shows |
+|---|---|
+| `build-ps3-logs/w5b/stage-data.txt` | `scripts/rpcs3-stage-data.sh --map ac_desert`: 51 MB staged, 43 maps parked, startup cfg written |
+| `build-ps3-logs/w5b/ps3client-build.txt` | `make -f build/Makefile.ps3client all`: ELF + CEX `.self` + fake-signed `.self`, `ps3video_ps3shot.o` in the link |
+| `build-ps3-logs/w5b/host-client-build.txt`, `host-smoke.txt` | host client builds; `tools/tests/render_smoke.sh` **RESULT: PASS**, 40 853 distinct colours (the `#ifdef PS3` edit leaves the host path untouched) |
+| `build-ps3-logs/w5b/shot-test.txt` | `tools/tests/shot_test.sh`: 47 checks, 0 failures, plus the `-DPS3` syntax check of the new `ps3shot_tick()` |
+| `build-ps3-logs/w5b/tty-m2-textures-map-loaded.log` | **the M2 progress:** textures, models, sounds and `ac_desert.cgz` load; main loop reached |
+| `build-ps3-logs/w5b/tty-run5-final.log` | the same with `ac_douze` -- the freeze is not map-specific |
+| `build-ps3-logs/w5b/rpcs3-frozen-run4.log`, `freeze-evidence.txt` | RPCS3's RSX FIFO dump at the first in-world frame |
+| `build-ps3-logs/w5b/shot-run-*.txt` | the six `scripts/rpcs3-shot.sh` attempts, including the `MSYS_NO_PATHCONV` and log-contention failures (11.7) |
+| `build-ps3-logs/rpcs3-runs/w5b-shots/` | the collection directory: **empty of PNGs**, because no frame was ever presented |
+
+Two harness fixes came out of those attempts and are in `scripts/rpcs3-shot.sh`:
+`MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'` around the launcher call (Git Bash
+rewrote `/dev_hdd0/game/ACPS30001` into `C:/Program Files/Git/dev_hdd0/...` and
+`rpcs3-run.ps1` refused the target), and `ACPS3_SHOT_EXTRA` to append diagnostic
+cfg lines such as `warm 2` without editing the script.
+
+### 11.7 What M2 still needs
+
+1. The FIFO desync in 11.5 fixed (or worked around): nothing can be dumped before
+   a frame is presented.
+2. Then `scripts/rpcs3-stage-data.sh --map ac_desert` and
+   `scripts/rpcs3-shot.sh /dev_hdd0/game/ACPS30001 3 900 build-ps3-logs/rpcs3-runs/w5b-shots`;
+   the frame lands at `.../USRDIR/screenshots/ps3shot_1.png` and the run collects
+   it into the outdir.
+3. A quieter emulator: the install is shared with other waves, and three of the
+   six attempts were lost to another instance truncating `log/RPCS3.log` /
+   `log/TTY.log` or closing our window. A re-run costs ~3 minutes to a map.
+4. `warm N` in `ps3shot.cfg` is the diagnostic to use if the frame after a fix is
+   still black: it separates "present happened, buffer empty" from "no present".
+
+### 11.8 Open items (W5-B)
+
+| # | Item | Owner |
+|---|---|---|
+| R11 | `genshadow()`'s `glReadPixels(GL_RED)` readback stalls the client at `init: models` (11.4); the workaround is `dynshadow 0`, the real fix belongs in the ps3gl readback path | renderer |
+| R12 | **The RSX FIFO desync that stops M2** (11.5): first in-world frame, map-independent, signature `?? ??` + `call 0` + `Verification failed (object: 0x0)` in `RSXFIFO.cpp:183` | ps3gl / ps3video |
+| S1 | `/ps3shot` cubescript command still not registered (`src/console.cpp` is outside this wave's files); `ps3shot.cfg`, the frame-count state machine and the frame-loop hook **are** done (11.2) | console owner |
+| S2/S3 | unchanged: `PS3_RSX_GetColorBuffer()` semantics on hardware, and no RSX sync inside `ps3shot` -- both checkable only once a frame is presented | first boot |
+| O7 | `src/main.cpp` `IMG_Load("packages/misc/icon.png")` is still a relative open inside SDL2_image (harmless: `SDL_SetWindowIcon(NULL)` returns; the icon is desktop-only) -- same `ps3_rwfromfile()` one-liner if anyone wants the line clean | main.cpp owner |
+| O8 | `scripts/rpcs3-stage-data.sh --map` renames maps inside the *emulator's* copy of the user's data (reversible, `--restore-maps`); a launcher that can pass `--loadmap=<map>` would make it unnecessary on hardware | packaging |

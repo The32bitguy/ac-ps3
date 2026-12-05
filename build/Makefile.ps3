@@ -104,6 +104,20 @@ PS3_CFLAGS    := $(PS3_OPT) $(PS3_ARCH) -std=gnu99 -Wall -Wno-unused-but-set-var
 PS3_DEFINES := -DPS3 -DSTANDALONE -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DACPS3_SERVER_MAIN -DACPS3_SYSLOG_STUBS \
                -DACPS3_DEFAULT_ROOT=\"$(PS3_INSTALL_DIR)\"
 
+# Bring-up diagnostics (W5-A, docs/server-port.md §8).  Both write straight to
+# the LV2 TTY with write(1,...), so they survive a stuck stdio lock, which is
+# exactly the failure they were added to find:
+#   -DACPS3_THREAD_DEBUG      one line per sl_semaphore/sl_createthread call in
+#                             src/tools.cpp (before/after the libpthread call)
+#   -DACPS3_SERVER_LOOP_DEBUG "main thread: ..." once per startup thread plus a
+#                             "serverslice alive" line every 5 s in
+#                             src/server.cpp, i.e. proof that serverms() runs
+# Set PS3_BRINGUP_DEBUG=0 on the make command line for a quiet release build.
+PS3_BRINGUP_DEBUG ?= 1
+ifeq ($(PS3_BRINGUP_DEBUG),1)
+PS3_DEFINES += -DACPS3_THREAD_DEBUG -DACPS3_SERVER_LOOP_DEBUG
+endif
+
 # ENet on LV2.  Each -D names a call the overlay redirects (see
 # scripts/enet-ps3-compat/enet_host_backend.h for why):
 #   bind/connect/sendto/recvfrom/sendmsg  need sin_len in the sockaddr
@@ -111,13 +125,29 @@ PS3_DEFINES := -DPS3 -DSTANDALONE -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DACPS3_
 #   close                                 is netClose() (closesocket) on LV2
 ENET_REDIRECTS := -Dbind=enet_ps3_bind -Dconnect=enet_ps3_connect \
                   -Daccept=enet_ps3_accept -Dsendto=enet_ps3_sendto \
-                  -Drecvfrom=enet_ps3_recvfrom -Dsendmsg=enet_ps3_sendmsg \
-                  -Drecvmsg=enet_ps3_recvmsg -Dgetsockname=enet_ps3_getsockname \
-                  -Dgetpeername=enet_ps3_getpeername -Dclose=enet_ps3_socketclose
+                  -Drecvfrom=enet_ps3_recvfrom -Dgetsockname=enet_ps3_getsockname \
+                  -Dgetpeername=enet_ps3_getpeername
+# sendmsg/recvmsg/close are redirected to src/tools.cpp instead of the overlay
+# (W5-A): the overlay's wrappers hand lv2 the *tagged* PSL1GHT socket handle
+# (1073741850 = 0x4000001a, not 26) and a struct msghdr with 64-bit pointers
+# where lv2 wants its own 32-bit struct net_msghdr, which is a hard VM fault on
+# the first packet (docs/server-port.md §9).  The replacements strip the tag,
+# convert the header and set sin_len.  The overlay should get the same fix from
+# its owner; then these two lines can go.
 # HAS_SOCKLEN_T: PSL1GHT already typedefs socklen_t (u32)
 # SOMAXCONN: not in <net/socket.h>; only used by enet_socket_listen, which a
 #   datagram host never calls, but the constant has to exist
-ENET_DEFINES := -DHAS_SOCKLEN_T -DSOMAXCONN=128 $(ENET_REDIRECTS)
+#
+# FD_SET/FD_ISSET/select are redirected for the same reason as sendmsg/recvmsg
+# (W5-A): enet_socket_wait() (vendor/AC/source/enet/unix.c) builds its fd_set
+# with newlib's macros, which index by the *tagged* handle - bit (0x4000001a/64
+# = 0x1000000 words) into the set, i.e. 128 MB past the stack buffer, and hand
+# select() nfds = socket + 1 = 0x4000001b.  AC's own sources get the shim from
+# src/tools.h; ENet is C and does not see it, so the same three macros are
+# defined here and acps3_enet_select() masks nfds back to 27.
+ENET_DEFINES := -DHAS_SOCKLEN_T -DSOMAXCONN=128 $(ENET_REDIRECTS) \
+                -Dsendmsg=acps3_sendmsg -Drecvmsg=acps3_recvmsg -Dclose=acps3_socketclose \
+                -Dsocket=acps3_enet_socket -Dselect=acps3_enet_select
 
 # ---------------------------------------------------------------------------
 # libraries
@@ -181,15 +211,30 @@ $(PS3_ELF): $(PS3_ALL_OBJS)
 	@$(PS3_PPU_NM) -u $@ | sed 's/^/  undefined: /' || true
 
 # --- engine objects --------------------------------------------------------
+# -MMD -MP: header dependencies.  Without them an edit to a header (e.g. the
+# fd_set shim in src/tools.h) left every object compiled against the old one in
+# place, which looks exactly like "my fix has no effect" under the emulator -
+# learned the hard way in W5-A.
 $(filter-out $(PS3_OBJ_DIR)/server.o,$(PS3_OBJS)): $(PS3_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp
 	@mkdir -p $(PS3_OBJ_DIR)
-	$(CXX) $(PS3_CXXFLAGS) $(PS3_DEFINES) $(PS3_INCLUDES) -c -o $@ $<
+	$(CXX) $(PS3_CXXFLAGS) $(PS3_DEFINES) $(PS3_INCLUDES) -MMD -MP -c -o $@ $<
 
 # server.cpp owns the dedicated server's main(); rename it so ps3platform.cpp
 # can run the platform init before it (see the file header).
 $(PS3_OBJ_DIR)/server.o: $(SRC_DIR)/server.cpp
 	@mkdir -p $(PS3_OBJ_DIR)
-	$(CXX) $(PS3_CXXFLAGS) $(PS3_DEFINES) -Dmain=acps3_server_main $(PS3_INCLUDES) -c -o $@ $<
+	$(CXX) $(PS3_CXXFLAGS) $(PS3_DEFINES) -Dmain=acps3_server_main $(PS3_INCLUDES) -MMD -MP -c -o $@ $<
+
+-include $(PS3_OBJS:.o=.d)
+
+# Every object also depends on this makefile: PS3_DEFINES / ENET_DEFINES change
+# the generated code (the -Dsendmsg / -DFD_SET / -Dselect redirects), and make
+# cannot see that from the .c/.cpp timestamp alone.  W5-A spent one whole boot
+# cycle on a stale enet_unix.o after adding -Dselect=acps3_enet_select.
+# (not $(lastword $(MAKEFILE_LIST)): by the time this line is read the
+# -include'd .d files are already in MAKEFILE_LIST, so lastword is a .d file)
+PS3_MAKEFILE := $(word 1,$(MAKEFILE_LIST))
+$(PS3_ALL_OBJS) $(PS3_ENET_OBJS) $(PS3_ENET_BACKEND_OBJ): $(PS3_MAKEFILE)
 
 # --- ENet: objects, then the LV2 backend, then libenet.a -------------------
 $(PS3_ENET_OBJS): $(PS3_OBJ_DIR)/enet_%.o: $(ENET_DIR)/%.c

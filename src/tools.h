@@ -1084,6 +1084,16 @@ extern int stringsortignorecaserev(const char **a, const char **b);
 extern void stackdumper(unsigned int type, EXCEPTION_POINTERS *ep);
 #endif
 
+// Bring-up diagnostics for the PS3 server (docs/server-port.md §8).  Both write
+// one line to the LV2 TTY with write(1,...) and touch no stdio at all, so they
+// stay visible (and harmless) while the guest is stuck in a libpthread/newlib
+// lock - which is what they were added to find.  Off unless the PS3 build
+// defines ACPS3_THREAD_DEBUG (build/Makefile.ps3, PS3_BRINGUP_DEBUG=1).
+#ifdef ACPS3_THREAD_DEBUG
+extern void acps3_debugput(const char *what);               // "text\n"
+extern void acps3_debugputval(const char *what, long val);  // "text 42\n"
+#endif
+
 struct sl_semaphore
 {
     void *data;
@@ -1119,5 +1129,46 @@ inline void fnv1a_add(uint32_t &hash, uchar byte)
     hash ^= byte;
     hash *= 16777619;
 }
+
+#ifdef PS3
+// ---------------------------------------------------------------------------
+// fd_set for LV2 sockets (docs/server-port.md §9)
+// ---------------------------------------------------------------------------
+// PSL1GHT tags every socket handle with `SOCKET_FD_MASK` (0x40000000): socket()
+// returns 0x40000018, not 24.  Its fd_set (net/select.h, `_net_fd_set`) is a
+// bitmap of 32-bit words, which is what lv2's sys_net_select expects - but
+// newlib's FD_SET()/FD_ISSET() are written for __fd_mask == long (64-bit on the
+// PPU), so they
+//   * index the set by the *tagged* handle (0x40000018 / 64 = 0x1000000 words in),
+//   * and on a big-endian PPU put the bit in the high half of the word, i.e. in
+//     a different 32-bit word than the one select() reads.
+// AC's serverms() does exactly `ENET_SOCKETSET_ADD(sockset, pongsock)`, which is
+// why the PS3 server died with `VM: Access violation writing location
+// 0x1809eea8` (= &sockset + 128 MB) the moment the main loop started.  These
+// three macros are the whole fix: mask the handle, use 32-bit words, and never
+// index outside the set.  FD_ZERO() needs no fix (it just clears the buffer).
+#if !defined(ACPS3_NO_FDSET_SHIM)
+    #include <sys/select.h>
+    #include <net/socket.h>
+
+    // C linkage: build/Makefile.ps3 also compiles the vendored ENet C sources
+    // with -DFD_SET=acps3_fdset_set -Dselect=acps3_enet_select, and a C caller
+    // needs the unmangled names (see §10 of docs/server-port.md).
+    extern "C" {
+    extern void acps3_fdset_set(int fd, void *set);
+    extern void acps3_fdset_clear(int fd, void *set);
+    extern int acps3_fdset_isset(int fd, void *set);
+    extern int acps3_enet_select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout);
+    extern int acps3_enet_socket(int domain, int type, int protocol);
+    }
+
+    #undef FD_SET
+    #define FD_SET(fd, set) acps3_fdset_set((fd), (set))
+    #undef FD_ISSET
+    #define FD_ISSET(fd, set) acps3_fdset_isset((fd), (set))
+    #undef FD_CLEAR
+    #define FD_CLEAR(fd, set) acps3_fdset_clear((fd), (set))
+#endif
+#endif
 
 #endif

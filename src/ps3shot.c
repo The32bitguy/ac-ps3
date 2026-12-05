@@ -490,3 +490,201 @@ int ps3shot_capture_numbered(const char *dir, unsigned index)
 
     return ps3shot_capture(path);
 }
+
+/* ------------------------------------------------------------------------- */
+/* automatic trigger (wave 5)                                                */
+/* ------------------------------------------------------------------------- */
+/*
+ * What the client does every frame (src/main.cpp, right after
+ * ps3video_present()):
+ *
+ *     ps3shot_tick(getclientmap()[0] != 0);      // 1 = a map is loaded
+ *
+ * The first call reads the configuration, every later call just counts frames.
+ * Configuration, in the order that wins (docs/renderer-integration.md §10.6):
+ *
+ *     ACPS3_SHOT_FRAMES / ACPS3_SHOT_DIR   environment (hardware, RPCS3_DIRECT=1)
+ *     <AC root>/ps3shot.cfg                written by scripts/rpcs3-shot.sh,
+ *                                          the only trigger that survives the
+ *                                          .lnk/explorer launch, which gives
+ *                                          the emulator explorer's environment
+ *
+ * cfg format, every key optional, '#' starts a comment:
+ *
+ *     frames 3                how many frames to dump in total (0 = off)
+ *     every  1                ...one in every N presented frames
+ *     dir    screenshots      engine-relative output directory
+ *
+ * Nothing is dumped before a map has loaded: the frames before that are the
+ * loading screen, and there is no point spending 2.8 MB of PNG on them.
+ */
+
+#if PS3SHOT_CONSOLE
+
+#define PS3SHOT_CFG_NAME   "ps3shot.cfg"
+#define PS3SHOT_CFG_FRAMES "ACPS3_SHOT_FRAMES"
+#define PS3SHOT_CFG_DIR    "ACPS3_SHOT_DIR"
+#define PS3SHOT_CFG_LINE   160
+
+typedef struct
+{
+    int  loaded;      /* configuration read (once) */
+    int  frames;      /* dumps wanted after a map is up, 0 = off */
+    int  every;       /* one dump per N presented frames */
+    int  warm;        /* dumps to take before a map is up (diagnostics) */
+    int  warmdone;    /* ...already taken */
+    int  armed;       /* a map loaded: the dump window is open */
+    int  captured;    /* dumps that reached the disk */
+    int  failed;      /* dumps that errored out */
+    unsigned frame;   /* frames seen since arming */
+    unsigned seen;    /* frames presented since the first tick */
+    unsigned index;   /* ps3shot_<index>.png */
+    char dir[PS3SHOT_MAXPATH];
+} ps3shot_trigger;
+
+static ps3shot_trigger ps3shot_trig = { 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, PS3SHOT_DEFAULT_DIR };
+
+/* Strip the line terminator and trailing blanks, in place. */
+static void ps3shot_trim(char *s)
+{
+    size_t n = strlen(s);
+
+    while (n > 0)
+    {
+        char c = s[n - 1];
+        if (c != '\r' && c != '\n' && c != ' ' && c != '\t') break;
+        s[--n] = '\0';
+    }
+}
+
+/* One "key value" line from ps3shot.cfg.  Unknown keys are ignored on purpose:
+ * a future key must not stop an older client from dumping. */
+static void ps3shot_cfg_line(char *line)
+{
+    char *p = line, *key, *val;
+
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == '#') return;
+
+    key = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '=' && *p != '\r' && *p != '\n') p++;
+
+    val = p;
+    if (*val) *val++ = '\0';          /* terminate the key */
+    while (*val == ' ' || *val == '\t' || *val == '=') val++;
+    ps3shot_trim(val);
+
+    if (!strcmp(key, "frames"))      ps3shot_trig.frames = atoi(val);
+    else if (!strcmp(key, "every"))  ps3shot_trig.every  = atoi(val);
+    else if (!strcmp(key, "warm"))   ps3shot_trig.warm   = atoi(val);
+    else if (!strcmp(key, "dir"))    { if (*val) snprintf(ps3shot_trig.dir, sizeof(ps3shot_trig.dir), "%s", val); }
+
+    if (ps3shot_trig.every < 1) ps3shot_trig.every = 1;
+    if (ps3shot_trig.frames < 0) ps3shot_trig.frames = 0;
+    if (ps3shot_trig.warm < 0) ps3shot_trig.warm = 0;
+}
+
+/* Read the configuration once.  The env vars win over the file, so a harness
+ * that really does pass its environment through can override what it wrote. */
+static void ps3shot_load_cfg(void)
+{
+    char resolved[PS3SHOT_MAXPATH];
+    char line[PS3SHOT_CFG_LINE];
+    const char *env;
+    FILE *fp;
+    int lines = 0;
+
+    ps3shot_trig.loaded = 1;
+
+    acps3_resolve_path(PS3SHOT_CFG_NAME, resolved, (int)sizeof(resolved));
+    fp = fopen(resolved, "rb");
+    if (fp)
+    {
+        while (lines++ < 64 && fgets(line, (int)sizeof(line), fp))
+            ps3shot_cfg_line(line);
+        fclose(fp);
+        printf("[ps3shot] read %s: frames %d, every %d, warm %d, dir %s\n",
+               resolved, ps3shot_trig.frames, ps3shot_trig.every,
+               ps3shot_trig.warm, ps3shot_trig.dir);
+    }
+
+    env = getenv(PS3SHOT_CFG_FRAMES);
+    if (env && *env)
+    {
+        ps3shot_trig.frames = atoi(env);
+        if (ps3shot_trig.frames < 0) ps3shot_trig.frames = 0;
+        printf("[ps3shot] %s=%s -> frames %d\n",
+               PS3SHOT_CFG_FRAMES, env, ps3shot_trig.frames);
+    }
+
+    env = getenv(PS3SHOT_CFG_DIR);
+    if (env && *env)
+    {
+        snprintf(ps3shot_trig.dir, sizeof(ps3shot_trig.dir), "%s", env);
+        printf("[ps3shot] %s=%s\n", PS3SHOT_CFG_DIR, ps3shot_trig.dir);
+    }
+
+    if (!ps3shot_trig.frames)
+        printf("[ps3shot] frame dump off (no frames requested)\n");
+}
+
+void ps3shot_tick(int mapready)
+{
+    int err;
+
+    if (!ps3shot_trig.loaded) ps3shot_load_cfg();
+    if (ps3shot_trig.frames <= 0 && ps3shot_trig.warm <= 0) return;
+
+    /* Heartbeat: how many frames the client has presented, and whether a map is
+     * up.  Twenty lines a minute instead of one per frame, and it is what tells
+     * "the emulator froze on frame 7" from "the client never drew at all". */
+    if (++ps3shot_trig.seen % 120 == 1)
+        printf("[ps3shot] %u frame(s) presented, map %s\n",
+               ps3shot_trig.seen, mapready ? "loaded" : "not loaded");
+
+    /* `warm N` (diagnostics): dump the first N frames even before a map is up,
+     * so the present/dump pipeline can be proved on a client that cannot get a
+     * map onto the screen.  Off by default. */
+    if (!mapready)
+    {
+        if (ps3shot_trig.warmdone >= ps3shot_trig.warm) return;
+        ps3shot_trig.warmdone++;
+        err = ps3shot_capture_numbered(ps3shot_trig.dir, ++ps3shot_trig.index);
+        if (err == PS3SHOT_OK) ps3shot_trig.captured++;
+        else                   ps3shot_trig.failed++;
+        if (err != PS3SHOT_OK)
+            printf("[ps3shot] warm dump %d: %s\n", ps3shot_trig.warmdone,
+                   ps3shot_strerror(err));
+        return;
+    }
+
+    if (ps3shot_trig.frames <= 0) return;
+    if (ps3shot_trig.captured + ps3shot_trig.failed >= ps3shot_trig.frames) return;
+
+    if (!ps3shot_trig.armed)
+    {
+        ps3shot_trig.armed = 1;
+        printf("[ps3shot] armed: %d frame(s), every %d, dir %s\n",
+               ps3shot_trig.frames, ps3shot_trig.every, ps3shot_trig.dir);
+    }
+
+    ps3shot_trig.frame++;
+    if ((ps3shot_trig.frame % (unsigned)ps3shot_trig.every) != 0) return;
+
+    err = ps3shot_capture_numbered(ps3shot_trig.dir, ++ps3shot_trig.index);
+    if (err == PS3SHOT_OK) ps3shot_trig.captured++;
+    else                   ps3shot_trig.failed++;
+
+    if (ps3shot_trig.captured + ps3shot_trig.failed >= ps3shot_trig.frames)
+        printf("[ps3shot] done: %d written, %d failed (frames seen: %u)\n",
+               ps3shot_trig.captured, ps3shot_trig.failed, ps3shot_trig.frame);
+}
+
+#else /* host-null: nothing to trigger, nothing to read */
+
+void ps3shot_tick(int mapready)
+{
+    (void)mapready;
+}
+
+#endif /* PS3SHOT_CONSOLE */

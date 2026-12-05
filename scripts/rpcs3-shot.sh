@@ -187,6 +187,8 @@ if [ -n "$cfg" ] && [ "$collect_only" = 0 ]; then
     printf 'frames %s\n' "$frames"
     printf 'every 1\n'
     printf 'dir screenshots\n'
+    # ACPS3_SHOT_EXTRA: extra ps3shot.cfg lines (diagnostics, e.g. "warm 2").
+    [ -n "${ACPS3_SHOT_EXTRA:-}" ] && printf '%s\n' "$ACPS3_SHOT_EXTRA"
   } > "$cfg"
   echo "  wrote $cfg"
 fi
@@ -201,6 +203,12 @@ marker="$outdir/.run-start"
 if [ "$collect_only" = 0 ]; then
   # ACPS3_SHOT_FRAMES/ACPS3_SHOT_DIR only reach the guest when the launch really
   # inherits our environment; the cfg file written above is the reliable trigger.
+  #
+  # MSYS_NO_PATHCONV: Git Bash rewrites any argument that looks like a POSIX path
+  # before it reaches a native Windows program, so "/dev_hdd0/game/ACPS30001"
+  # became "C:/Program Files/Git/dev_hdd0/game/ACPS30001" inside
+  # scripts/rpcs3-run.ps1 and the launcher refused the target (W5-B, first run).
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
   ACPS3_SHOT_FRAMES="$frames" \
   ACPS3_SHOT_DIR="screenshots" \
     "$here/rpcs3-run.sh" "$target" "$timeout_sec" "$outdir/run"

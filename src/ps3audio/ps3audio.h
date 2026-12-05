@@ -46,6 +46,13 @@ extern "C" {
 #define PS3AUDIO_MAX_BUFFERS     1024
 #define PS3AUDIO_QUEUE_MAX       32
 
+/* Console-build instrumentation: every Nth mixer pump (alcProcessContext, i.e.
+   one per rendered frame) ps3audio.c prints how many sources are playing, how
+   many frames it mixed and how deep the ring is.  60 frames = ~1 s at 60 fps,
+   so TTY.log proves the mixer is alive without burying the boot trace.  The
+   host build does not print it at all (no PS3AUDIO_HOST_NULL). */
+#define PS3AUDIO_PUMP_LOG_EVERY  60
+
 /* ---- device / ring (ps3audio_device.c) ---- */
 
 int   ps3audio_dev_open(void);    /* cellAudio port + feeder; 1 on success */

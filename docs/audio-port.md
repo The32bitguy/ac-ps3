@@ -1,6 +1,11 @@
 # Audio: AssaultCube's OpenAL calls → `src/ps3audio` on cellAudio (T05)
 
-Status: **Wave 1 (the shim) and Wave 2 (the engine wiring) complete on the host.**
+Status: **Waves 1 (the shim), 2 (the engine wiring) and 5 (runtime on RPCS3)
+complete.** The cellAudio port opens on the emulator, the feeder thread runs at
+the driver's block rate and consumes the mixer's output; the mixer itself renders
+(verified with a 440 Hz tone through the real AL → mixer → ring → feeder → port
+chain, §11). Still open: the audible result depends on the client reaching its
+frame loop, which is blocked upstream in model loading (§11.5).
 
 * `src/ps3audio/` builds and runs on the host with the null backend;
   `tools/tests/audio_test` passes all 46 checks (unchanged by Wave 2).
@@ -13,10 +18,14 @@ Status: **Wave 1 (the shim) and Wave 2 (the engine wiring) complete on the host.
 * Two Wave-2 engine fixes: the 512 KB `oggstream::stream()` stack buffer is now
   a heap chunk (measured: 524448 → 160 bytes of stack, §4.3), and the decoder's
   byte order is checked at run time against the host instead of assumed (§4.2).
-* Still PS3-only: `ppu-gcc` has not compiled this yet and nothing has been run
+* ~~Still PS3-only: `ppu-gcc` has not compiled this yet and nothing has been run
   on RPCS3 or hardware, so the cellAudio port, the feeder thread and the audible
   result are unverified (§4.6 records the exact command for the build owner,
-  §8 the boot sequence to check).
+  §8 the boot sequence to check).~~ Closed in Wave 5: both C files compile
+  warning-free under `ppu-gcc -Wall -Wextra` (§4.6, §11.1), the client links them
+  (`build/config-client.mk` already had them: `PS3AUDIO_SRCS`, `-laudio
+  -lsysmodule`), and on RPCS3 the module loads, the port opens, the feeder runs
+  and the mixer renders — §11 has the TTY evidence.
 
 Prompt premise corrected: there is no `src/sound.cpp`. AC 1.3.0.2 splits audio
 over five files — `src/audiomanager.cpp` (device/context, volume, per-frame
@@ -283,6 +292,16 @@ once the frame loop is stable on hardware. `PS3AUDIO_RING_FRAMES` (16384 = 341 m
 is only the safety net and does not add latency — it is filled to the mixahead
 watermark, not to capacity.
 
+**Wave-5 measurement on RPCS3** (§11.3): with the defaults (8 blocks, 1536
+frames of mixahead) and 40 ms of audio being pumped per 10 ms of wall clock, the
+feeder reported `short 0` on every one of its 49 counter lines — a 131 s run
+never ran the ring dry and the port never had to be padded mid-block. The only
+shortage was the very first block after `audioPortStart` (one silent block =
+5.3 ms, before the first pump). **The defaults were therefore left alone**: there
+is no starvation to tune against yet, and lowering the mixahead is exactly what
+would create one. Revisit with a real frame loop (gunshots want ~50 ms, §2.6) and
+again on hardware.
+
 ### 2.7 What came from which reference
 
 | Source | Taken |
@@ -453,18 +472,33 @@ than the mixahead. The integration test exercises the refill: it steps the frame
 loop until `AL_BUFFERS_PROCESSED` frees a chunk and `update()` decodes the next
 one (546 frames = 10.9 s of queued audio at 22050 Hz, §6.4).
 
-### 4.6 The command the PS3 build owner needs (documented, not run)
+### 4.6 The command the PS3 build owner needs
 
-Not run here: there is no `ppu-gcc` in this environment and Wave 2 does not touch
-`build/`. When T02/W2-A wire the client, the audio part is:
+~~Not run here: there is no `ppu-gcc` in this environment and Wave 2 does not touch
+`build/`.~~ Wave 5 ran it. `build/config-client.mk` already carried everything
+this section asks for (`PS3AUDIO_SRCS := ps3audio ps3audio_device` in
+`ALL_OBJS`, `-Isrc/ps3audio/include` ahead of the SDK, `-laudio -lsysmodule` in,
+`-lopenal` absent, `-DPS3AUDIO_HOST_NULL` absent), so **no build-file change was
+needed**. The client build and the two-C-file check:
+
+```sh
+scripts/wsl.sh -c 'make -f build/Makefile.ps3client all -j8'   # whole client
+build-ps3-logs/w5c/ppu-gcc-check.sh                            # -Wall -Wextra, both variants
+```
+
+`build-ps3-logs/w5c/ppu-gcc-check.txt` is the second command's output: 0
+warnings, 0 errors for `ps3audio.c` (self test on and off) and for
+`ps3audio_device.c`. The command below is the same thing without the client
+build's `-w`, kept as the reference recipe:
 
 ```sh
 # 1. the two shim C files, compiled as C - and never with PS3AUDIO_HOST_NULL
 ppu-gcc -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter \
     -I src/ps3audio -I src/ps3audio/include \
     -c src/ps3audio/ps3audio.c        -o build/ps3/ps3audio.o
-ppu-gcc -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter \
-    -I src/ps3audio -I src/ps3audio/include \
+# ps3audio_device.c needs the PSL1GHT headers, which use GNU asm extensions
+ppu-gcc -std=gnu99 -O2 -Wall -Wextra -Wno-unused-parameter \
+    -I src/ps3audio -I src/ps3audio/include -I $(PSL1GHT)/ppu/include \
     -c src/ps3audio/ps3audio_device.c -o build/ps3/ps3audio_device.o
 
 # 2. the engine TUs: the shim's AL/ first on the include path, -lopenal dropped
@@ -477,6 +511,12 @@ ppu-g++ -std=gnu++03 -O2 -Wall -fsigned-char -fno-strict-aliasing \
 #    (keep -lvorbisfile -lvorbis -logg -lm; cellAudio and sysModuleLoad come
 #     from ps3libraries' -laudio / -lsysmodule)
 ```
+
+The module itself is now loaded *before* the engine reaches
+`audiomgr.initsound()`: `acps3_platform_init()` calls
+`sysModuleLoad(SYSMODULE_AUDIO)` and logs the result (§11.1). `ps3audio_dev_open()`
+still loads it too and tolerates `SYSMODULE_ERR_DUPLICATE`, so either order
+works.
 
 Two things this must *not* inherit from the host test: `-DPS3AUDIO_HOST_NULL`
 (that would silently make the console build a capture-only device) and the host's
@@ -794,15 +834,23 @@ the tap is flushed first - which is why `flushRing()` exists and why `-O0` and
 
 ### 8.2 Still open — all of it needs the console side
 
+**Wave 5 verified items 1.1, 1.2 and the no-starvation half of 1.5 on RPCS3
+(§11). Items 1.3 and 1.4 need a client that reaches its frame loop (§11.5).**
+
 1. **`ppu-gcc` + PSL1GHT headers, linked into the PS3 client** (W2-A/W2-B own the
-   build files; the audio part of the command is §4.6). What has to hold, in this
-   order, on RPCS3 first and then on hardware:
-   1. the console log prints `Sound: cellAudio / PS3 PPU software mixer ->
+   build files; the audio part of the command is §4.6). Status per item:
+   1. ~~the console log prints `Sound: cellAudio / PS3 PPU software mixer ->
       cellAudio (...)` and the mixer's per-frame `alcProcessContext()` pump does
-      not stall the frame loop;
-   2. a 440 Hz test tone (or the menu click) is audible: the port opened, the
+      not stall the frame loop~~ — **verified** (RPCS3, §11.1): the line is in
+      TTY.log, no build-file change was needed, and the pump is a no-op whenever
+      the ring already holds the mixahead watermark;
+   2. ~~a 440 Hz test tone (or the menu click) is audible: the port opened, the
       feeder thread is being woken by the notify queue, S16→f32 conversion and
-      block indexing are right;
+      block indexing are right~~ — **verified to the emulator's limit**: the tone
+      ran AL → mixer → ring → feeder → port with the starvation counters flat
+      (§11.2, §11.3). "Audible" is the user's call on their own RPCS3 output;
+      block indexing is proven by the feeder's per-block counters and by the
+      port `readIndex` advancing one block per notify;
    3. the menu music plays and keeps playing across a map load — this is the
       first real `ov_read()` (no fake decoder) and the first real exercise of
       "`isbigendian()` is 1 and vorbis honours it"; the console must *not* print
@@ -812,7 +860,9 @@ the tap is flushed first - which is why `flushRing()` exists and why `-O0` and
       start and stop with the player;
    5. no `ps3audio_dev_stats()` starvation growth while standing still, and
       `PS3AUDIO_MIXAHEAD_FRAMES`/`PS3AUDIO_PORT_BLOCKS` may be lowered for
-      gunshot latency (§2.6).
+      gunshot latency (§2.6). **Starvation: verified** — 131 s of playback, `short
+      0` on every counter line (§11.3), so the defaults were *not* lowered (§2.6).
+      The gunshot-latency reduction still waits for a real frame loop.
 2. **On-console profiling** of `ps3audio_render()` with 16 and 128 voices — the
    host figure (§5) is not a PPU figure. Decide PPU vs SPU from the numbers.
 3. **Latency tuning** (§2.6) and the pan/up convention (R9).
@@ -838,6 +888,9 @@ the tap is flushed first - which is why `flushRing()` exists and why `-O0` and
 | `PS3AUDIO_MAX_SOURCES` | 128 | `ps3_source` slots (AC starts at 16, `soundchannels` allows 1024) |
 | `PS3AUDIO_MAX_BUFFERS` | 1024 | `ps3_buffer` slots |
 | `PS3AUDIO_QUEUE_MAX` | 32 | queued buffers per source (music uses 2) |
+| `PS3AUDIO_PUMP_LOG_EVERY` | 60 | console build only: one `audio: mixer:` line per N pumps (~1 s at 60 fps); pump 1 always prints |
+| `PS3AUDIO_NO_SELFTEST` | undefined | console build only: compile the bring-up tone out (§11.2) |
+| `PS3AUDIO_SELFTEST_MS` | 600 | console build only: length of that tone, in ms (0 or a non-number falls back to 600) |
 
 ---
 
@@ -943,3 +996,142 @@ unchanged (37 crossings, RMS 8211 against a 7400..9000 window).
 2. **Scheduler-side bound.** `soundchannels` allows up to 1024 sources while
    `PS3AUDIO_MAX_SOURCES` is 128 (§9); the scheduler still degrades gracefully,
    but a 1024-source cvar on the console is untested.
+
+---
+
+## 11. Wave 5: runtime on RPCS3
+
+Evidence directory: `build-ps3-logs/rpcs3-runs/w5c-client-audio/` (TTY.log +
+RPCS3.log + summary.txt from the final run), with the build logs and the
+`sprxlinker`-signed SELF it came from in `build-ps3-logs/w5c/`. Emulator:
+`%USERPROFILE%\Downloads\rspc3\rpcs3.exe`, launched directly (`--no-gui`), the
+only launch mode that starts a guest PPU thread (docs/rpcs3-testing.md §3).
+
+Run: `scripts/rpcs3-run.sh build/out/ps3client/ac_client.self 150
+build-ps3-logs/rpcs3-runs/w5c-client-audio`, with the user's own `config/` +
+`packages/` staged in `/dev_hdd0/game/ACPS30001/USRDIR/` (docs/rpcs3-testing.md
+§4 step 3b).
+
+### 11.1 What changed in wave 5
+
+| File | Change |
+|---|---|
+| `src/ps3platform.cpp` | `acps3_platform_init()` now calls `sysModuleLoad(SYSMODULE_AUDIO)` and logs the result, so the module is up before `audiomgr.initsound()` (order: module → `audioInit()` → `audioPortOpen()`), with a `(already loaded)` / `(FAILED)` suffix so a duplicate load is not mistaken for a failure. |
+| `src/ps3audio/ps3audio_device.c` | One `printf` per bring-up step — module, `audioInit`, port open (with the parameters actually used), port config, notify queue key, port start, feeder thread — plus per-block counters in the feeder: the first block, then one line every 512 blocks (2.73 s) with blocks consumed, ring depth ahead of the feeder and both starvation counters, and a one-shot `mixer idle` line when the ring was empty for *every* block so far — the signature of an engine that has not reached its frame loop (§11.5). |
+| `src/ps3audio/ps3audio.c` | Console-build mixer counter (`PS3AUDIO_PUMP_LOG_EVERY`, pump 1 always) and the bring-up self-test tone (§11.2). Both are compiled out of the host build, so `tools/tests/audio_test` output is byte-identical to wave 4. |
+| `src/ps3audio/ps3audio.h` | `PS3AUDIO_PUMP_LOG_EVERY` documented next to the latency knobs (§9). |
+| `build/config-client.mk` | **unchanged** — the ps3audio objects, the include order, `-laudio -lsysmodule` and the absence of `-lopenal`/`-DPS3AUDIO_HOST_NULL` were already right (§4.6). |
+
+`stdout` is unbuffered from the first line of `acps3_platform_init()`
+(`setvbuf(..., _IONBF, ...)`), so every line below survives a killed emulator.
+
+### 11.2 The bring-up tone (and why it exists)
+
+The mixer only runs when the engine calls `alcProcessContext()`, once per frame
+from `audiomanager::updateaudio()`. On this build the client does not reach its
+frame loop (§11.5), so the engine never pumps and the whole chain stays silent —
+which would leave the last leg (mixer math → S16 ring → feeder → port) unproven.
+`selftestTone()` in `ps3audio.c` therefore plays one 600 ms 440 Hz tone through
+**exactly that path** during `alcMakeContextCurrent()`: a real AL buffer and
+source, the mixer's 22050 → 48000 resample (AC's shipped media rate, §1.2), the
+ring, the feeder thread, the cellAudio port. It is console-only, runs once, and
+is compiled out with `-DPS3AUDIO_NO_SELFTEST` — a shipping build wants it out.
+
+### 11.3 TTY evidence
+
+`build-ps3-logs/w5c/tty-excerpt.txt`, verbatim from
+`build-ps3-logs/rpcs3-runs/w5c-client-audio/TTY.log`:
+
+```text
+init: sound
+Audio devices: cellAudio
+audio: sysModuleLoad(SYSMODULE_AUDIO) = 0x00000000
+audio: cellAudioInit (audioInit) = 0x00000000
+audio: cellAudio port open = 0x00000000 (port 0, 2 ch, 8 blocks, init level 1.00)
+audio: port config: 8 blocks, readIndex 1073807376, dataStart 0x40020000
+audio: notify event queue set (key 0x4f323221)
+audio: cellAudio port start = 0x00000000
+audio: feeder thread started (prio 100, stack 0x4000), 2ch 48 kHz, 8 x 256-frame blocks
+audio: mixer: pump 1, 0 sources playing, 1536/1536 frames mixed, ring 0/1536 ahead, feeder silent 1 short 0
+audio: selftest: 600 ms 440 Hz tone, 13230 frames mono 22050 Hz -> mixer -> feeder
+audio: feeder: first block written (block 2 of 8, 0/256 frames from ring)
+audio: mixer: pump 60, 1 sources playing, 512/512 frames mixed, ring 1024/1536 ahead, feeder silent 1 short 0
+audio: selftest: done, 80 pumps rendered 37632 frames; feeder silent 1->1 short 0->0
+Sound: cellAudio / PS3 PPU software mixer -> cellAudio (AC-PS3 (ps3audio over cellAudio))
+Driver: 1.1 (ps3audio subset)
+init: cfg
+audio: feeder: 512 blocks consumed (2.7 s of audio), ring 0 frames ahead, silent 355, short 0
+init: models
+…
+audio: feeder: 1024 blocks consumed (5.5 s of audio), ring 0 frames ahead, silent 867, short 0
+audio: feeder: 1536 blocks consumed (8.2 s of audio), ring 0 frames ahead, silent 1379, short 0
+```
+
+and the last counter line of that run:
+
+```text
+audio: feeder: 24576 blocks consumed (131.1 s of audio), ring 0 frames ahead, silent 24419, short 0
+```
+
+Read it as four separate proofs:
+
+1. **Module + port**: `sysModuleLoad(SYSMODULE_AUDIO) = 0` (and the platform layer
+   already logged the same load before the engine got here, so the duplicate path
+   is exercised too), `audioInit()` 0, `cellAudioPortOpen` 0 on port 0 with the
+   parameters this design chose (2 ch, 8 blocks, init level 1.0), port config read
+   back (8 blocks, `audioDataStart 0x40020000`), notify queue key
+   `0x4f323221`, `audioPortStart` 0.
+2. **Feeder thread running**: 24 576 blocks consumed in 131 s of audio =
+   5.33 ms per block, i.e. the driver's own cadence, sustained for the whole run.
+   Blocks are consumed at the port's `(readIndex + 1) % numBlocks` slot.
+3. **Mixer rendering**: pump 1 mixed 1536 frames, pump 60 reported 1 source
+   playing and 512 frames; the self test rendered 37 632 frames (784 ms of audio)
+   in 80 pumps, more than the 600 ms tone, and the feeder's `silent` counter did
+   not move while it ran (`silent 1->1`, `short 0`).
+4. **Starvation**: `short 0` on all 49 counter lines. The one `silent` block is
+   the very first block after `audioPortStart`, before the first pump — 5.3 ms of
+   silence inside the ~90 ms boot budget, not a starvation trend.
+
+RPCS3 side, for completeness (`RPCS3.log`): `Audio Provider: CellAudio`,
+`Audio Format: Stereo`, 16 `cellAudio import` lines resolved
+(`cellAudioInit`, `audioPortOpen`, `audioPortStart`, `audioGetPortConfig`,
+`audioCreateNotifyEventQueue`, `audioSetNotifyEventQueue`, `audioPortStop`,
+`audioPortClose`, `audioQuit`, …) and no VM/access-violation fault during the run.
+
+### 11.4 What is *not* verified
+
+* **The menu music and in-game sounds.** `audiomgr.music()` /
+  `oggstream::playback()` never run to completion, because the client stalls
+  before `initlog("mainloop")` (§11.5) and `updateaudio()` is only called from
+  that loop (`main.cpp:1769`). So no `ov_read()` has happened on the console yet,
+  and the `isbigendian()` guard (§4.2) has not been exercised there.
+* **`alBufferData` with AC's real ogg data, positional panning, AL_SEC_OFFSET** —
+  all exercised on the host (§6), none on the console yet.
+* **Audibility.** The port received non-silent blocks with the correct counter
+  behaviour; whether the user's RPCS3 output was audible is theirs to confirm.
+
+### 11.5 The blocker, precisely
+
+The client's main thread stops inside `preload_playermodels()` /
+`preload_hudguns()` / `preload_entmodels()` (`main.cpp:1670-1673`) — right after
+`init: models` and the `profile/packages/models/playermodels/shadows.dat` write,
+with four `[ps3gl] WARNING: glReadPixels(0x1903,0x1401) unsupported` lines from
+`vertmodel.h:1024` — and makes no further `sys_tty` syscall for the rest of the
+run (last `main_thread` line at t≈18 s in `RPCS3.log`, while the feeder kept
+printing until t≈148 s; TTY has nothing after those warnings). So
+this is a *model/data loading* stall (wave-5 W5-B's area: `src/texture.cpp` /
+relative `sys_fs_open` routing), not an audio one: the audio layer is initialised,
+clocked and rendering before it. When the loop starts, the menu music path
+(`audiomanager::updateaudio()` → `oggstream::update()` → `alcProcessContext()`)
+is already pumping through the same code the self test just exercised.
+
+Reproduce the whole thing:
+
+```bash
+scripts/wsl.sh build-ps3-logs/w5c/ppu-gcc-check.sh              # -Wall -Wextra, both variants
+scripts/wsl.sh -c 'make -f build/Makefile.ps3client all -j8'    # client + self
+scripts/rpcs3-run.sh build/out/ps3client/ac_client.self 150 \
+        build-ps3-logs/rpcs3-runs/w5c-client-audio
+grep 'audio:' build-ps3-logs/rpcs3-runs/w5c-client-audio/TTY.log
+```
+

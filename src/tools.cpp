@@ -726,6 +726,41 @@ bool glmatrixf::invert(const glmatrixf &m, float mindet)
 
 static int sl_sem_errorcountdummy = 0;
 
+// Bring-up diagnostics for the PS3 server (docs/server-port.md §8).  On RPCS3
+// the guest prints its banner and then stops somewhere in the thread/semaphore
+// wrappers below, so the only way to see *where* is to say so from inside them.
+// The lines are built by hand and written with a raw write() on fd 1 - no
+// printf, no snprintf: a diagnostic must neither take a newlib stdio lock (it
+// would hang with the thing it is meant to report) nor be lost to one.
+// Compiled out unless the PS3 build asks for it (-DACPS3_THREAD_DEBUG).
+#ifdef ACPS3_THREAD_DEBUG
+    #include <unistd.h>
+
+    void acps3_debugput(const char *what)
+    {
+        char buf[192];
+        int n = 0;
+        while(*what && n < (int)sizeof(buf) - 2) buf[n++] = *what++;
+        buf[n++] = '\n';
+        if(write(1, buf, (size_t)n) < 0) {} // TTY only: a lost line must not matter
+    }
+
+    void acps3_debugputval(const char *what, long val)
+    {
+        char buf[192], digits[24];
+        unsigned long u = (unsigned long)val;
+        int n = 0, d = 0;
+
+        while(*what && n < (int)sizeof(buf) - 28) buf[n++] = *what++;
+        buf[n++] = ' ';
+        if(val < 0) { buf[n++] = '-'; u = 0 - u; }
+        do { digits[d++] = (char)('0' + (int)(u % 10)); u /= 10; } while(u);
+        while(d) buf[n++] = digits[--d];
+        buf[n++] = '\n';
+        if(write(1, buf, (size_t)n) < 0) {}
+    }
+#endif
+
 #ifdef AC_USE_SDL_THREADS
 sl_semaphore::sl_semaphore(int init, int *ecnt)
 {
@@ -767,8 +802,15 @@ void sl_semaphore::post()
 sl_semaphore::sl_semaphore(int init, int *ecnt)
 {
     errorcount = ecnt ? ecnt : &sl_sem_errorcountdummy;
+#ifdef ACPS3_THREAD_DEBUG
+    acps3_debugputval("ACPS3-THR: sem_init value", init);
+#endif
     data = (void *) new sem_t;
-    if(data == NULL || sem_init((sem_t *) data, 0, init) != 0) (*errorcount)++;
+    int rc = data == NULL ? -1 : sem_init((sem_t *) data, 0, init);
+#ifdef ACPS3_THREAD_DEBUG
+    acps3_debugputval("ACPS3-THR: sem_init rc", rc);
+#endif
+    if(data == NULL || rc != 0) (*errorcount)++;
 }
 
 sl_semaphore::~sl_semaphore()
@@ -782,7 +824,21 @@ sl_semaphore::~sl_semaphore()
 
 void sl_semaphore::wait()
 {
+#ifdef PS3
+    // PSL1GHT's pthread-emb-ps3 (libpthread.a) has no blocking LV2 wait behind
+    // sem_wait(): it locks the semaphore's mutex, decrements, and if the value
+    // went negative calls pte_cancellable_wait(), which polls
+    // sys_semaphore_trywait() + sys_semaphore_get_value() + sys_ppu_thread_yield()
+    // as fast as the CPU allows (disassembly of sem_wait.o/psl1ght_osal.o, and
+    // ~4 000 000 syscalls/s measured under RPCS3 - docs/server-port.md §8).
+    // Three guest threads doing that is what starved the server's startup here;
+    // polling with a 1 ms sleep keeps the same semantics (AC's semaphores are
+    // only ever used for wakeups and thread hand-offs, never for sub-millisecond
+    // latency) and leaves the PPU to the thread that has work to do.
+    while(sem_trywait((sem_t *) data) != 0) sl_sleep(1);
+#else
     if(sem_wait((sem_t *) data) != 0) (*errorcount)++;
+#endif
 }
 
 int sl_semaphore::trywait()
@@ -882,6 +938,9 @@ struct sl_threadinfo { int (*fn)(void *); void *data; pthread_t handle; int res;
 static void *sl_thread_indir(void *info)
 {
     sl_threadinfo *ti = (sl_threadinfo*) info;
+#ifdef ACPS3_THREAD_DEBUG
+    acps3_debugputval("ACPS3-THR: thread body entered, fn", (long)(size_t)ti->fn);
+#endif
     ti->res = (ti->fn)(ti->data);
     ti->done = 1;
     return &ti->res;
@@ -893,7 +952,13 @@ void *sl_createthread(int (*fn)(void *), void *data, const char *name)
     ti->data = data;
     ti->fn = fn;
     ti->done = 0;
-    pthread_create(&(ti->handle), NULL, sl_thread_indir, ti);
+#ifdef ACPS3_THREAD_DEBUG
+    acps3_debugputval("ACPS3-THR: sl_createthread, calling pthread_create for", (long)(size_t)fn);
+#endif
+    int rc = pthread_create(&(ti->handle), NULL, sl_thread_indir, ti);
+#ifdef ACPS3_THREAD_DEBUG
+    acps3_debugputval("ACPS3-THR: sl_createthread, pthread_create returned", rc);
+#endif
     if(name) pthread_setname_np(ti->handle, name);
     return (void *) ti;
 }
@@ -972,3 +1037,267 @@ void parseupdatelist(hashtable<const char *, int> &ht, char *buf, const char *pr
     }
     while(p);
 }
+
+#ifdef PS3
+// fd_set helpers for the tagged LV2 socket handles (see src/tools.h) - a 32-bit
+// word bitmap, indexed by the handle with PSL1GHT's SOCKET_FD_MASK stripped, so
+// that AC's/ENet's FD_SET/FD_ISSET agree with lv2's sys_net_select.  Bounds are
+// checked: a bad handle must not take the process down.
+enum { ACPS3_FDSET_FDS = 1024 };
+
+void acps3_fdset_set(int fd, void *set)
+{
+    int f = fd & ~SOCKET_FD_MASK;
+    if(f < 0 || f >= ACPS3_FDSET_FDS) return;
+    ((unsigned int *)set)[f / 32] |= 1U << (f % 32);
+}
+
+void acps3_fdset_clear(int fd, void *set)
+{
+    int f = fd & ~SOCKET_FD_MASK;
+    if(f < 0 || f >= ACPS3_FDSET_FDS) return;
+    ((unsigned int *)set)[f / 32] &= ~(1U << (f % 32));
+}
+
+int acps3_fdset_isset(int fd, void *set)
+{
+    int f = fd & ~SOCKET_FD_MASK;
+    if(f < 0 || f >= ACPS3_FDSET_FDS) return 0;
+    return (((unsigned int *)set)[f / 32] >> (f % 32)) & 1U;
+}
+
+// socket() for ENet (build/Makefile.ps3 -Dsocket=acps3_enet_socket).  ENet keeps
+// its own fd_set with newlib's FD_SET()/FD_ISSET() and those macros cannot be
+// redirected (-D loses to the #define in <sys/select.h>), so the handle has to
+// be untagged instead: with a plain 26, `socket >> 6` is word 0 and bit 26, which
+// is exactly what lv2's sys_net_select reads.  psl1ght's own bind/sendto/recvfrom
+// take either form.
+int acps3_enet_socket(int domain, int type, int protocol)
+{
+    int fd = socket(domain, type, protocol);
+    if(fd < 0) return fd;
+    return fd & ~SOCKET_FD_MASK;
+}
+
+// select() for ENet (build/Makefile.ps3 -Dselect=acps3_enet_select).  ENet calls
+// `select (socket + 1, ...)` with the tagged handle, so nfds arrives as
+// 0x4000001b; lv2 only walks fds 0..nfds-1, so the tag has to come off or the
+// call is nonsense.  The sets themselves are already 32-bit-word bitmaps (AC's
+// shim / ENet's FD_SET redirect), which is the layout sys_net_select reads.
+int acps3_enet_select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout)
+{
+#ifdef ACPS3_THREAD_DEBUG
+    static int dbg = 0;
+    if(dbg < 2)
+    {
+        dbg++;
+        acps3_debugputval("ACPS3-SEL: enter nfds", nfds);
+        acps3_debugputval("ACPS3-SEL: readset word0", readfds ? (long)((unsigned int *)readfds)[0] : 0L);
+        acps3_debugputval("ACPS3-SEL: timeout ms", timeout ? (long)(timeout->tv_sec * 1000 + timeout->tv_usec / 1000) : -1L);
+    }
+#endif
+    nfds &= ~SOCKET_FD_MASK;
+    if(nfds < 0) nfds = 0;
+    if(nfds > ACPS3_FDSET_FDS) nfds = ACPS3_FDSET_FDS;
+    // lv2's sys_fd_set covers ACPS3_FDSET_FDS bits (128 bytes) and
+    // sys_net_select writes the whole thing back, while newlib's fd_set in
+    // enet_socket_wait() is only 64 bytes: the write-back ran over the saved
+    // r29/r31 of that frame and enet_host_service then stored through
+    // host == 0 - `VM: Access violation writing location 0x40`.  Bounce through
+    // full-size buffers so nothing outside the caller's set is ever touched.
+    enum { ACPS3_FDSET_WORDS = ACPS3_FDSET_FDS / 32 };
+    unsigned int rbuf[ACPS3_FDSET_WORDS], wbuf[ACPS3_FDSET_WORDS], ebuf[ACPS3_FDSET_WORDS];
+    int i;
+    for(i = 0; i < ACPS3_FDSET_WORDS; i++) rbuf[i] = wbuf[i] = ebuf[i] = 0;
+    for(i = 0; i < 16; i++)   // 64 bytes = newlib fd_set / sizeof(unsigned int)
+    {
+        if(readfds) rbuf[i] = ((unsigned int *)readfds)[i];
+        if(writefds) wbuf[i] = ((unsigned int *)writefds)[i];
+        if(exceptfds) ebuf[i] = ((unsigned int *)exceptfds)[i];
+    }
+    int rc = select(nfds, readfds ? (fd_set *)rbuf : NULL, writefds ? (fd_set *)wbuf : NULL,
+                    exceptfds ? (fd_set *)ebuf : NULL, timeout);
+    if(rc > 0)
+    {
+        for(i = 0; i < 16; i++)
+        {
+            if(readfds) ((unsigned int *)readfds)[i] = rbuf[i];
+            if(writefds) ((unsigned int *)writefds)[i] = wbuf[i];
+            if(exceptfds) ((unsigned int *)exceptfds)[i] = ebuf[i];
+        }
+    }
+#ifdef ACPS3_THREAD_DEBUG
+    if(dbg > 0 && dbg < 3)
+    {
+        acps3_debugputval("ACPS3-SEL: select rc", rc);
+        acps3_debugputval("ACPS3-SEL: readset word0 after", readfds ? (long)((unsigned int *)readfds)[0] : 0L);
+    }
+#endif
+    return rc;
+}
+#endif
+
+#ifdef PS3
+// ---------------------------------------------------------------------------
+// gettimeofday() for ENet's clock (docs/server-port.md §9)
+// ---------------------------------------------------------------------------
+// ENet 1.3.6 measures every timeout with gettimeofday() (enet/unix.c:getTime),
+// and on PSL1GHT that resolves to newlib's generic syscall stub
+// (newlib/libc/syscalls/sysgettod.c -> _gettimeofday_r, which only sets ENOSYS).
+// The `struct timeval` enet_host_service() passes is therefore left untouched
+// and the loop runs on stack garbage - on RPCS3 the first serverms() died with
+// `VM: Access violation reading location 0xd4100130` inside enet_time_get().
+// The platform layer already owns the one time source (acps3_microseconds(),
+// one mftb), so this is just the POSIX shape of it.
+#include <sys/systime.h>
+
+extern "C" int gettimeofday(struct timeval *tv, void *tz)
+{
+    u64 sec = 0, nsec = 0;
+    if(tz) {} // struct timezone is obsolete and AC/ENet always pass NULL
+    // sysGetCurrentTime() is the syscall src/ps3platform.cpp's clock_gettime()
+    // already uses successfully.  acps3_microseconds() would be the obvious
+    // source of time here, but its sysGetTimebaseFrequency() is a PSL1GHT
+    // LV2_INLINE in sys/systime.h that clobbers r1 on this toolchain: the
+    // caller then continues with r1 | 0x40000000 and the next stack store
+    // faults (`VM: Access violation ... 0xd4100130`, exactly r1+176 with
+    // r1 = 0xd4100080 - see docs/server-port.md �9).
+#ifdef ACPS3_THREAD_DEBUG
+    static int dbgtod = 0;
+    if(dbgtod < 2) acps3_debugput("ACPS3-TOD: calling sysGetCurrentTime");
+#endif
+    int gt = sysGetCurrentTime(&sec, &nsec);
+#ifdef ACPS3_THREAD_DEBUG
+    if(dbgtod < 2)
+    {
+        dbgtod++;
+        acps3_debugputval("ACPS3-TOD: rc", gt);
+        acps3_debugputval("ACPS3-TOD: sec", (long)sec);
+    }
+#endif
+    if(gt != 0) return -1;
+    if(tv)
+    {
+        tv->tv_sec = (long)sec;
+        tv->tv_usec = (long)(nsec / 1000ULL);
+    }
+    return 0;
+}
+#endif
+
+#ifdef PS3
+// ---------------------------------------------------------------------------
+// sendmsg()/recvmsg()/close() for LV2 sockets (docs/server-port.md §9)
+// ---------------------------------------------------------------------------
+// PSL1GHT hands out socket handles tagged with SOCKET_FD_MASK (0x4000001a, not
+// 26) and its lv2-level struct net_msghdr carries 32-bit *addresses*
+// (net/net.h), while newlib's struct msghdr carries 64-bit pointers.  Handing
+// either of them to netSendMsg()/netRecvMsg() unchanged is what killed the
+// first serverms() on RPCS3: RPCS3 logged
+//   sys_net_bnet_recvmsg(s=1073741850, ...)          <- 0x4000001a, the tagged fd
+// and then faulted reading a garbage iovec (VM AV at 0xd4100130).  These three
+// bridges are the whole fix: strip the tag, widen nothing (the guest's own
+// iovec array is a guest address below 4 GB, so it fits the u32 fields), set
+// sin_len on outgoing addresses and translate lv2's net_errno.
+//
+// NOTE: scripts/enet-ps3-compat/enet_host_backend.c has the same three calls
+// without the masking/widening; build/Makefile.ps3 points the ENet redirects at
+// these instead (its owner should get the same fix - see §9 of the doc).
+#include <net/net.h>
+
+static void acps3_errno_from_net_errno()
+{
+    switch(net_errno)
+    {
+        case NET_EAGAIN:      errno = EWOULDBLOCK; break; // == EAGAIN
+        case NET_EINPROGRESS: errno = EINPROGRESS; break;
+        case NET_EINTR:       errno = EINTR; break;
+        case NET_EBADF:       errno = EBADF; break;
+        case NET_ENOMEM:      errno = ENOMEM; break;
+        case NET_EMSGSIZE:    errno = EMSGSIZE; break;
+        default:              errno = EIO; break;
+    }
+}
+
+// lv2 fails a destination whose sockaddr_in.sin_len is 0 (docs/server-port.md §4)
+static void acps3_fix_sin_len(const struct sockaddr *sa, socklen_t len)
+{
+    if(sa && len >= (socklen_t)sizeof(struct sockaddr_in) && sa->sa_family == AF_INET)
+        ((struct sockaddr_in *)(void *)sa)->sin_len = (u8)sizeof(struct sockaddr_in);
+}
+
+static void acps3_net_msghdr(struct net_msghdr &out, const struct msghdr *msg)
+{
+    memset(&out, 0, sizeof(out));
+    out.msg_name       = (u32)(size_t)msg->msg_name;
+    out.msg_namlen     = (socklen_t)msg->msg_namelen;
+    out.msg_iov        = (u32)(size_t)msg->msg_iov;
+    out.msg_iovlen     = (s32)msg->msg_iovlen;
+    out.msg_control    = (u32)(size_t)msg->msg_control;
+    out.msg_controllen = (socklen_t)msg->msg_controllen;
+    out.msg_flags      = (s32)msg->msg_flags;
+}
+
+extern "C" ssize_t acps3_sendmsg(int fd, const struct msghdr *msg, int flags)
+{
+    struct net_msghdr nm;
+    struct sockaddr *to = NULL;
+    socklen_t tolen = 0;
+    ssize_t result;
+
+    if(msg == NULL) { errno = EINVAL; return -1; }
+    if(msg->msg_name && msg->msg_namelen)
+    {
+        acps3_fix_sin_len((const struct sockaddr *)msg->msg_name, (socklen_t)msg->msg_namelen);
+        to = (struct sockaddr *)msg->msg_name;
+        tolen = (socklen_t)msg->msg_namelen;
+    }
+    if(msg->msg_iovlen == 1)
+    {   // every ENet packet is one iovec: use the libc API, which handles the
+        // SOCKET_FD_MASK tagging and the lv2 ABI itself
+        result = sendto(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len, flags, to, tolen);
+        if(result < 0) acps3_errno_from_net_errno();
+        return result;
+    }
+    acps3_net_msghdr(nm, msg);
+    result = netSendMsg(fd & ~SOCKET_FD_MASK, &nm, flags);
+    if(result < 0) acps3_errno_from_net_errno();
+    return result;
+}
+
+extern "C" ssize_t acps3_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    struct net_msghdr nm;
+    ssize_t result;
+
+    if(msg == NULL) { errno = EINVAL; return -1; }
+    if(msg->msg_iovlen == 1)
+    {   // see acps3_sendmsg(): one iovec per packet, so recvfrom() is enough and
+        // avoids lv2's net_msghdr/iovec ABI (which has 32-bit *addresses*)
+        socklen_t fromlen = (socklen_t)msg->msg_namelen;
+        result = recvfrom(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len, flags,
+                          (struct sockaddr *)msg->msg_name, msg->msg_name ? &fromlen : NULL);
+        if(result < 0) { acps3_errno_from_net_errno(); return result; }
+        if(msg->msg_name) msg->msg_namelen = fromlen;
+        msg->msg_flags = 0;
+        return result;
+    }
+    memset(&nm, 0, sizeof(nm));
+    acps3_net_msghdr(nm, msg);
+    result = netRecvMsg(fd & ~SOCKET_FD_MASK, &nm, flags);
+    if(result < 0) { acps3_errno_from_net_errno(); return result; }
+    msg->msg_namelen    = (socklen_t)nm.msg_namlen;
+    msg->msg_controllen = (socklen_t)nm.msg_controllen;
+    msg->msg_flags      = (int)nm.msg_flags;
+    return (ssize_t)result;
+}
+
+extern "C" int acps3_socketclose(int fd)
+{
+    int result;
+    if(fd < 0) return 0;
+    result = netClose(fd & ~SOCKET_FD_MASK);
+    if(result < 0) acps3_errno_from_net_errno();
+    return result;
+}
+#endif

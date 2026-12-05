@@ -11,3 +11,5 @@ build/out/
 tools/tests/bin/
 __pycache__/
 *.log
+logs/
+private/

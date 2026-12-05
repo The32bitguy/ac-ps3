@@ -18,6 +18,10 @@
 // the AC events this file already handles.  The module produces nothing unless
 // PS3 is defined, which is why the include sits inside this block.
 #include "ps3input.h"
+// Frame dump (wave 5): ps3shot_tick() below reads ps3shot.cfg / ACPS3_SHOT_*
+// and writes <AC root>/screenshots/ps3shot_<n>.png out of the RSX colour
+// buffer.  src/ps3shot.c is C, so the header carries its own extern "C".
+#include "ps3shot.h"
 // Declared by src/console.cpp / src/menus.cpp; the PS3 input policy (below) needs
 // to know whether text entry or a menu currently owns the keyboard and the right
 // stick.  protos.h has no declarations for these two globals.
@@ -1774,6 +1778,12 @@ int main(int argc, char **argv)
             ps3video_frame_begin();
             gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
             ps3video_present();
+            // Frame dump trigger (src/ps3shot.c): after the present, so the
+            // colour buffer it reads is the frame just flipped -- not a
+            // half-drawn one.  It reads ps3shot.cfg once and then does nothing
+            // per frame until a map has loaded and it has written what it was
+            // asked for (docs/renderer-integration.md, frame dump section).
+            ps3shot_tick(getclientmap()[0] != 0);
 #else
             gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
             if(frames>4) SDL_GL_SwapWindow(screen);

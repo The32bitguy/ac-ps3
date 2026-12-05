@@ -814,6 +814,25 @@ bool acps3_platform_init(void)
        finds a working BSD socket layer. */
     acps3_net_init();
 
+#ifdef PS3
+    /*
+    Audio module (wave 5, W5-C).  cellAudio lives in a loadable system module,
+    and nothing else in the tree loads it: ps3audio_dev_open() calls
+    sysModuleLoad(SYSMODULE_AUDIO) itself and tolerates
+    SYSMODULE_ERR_DUPLICATE, but doing it here means the module is up before the
+    engine reaches audiomgr.initsound() (main.cpp, initlog("sound")) and the
+    boot log has one line that proves the module loaded even if the port later
+    fails.  Order is not optional, as with SYSMODULE_NET above: the module must
+    be loaded before audioInit(), and audioInit() before audioPortOpen()
+    (vendor/samples/xash3d-platform-ps3/s_ps3.c, halo-ps3-port/ps3_audio.c).
+    */
+    {
+        s32 ret = sysModuleLoad(SYSMODULE_AUDIO);
+        acps3_log("ACPS3: sysModuleLoad(SYSMODULE_AUDIO) = 0x%08x%s", (unsigned int)ret,
+                  ret == 0 ? "" : (ret == (s32)SYSMODULE_ERR_DUPLICATE ? " (already loaded)" : " (FAILED)"));
+    }
+#endif
+
     atexit(acps3_atexit);
 
     acps3_ready = 1;
