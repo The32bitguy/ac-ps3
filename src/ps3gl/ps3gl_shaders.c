@@ -347,6 +347,34 @@ void ps3gl_shaders_init(void)
               ps3gl.overbright_in_shader ? "scale uniform in ac_fp_overbright"
                                          : "CPU fold (program missing)",
               ps3gl.programs[PS3GL_PROG_INTERP_CONST].fp ? "loaded" : "missing");
+
+    /* One line per representative program saying whether the *constant*
+     * plumbing resolved.  A NULL mvp is a hard failure that looks exactly
+     * like a black screen with a healthy FIFO: ps3gl_apply_shader() skips
+     * the matrix upload, the vertex program multiplies by a zero bank and
+     * every triangle collapses to a point (W6-A2, docs
+     * renderer-integration.md §11.5).  Printing it at init turns a
+     * ten-minute emulator run into one grep. */
+    {
+        static const int probe[] = { PS3GL_PROG_MODULATE2X, PS3GL_PROG_COLORONLY };
+        unsigned k;
+
+        for (k = 0; k < sizeof(probe) / sizeof(probe[0]); k++) {
+            int n = probe[k];
+            ps3gl_log("[ps3gl] program '%s': fp=%s ucode=%s mvp=%s env0=%s "
+                      "scale=%s fog=%s\n",
+                      s_program_names[n],
+                      ps3gl.programs[n].fp ? "yes" : "no",
+                      ps3gl.programs[n].fp_ucode ? "yes" : "no",
+                      ps3gl.programs[n].mvp_const ? "yes" : "no",
+                      ps3gl.programs[n].env0_const ? "yes" : "no",
+                      ps3gl.programs[n].scale_const ? "yes" : "no",
+                      ps3gl.programs[n].fog_color_const ? "yes" : "no");
+        }
+        if (!ps3gl.programs[PS3GL_PROG_MODULATE].mvp_const)
+            ps3gl_log("[ps3gl] WARNING: no 'mvp' constant in the vertex program: "
+                      "nothing will be transformed and the screen stays black\n");
+    }
 }
 
 void ps3gl_shaders_shutdown(void)
@@ -378,6 +406,9 @@ const char *ps3gl_shader_key_name(int prog)
     return s_program_names[prog];
 }
 
+/* Sticky count of unregistered texenv signatures already reported. */
+static int texenv_note_count = 0;
+
 int ps3gl_shader_key(void)
 {
     uint64_t sig0 = 0, sig1 = 0;
@@ -400,15 +431,22 @@ int ps3gl_shader_key(void)
             return e->prog;
     }
 
-    /* Unregistered: keep drawing, report it once. The signature is printed so a
-     * Wave-2 shader can be authored for exactly this combination. */
-    if (!ps3gl.stats.texenv_unknown)
+    /* Unregistered: keep drawing, report it once per distinct signature.  The
+     * signature is printed so a shader can be authored for exactly this
+     * combination.  The counter has to be sticky: ps3gl.stats is reset every
+     * frame, so printing on `texenv_unknown == 0` wrote one line per batch --
+     * 788 MB of TTY.log in ten minutes on RPCS3, which starved the emulator
+     * (W6-A2 run 1, build-ps3-logs/w6a2/). */
+    if (ps3gl.stats.texenv_unknown == 0 && texenv_note_count < 8) {
+        texenv_note_count++;
         ps3gl_log("[ps3gl] NOTE: unregistered texenv sig0=%08x%08x sig1=%08x%08x "
-                  "(tmu0 mode=0x%x en=%d, tmu1 mode=0x%x en=%d) -- using modulate\n",
+                  "(tmu0 mode=0x%x en=%d, tmu1 mode=0x%x en=%d) -- using modulate%s\n",
                   (unsigned)(sig0 >> 32), (unsigned)sig0,
                   (unsigned)(sig1 >> 32), (unsigned)sig1,
-                  (unsigned)ps3gl.tmu[0].env.mode, ps3gl.tmu[0].enabled,
-                  (unsigned)ps3gl.tmu[1].env.mode, ps3gl.tmu[1].enabled);
+                  (unsigned)ps3gl.tmu[0].env.mode, (unsigned)ps3gl.tmu[0].enabled,
+                  (unsigned)ps3gl.tmu[1].env.mode, (unsigned)ps3gl.tmu[1].enabled,
+                  texenv_note_count == 8 ? " (further notes suppressed)" : "");
+    }
 
     return PS3GL_PROG_MODULATE;
 }
@@ -533,16 +571,44 @@ void ps3gl_apply_shader(void)
     }
 }
 
-/* True when every water program is present, i.e. AC may enable waterreflect /
- * waterrefract (see the extension string in ps3gl_states.c). */
+/* True when every water program is present *and drivable*, i.e. AC may enable
+ * waterreflect / waterrefract (see the extension string in ps3gl_states.c).
+ *
+ * "Drivable" is the part that matters: all four water programs interpolate
+ * their colour through the two environment uniforms (ac_fp_interp_const.fcg
+ * declares env0 and env1, the _t0/refl variants env0), so a build in which
+ * those constants cannot be located would run water with env0/env1 stuck at
+ * zero -- a black mirror instead of a reflection.  On the console
+ * rsxFragmentProgramGetConst() resolves them; the host mirror answers NULL for
+ * every name (rsx/rsx.h), which is exactly why the host build keeps water
+ * gated and the console build turns it on (R13, docs
+ * renderer-integration.md §12.3). */
 int ps3gl_shaders_water_ready(void)
 {
+    static const struct {
+        int program;
+        int needs_env1;
+    } water[] = {
+        { PS3GL_PROG_INTERP_CONST,    1 },
+        { PS3GL_PROG_INTERP_CONST_T0, 0 },
+        { PS3GL_PROG_INTERP_REFL,     1 },
+        { PS3GL_PROG_INTERP_REFL_T0,  0 },
+    };
+    unsigned i;
+
     if (!ps3gl_ptr)
         return 0;
-    return ps3gl.programs[PS3GL_PROG_INTERP_CONST].fp != NULL &&
-           ps3gl.programs[PS3GL_PROG_INTERP_CONST_T0].fp != NULL &&
-           ps3gl.programs[PS3GL_PROG_INTERP_REFL].fp != NULL &&
-           ps3gl.programs[PS3GL_PROG_INTERP_REFL_T0].fp != NULL;
+
+    for (i = 0; i < sizeof(water) / sizeof(water[0]); i++) {
+        int n = water[i].program;
+
+        if (!ps3gl.programs[n].fp || !ps3gl.programs[n].fp_ucode ||
+            !ps3gl.programs[n].env0_const)
+            return 0;
+        if (water[i].needs_env1 && !ps3gl.programs[n].env1_const)
+            return 0;
+    }
+    return 1;
 }
 
 int ps3gl_shader_key_current(void)

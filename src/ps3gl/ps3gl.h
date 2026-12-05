@@ -497,12 +497,16 @@ uint32_t        ps3gl_gl_to_gcm_prim(GLenum mode);
 /* Command-buffer budget and stream validation (R12).
  *
  * ps3gl_fifo_guard() is called before every group of commands (a batch, a
- * clear, a texture update).  It publishes whatever is pending once the group
- * would come within PS3GL_FIFO_RESERVE_WORDS of the end of the buffer, and
- * waits for the RSX to consume it, so ps3gl never relies on librsx's wrap
- * callback and never runs a command past `end`.
+ * clear, a texture update).  When the group would not fit in what is left of
+ * the command buffer it wraps the buffer itself (ps3gl_fifo_wrap): publish,
+ * wait for the RSX to drain, write one JUMP back to the ring base, publish the
+ * wrap, wait for the RSX to take it, and continue at `begin`.  That keeps the
+ * emitted stream and the hardware's position in step and means librsx's own
+ * wrap callback -- the path behind the R12 freeze -- never fires.
  *
  * ps3gl_fifo_flush()  -- rsxFlushBuffer + accounting + validation
+ * ps3gl_fifo_drain()  -- wait for the RSX to execute everything published (1/0)
+ * ps3gl_fifo_wrap()   -- give the buffer back to the RSX and restart at begin
  * ps3gl_fifo_report() -- one line per frame (capacity, peak, drains, labels)
  * ps3gl_fifo_trace()  -- record an emitter tag for the freeze lineage
  */
@@ -510,7 +514,8 @@ uint32_t ps3gl_fifo_capacity(void);
 uint32_t ps3gl_fifo_used(void);
 void     ps3gl_fifo_guard(const char *emitter);
 void     ps3gl_fifo_flush(const char *emitter);
-void     ps3gl_fifo_drain(void);
+int      ps3gl_fifo_drain(void);
+void     ps3gl_fifo_wrap(void);
 void     ps3gl_fifo_report(void);
 void     ps3gl_fifo_trace(const char *emitter);
 

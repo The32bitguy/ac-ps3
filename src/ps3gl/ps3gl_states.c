@@ -165,17 +165,51 @@ void ps3gl_apply_states(void)
     }
     if (d & PS3GL_DIRTY_VIEWPORT) {
         /* PSL1GHT: rsxSetViewport(ctx, x, y, w, h, zmin, zmax, scale[4],
-         * offset[4]) then rsxSetViewportClip(ctx, sel, w, h). The depth range
-         * is GL's default (0..1) and the scale/offset arrays the identity,
-         * which is what the two reference ports pass
-         * (ps3gl-xash/ps3gl_states.c:498, halo-ps3-port/src/ps3_gpu.c:682). */
-        static const float vp_scale[4]  = { 1.0f, 1.0f, 1.0f, 1.0f };
-        static const float vp_offset[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+         * offset[4]) then rsxSetViewportClip(ctx, sel, w, h).
+         *
+         * scale/offset are not decoration: they are the matrix the RSX uses to
+         * map clip space (-1..1) onto window space, so an identity there maps a
+         * whole 1280x720 frame into the two pixels around the origin.  Both
+         * reference ports pass the real values
+         * (ps3gl-xash/ps3gl_states.c:480-500, halo-ps3-port/src/ps3_gpu.c:674-682)
+         * and this port did not, which is why the first frames that survived
+         * R12 were black: the FIFO was perfect, every batch executed, and every
+         * triangle landed in a corner (docs/renderer-integration.md §11.5).
+         *
+         * scale[1] is negative because GL clip space has +y up and RSX window
+         * rows count down from the top; the depth scale/offset fold GL's fixed
+         * 0..1 range (glDepthRange is a no-op, ps3gl_states.c). */
+        static const float zn = 0.0f, zf = 1.0f;
+        float scale[4], offset[4];
+        int vx = ps3gl.rs.vp_x, vy = ps3gl.rs.vp_y;
+        int vw = ps3gl.rs.vp_w, vh = ps3gl.rs.vp_h;
+        int cx, cy, cw, ch;
 
-        rsxSetViewport(ctx, (uint16_t)ps3gl.rs.vp_x, (uint16_t)ps3gl.rs.vp_y,
-                       ps3gl.rs.vp_w, ps3gl.rs.vp_h, 0.0f, 1.0f,
-                       vp_scale, vp_offset);
-        rsxSetViewportClip(ctx, 0, ps3gl.rs.vp_w, ps3gl.rs.vp_h);
+        scale[0]  = vw * 0.5f;
+        scale[1]  = vh * -0.5f;
+        scale[2]  = (zf - zn) * 0.5f;
+        scale[3]  = 0.0f;
+        offset[0] = vx + vw * 0.5f;
+        offset[1] = vy + vh * 0.5f;
+        offset[2] = (zf + zn) * 0.5f;
+        offset[3] = 0.0f;
+
+        /* The hardware rect is clamped to the surface (a sub-viewport may start
+         * off-screen); the scale/offset above keep the full extent so the
+         * projection still lands where the caller meant. */
+        cx = vx; cy = vy; cw = vw; ch = vh;
+        if (cx < 0) { cw += cx; cx = 0; }
+        if (cy < 0) { ch += cy; cy = 0; }
+        if (cw < 1) cw = 1;
+        if (ch < 1) ch = 1;
+        if (cx + cw > (int)ps3gl.screen_w) cw = (int)ps3gl.screen_w - cx;
+        if (cy + ch > (int)ps3gl.screen_h) ch = (int)ps3gl.screen_h - cy;
+        if (cw < 1) cw = 1;
+        if (ch < 1) ch = 1;
+
+        rsxSetViewport(ctx, (uint16_t)cx, (uint16_t)cy,
+                       (uint16_t)cw, (uint16_t)ch, zn, zf, scale, offset);
+        rsxSetViewportClip(ctx, 0, ps3gl.screen_w, ps3gl.screen_h);
     }
     if (d & PS3GL_DIRTY_COLORMASK) {
         /* One bitmask, not four booleans: GCM_COLOR_MASK_{B,G,R,A} are byte
@@ -548,7 +582,7 @@ void glFlush(void)
  * and colour per frame from the map's fog setting. State is tracked faithfully so
  * the values are inspectable (and glGetFloatv answers), but it is NOT applied to
  * any draw yet -- that needs a fog uniform in the fragment programs, see
- * docs/renderer-architecture.md �6.4. A visual gap, not a correctness gap. */
+ * docs/renderer-architecture.md §6.4. A visual gap, not a correctness gap. */
 
 void glFogf(GLenum pname, GLfloat param)
 {

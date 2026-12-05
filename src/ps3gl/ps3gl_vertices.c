@@ -126,6 +126,9 @@ void ps3gl_wait_idle(gcmContextData *ctx)
         int waited = 0;
 
         ps3gl_flush_imm();
+        /* The fence below is a group like any other: make room for it first, so
+         * it can never be the command that runs off the end of the buffer. */
+        ps3gl_fifo_guard("wait_idle");
 
         if (!label) {
             label = (volatile uint32_t *)gcmGetLabelAddress(PS3GL_LABEL_WAIT_IDLE);

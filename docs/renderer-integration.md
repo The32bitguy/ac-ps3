@@ -1125,35 +1125,15 @@ What the evidence says:
   `[ps3shot]` line, not even the 120-frame heartbeat) and no PNG can be written.
   That is why 11.6 has no picture.
 
-Where to look next: use the reference port's instrumentation (owner: whoever
-owns `src/ps3gl/**` and `src/ps3video.c` -- not W5-B's files).
-
-The Halo port (`vendor/samples/halo-ps3-port/src/ps3_gpu.c`) drives a whole game
-frame through librsx exactly as we do -- same `rsxInit`, same
-`COMMAND_BUFFER_SIZE (1 MiB)` / `HOST_BUFFER_SIZE (8 MiB)`, same librsx draw
-calls -- and it is the file to copy the missing pieces from:
-
-| what Halo does | where | what we have |
-|---|---|---|
-| chains the librsx segment callback, logging the command buffer's begin/end/size (`the command buffer's segment: 0x… to 0x… (n bytes)`) | `segment_flush()` :413-421, installed :2033-2037 | nothing: `context->callback` is left to librsx, and nothing logs the segment. So librsx *does* switch segments for us -- the wrap is not missing, we just cannot see it |
-| writes a **front-end** command label per checkpoint and keeps a serial ring, so a dump names the block the RSX stopped at ("the front end took N (the X; next the Y)") | `rsxSetWriteCommandLabel(context, CHECKPOINT_LABEL, serial)` :247, report :262-300 | only `rsxSetWriteBackendLabel` (ps3gl_main.c:201, ps3gl_vertices.c:136). A back-end label says what *finished*; with no front-end label a freeze has no position in it |
-| reads `gcmGetControlRegister()` and prints `FIFO get 0x…, put 0x…, ref 0x…` on every report | :271-294 | never. `ref` is the exact pointer RPCS3 validates in `RSXFIFO.cpp:183 fetch_u32`, so this one line would settle overflow-vs-bad-command in a single run |
-
-Concretely, in ps3gl: after each `rsxDrawVertexArray` (ps3gl_draw.c:64) write
-`rsxSetWriteCommandLabel(ctx, PS3GL_LABEL_CMD, ++serial)`; print
-`gcmGetControlRegister()->get/put/ref` and the label from `ps3gl_begin_frame()`
-next frame. The freeze then reports the batch number, and `put` vs the segment
-end says whether the buffer ran out or a command is malformed.
-
-Halo also weakens the simplest theory: it pushes a full game frame through the
-same 1 MiB buffer, so 1 MiB *per frame* is evidently enough for a draw-heavy
-title. Keep the buffer-size experiment (`RSX_CB_SIZE` 1 -> 8 MiB,
-src/ps3video.c:41) as the cheap first try -- one line, one run -- but expect the
-answer to be a single malformed command, localised by the labels above.
-
-A cheap A/B once a fix is attempted: `ps3shot.cfg` with `warm 1`. The first
-`[ps3shot]` line (or its absence) says whether a frame was presented at all, and
-the PNG that appears is the RSX colour buffer, not a screenshot.
+**Resolved in wave 6 (W6-A2):** the desync was the command buffer's own wrap,
+and the frames behind it were black for two further reasons. Section 11.9 has
+the root causes, the fixes, the PNG evidence and the frame times. The
+instrumentation wave 5 asked for (`rsxSetWriteCommandLabel` per batch,
+`gcmGetControlRegister()` put/get/ref, segment sizes, an emitter lineage and a
+structural validator over the emitted stream) is now in
+`src/ps3gl/ps3gl_main.c` (`PS3GL_FIFO_DUMP`, on by default) and is what made
+the diagnosis possible: the FIFO report line proves the stream stayed in step
+for 10 000 frames.
 
 ### 11.6 Evidence inventory (W5-B)
 
@@ -1177,6 +1157,9 @@ cfg lines such as `warm 2` without editing the script.
 
 ### 11.7 What M2 still needs
 
+**Closed in wave 6 -- see 11.9 for the causes, the fixes and the PNG evidence.**
+The list below is kept as the wave-5 statement of the problem.
+
 1. The FIFO desync in 11.5 fixed (or worked around): nothing can be dumped before
    a frame is presented.
 2. Then `scripts/rpcs3-stage-data.sh --map ac_desert` and
@@ -1193,12 +1176,127 @@ cfg lines such as `warm 2` without editing the script.
 
 | # | Item | Owner |
 |---|---|---|
-| R11 | `genshadow()`'s `glReadPixels(GL_RED)` readback stalls the client at `init: models` (11.4); the workaround is `dynshadow 0`, the real fix belongs in the ps3gl readback path | renderer |
-| R12 | **The RSX FIFO desync that stops M2** (11.5): first in-world frame, map-independent, signature `?? ??` + `call 0` + `Verification failed (object: 0x0)` in `RSXFIFO.cpp:183` | ps3gl / ps3video |
+| R11 | **Done (wave 6):** `glReadPixels` waits for the RSX and converts GL_RED/GL_RGB/GL_RGBA/GL_LUMINANCE from one readback path (11.9, defect 3); `dynshadow 0` stays the PS3 default for cost, not for correctness | renderer |
+| R12 | **Done (wave 6):** the desync was the 28 KiB command buffer's own wrap; ps3gl now wraps it itself with a measured jump target (11.9.1) | ps3gl / ps3video |
 | S1 | `/ps3shot` cubescript command still not registered (`src/console.cpp` is outside this wave's files); `ps3shot.cfg`, the frame-count state machine and the frame-loop hook **are** done (11.2) | console owner |
 | S2/S3 | unchanged: `PS3_RSX_GetColorBuffer()` semantics on hardware, and no RSX sync inside `ps3shot` -- both checkable only once a frame is presented | first boot |
 | O7 | `src/main.cpp` `IMG_Load("packages/misc/icon.png")` is still a relative open inside SDL2_image (harmless: `SDL_SetWindowIcon(NULL)` returns; the icon is desktop-only) -- same `ps3_rwfromfile()` one-liner if anyone wants the line clean | main.cpp owner |
 | O8 | `scripts/rpcs3-stage-data.sh --map` renames maps inside the *emulator's* copy of the user's data (reversible, `--restore-maps`); a launcher that can pass `--loadmap=<map>` would make it unnecessary on hardware | packaging |
+
+### 11.9 M2 closed: what was actually wrong (wave 6, W6-A2)
+
+Owner: W6-A2. Files changed: `src/ps3gl/**`, `src/ps3video.c`, this section.
+Everything below was measured on the user's RPCS3 (`--no-gui`, Vulkan, LLVM JIT)
+with `scripts/rpcs3-stage-data.sh --map ac_desert` and
+`scripts/rpcs3-shot.sh /dev_hdd0/game/ACPS30001 5 380 ...`, i.e. the same
+harness as wave 5. Four independent defects sat between the client and a
+picture; each one hid the next, which is why one fix "did nothing".
+
+**1. R12: the command buffer wrapped under the renderer's feet.** The context
+ps3gl runs on is SDL_PSL1GHT's (a second `rsxInit()` is `CELL_ENOMEM`), and its
+command buffer is **7168 words / 28 KiB** -- not the 1 MiB both reference ports
+allocate. AC's first in-world frame emits ~300 000 words of commands, so the
+writer reached `end` dozens of times per frame and librsx reacted by calling
+libgcm's wrap callback, which advances the FIFO behind ps3gl's back: the RSX
+then parses words the renderer never meant as commands, which is exactly the
+`?? ?? (0x66616661)` + `call 0x0` + `Verification failed (object: 0x0)` of
+11.5. The fix is `ps3gl_fifo_wrap()` (`src/ps3gl/ps3gl_main.c`), the same
+sequence librsx's `rsxResetCommandBuffer` performs, with the target measured
+instead of hard-coded:
+
+```text
+publish (rsxFlushBuffer) -> wait get == put        (RSX idle, nothing in flight)
+rsxSetJumpCommand(ctx, base)                       (one word: 0x20000000|base)
+ctrl->put = base                                   (the wrap signal)
+wait get == base                                   (RSX is at the start again)
+ctx->current = ctx->begin                          (writer follows it)
+```
+
+`ps3gl_fifo_guard()` runs it before any group that would not fit, so
+`current` never reaches `end` and that callback can no longer fire. The target
+is `base`, **byte 4096**, measured at init with `rsxAddressToOffset(ctx->begin)`:
+`put`/`get`/`ref` are byte offsets in the FIFO while `begin`/`current`/`end` are
+word pointers, and an earlier attempt here mixed the two (it computed 4792
+"words" for a buffer that starts at 4096 *bytes*) and jumped into the middle of
+the stream. The init line now prints the units explicitly:
+`command buffer: 7167 words (27 KiB) at FIFO byte 4096, 232 words used at init`.
+
+**2. The viewport scale/offset were the identity**, so a 1280x720 frame mapped
+into the two pixels around the origin. `rsxSetViewport()`'s `scale`/`offset`
+arrays are the clip-space-to-window-space matrix, not decoration; both
+references pass real values (`ps3gl-xash/ps3gl_states.c:480-500`,
+`halo-ps3-port/src/ps3_gpu.c:674-682`). `ps3gl_states.c` now computes
+`scale = {w/2, -h/2, 0.5, 0}`, `offset = {x+w/2, y+h/2, 0.5, 0}` and clamps the
+hardware rect. With R12 fixed but this in place every batch executed and every
+triangle landed off-surface: a black screen with a perfectly healthy FIFO.
+
+**3. `PS3_RSX_GetColorBuffer()` handed out RSX-local memory.** The colour
+buffers live in GDDR3, and nothing pulls the rendered pixels back where the PPU
+can read them: on hardware that is a coherence hazard, and on RPCS3 the surface
+lives in the host GPU until a transfer or flip asks for it. So
+`glReadPixels()` -- and therefore `ps3shot` -- read a buffer the RSX had never
+written, which is why the first PNGs were uniformly black even after the
+renderer started working. `src/ps3video.c` now keeps a staging buffer in main
+memory that is mapped into RSX I/O space with `gcmMapMainMemory()` (plain
+`memalign` memory is not RSX-addressable: `gcmAddressToOffset()` fails on it,
+which is what the first attempt at this fix tripped over) and copies the
+presented frame into it once per frame with
+`rsxSetTransferImage(GCM_TRANSFER_LOCAL_TO_MAIN, ...)`, fenced by a
+`ps3gl_wait_idle()` label. `glReadPixels` then reads ordinary main memory, so
+GL_RED/GL_RGB/GL_RGBA all share one correct path (R11's readback is the same
+call).
+
+Two smaller things surfaced while closing this and are fixed in the same files:
+the "unregistered texenv" NOTE was gated on a *per-frame* counter, so it printed
+one line per batch -- 788 MB of `TTY.log` in ten minutes, which starved the
+emulator and cost ~48 ms per frame; it is now a sticky counter capped at eight
+lines. And `src/ps3gl/host/rsx/rsx.h`'s `rsxMemalign()` wrote its bookkeeping
+word one word before the block, which ASan reports as a heap-buffer-overflow and
+which made the host test exit through a corrupted stdout buffer (rc 127, no
+summary line) even when all 106 checks passed.
+
+**Evidence** (all under `build-ps3-logs/w6a2/`):
+
+| file | what it shows |
+|---|---|
+| `glshim_test.txt` | `sh tools/tests/glshim_test.sh`: **106 checks, 0 failure(s)**, exit 0 |
+| `asan-wsl.txt` | the same test under `ASAN=1 CC=gcc CXX=g++` in WSL: **106 checks, 0 failure(s)**, no ASan report |
+| `ps3client-build-final.txt` | `make -f build/Makefile.ps3client all`: ELF + CEX `.self` + fake-signed `.self` |
+| `stage-data.txt` | `scripts/rpcs3-stage-data.sh --map ac_desert`, 51 MB staged, new `EBOOT.BIN` (md5 compared) |
+| `shot-run-final.txt` | `scripts/rpcs3-shot.sh ... 5 380 ...`: `[ps3shot] wrote ... ps3shot_1..5.png`, no RSX thread death, no `Verification failed` |
+| `tty-excerpt.txt` | the whole run's landmarks: programs (`mvp=yes`), `extensions: ARB_fragment_program advertised (water on)`, frame-1 raster state, per-frame FIFO report (`0 bad`, `put == get`), wraps, `[ps3perf]` |
+| `png-verify.txt` | `verify_png.py` on three of the frames: **1280x720, 373 distinct colours, mean luminance 64/255, 0.5-0.7 % black -- PASS (rendered scene)** |
+| `rpcs3-runs/w6a2-shots/ps3shot_1..5.png` | the frames themselves (ac_desert, 1280x720, 1.2-1.4 MB each) |
+| `ps3perf.txt` | `[ps3perf] 120 frames: frame avg 16.67 ms (60.0 fps), draw avg 2.0-2.1 ms` |
+| `shot-run-1.txt` .. `shot-run-5.txt` | the five debugging runs, in order, including the 788 MB log runaway and the two readback attempts |
+
+**Frame accounting** on the final run (from `tty-excerpt.txt`): 1 400-1 800
+batches per in-world frame, `est 31-43 words/batch`, 7-11 flushes and 2-4 wraps
+per frame, peak 2.2-3.9 k of 7167 words, `0 bad`, and `put == get` at every
+frame boundary (the RSX finished everything). 60 fps under RPCS3 is
+vsync-capped, so the interesting number is `draw avg 2.0-2.1 ms` of the
+16.7 ms budget; before the texenv NOTE fix the same frame cost 50-54 ms.
+
+**What is still open** (not blocking M2):
+
+* Water reflections are now enabled (`[ps3] water gate: reflect 1 refract 0
+  (GL_ARB_fragment_program: yes)`) and have not been looked at yet: the
+  reflection pass costs a `glCopyTexSubImage2D` per frame, which is now a
+  local-to-main transfer of the whole colour buffer. `reflectsize 6`,
+  `waterrefract 0` and `MHF_DISABLEWATERREFLECT` are the knobs if it is too
+  expensive on hardware.
+* 373 distinct colours is a scene, but it is AC drawn with the `modulate`
+  fallback for every batch: AC's world pass uses a texenv combination the
+  registry does not cover (`sig0=00000000aa42c1a1`, printed once per run now), so
+  TMU1 (the lightmap) is dropped and the overbright pass is not the registered
+  one. That is a *visual* gap (flat lighting), not a pipeline failure, and it is
+  the next shader job -- the signature is in the log to author it from.
+* The command buffer is still SDL's 28 KiB, so a 60 fps frame wraps it 2-4
+  times; each wrap is two full RSX idle waits. A 1 MiB buffer
+  (`gcmSetDefaultCommandBufferAndSegmentWordSize()` before `SDL_Init`, or
+  `rsxSetupContextData()` on a mapped buffer) would remove them, but the buffer
+  is created before `ps3video_init()` runs, so that change belongs to whoever
+  owns the `SDL_Init(SDL_INIT_VIDEO)` call in `src/main.cpp`.
 
 ## 12. Render polish, memory cap and frame budget (wave 6)
 
@@ -1320,6 +1418,25 @@ no stdio):
 
 With R13 fixed the same line should read `reflect 1 refract 0 ...: yes`, and the
 reflection appears only if the draw path below also works.
+
+**Fixed in wave 6 (W6-A2):** `ps3gl_shaders_init()` now runs before
+`ps3gl_states_init()` in `ps3gl_init()` (R13), and
+`ps3gl_shaders_water_ready()` requires more than a loaded blob: each water
+program must also have its microcode resident and its `env0` (and, for the two
+two-TMU variants, `env1`) uniform resolved, because those are the constants
+AC's interpolants run on -- a build without Cg reflection (the host mirror
+answers NULL for every constant name) would otherwise claim water support and
+render a black mirror. On RPCS3 the console now reports
+
+```text
+[ps3gl] extensions: ARB_fragment_program advertised (water on)
+[ps3] water gate: reflect 1 refract 0 (GL_ARB_fragment_program: yes)
+```
+
+and in the host-null test the string still omits it, which is why
+`glshim_test.c`'s "does not advertise ARB_fragment_program" check keeps
+passing. The reflection pass itself has not been evaluated yet -- see 11.9's
+open items.
 
 When it *is* enabled, the per-frame cost is not the fragment program, it is
 `drawreflection()`: a second full `render_world()` pass at `reflectsize`

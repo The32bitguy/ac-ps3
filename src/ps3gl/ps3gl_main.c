@@ -20,14 +20,21 @@ unsigned long ps3gl_host_rsx_calls = 0;
 
 static uint32_t s_frame_index = 0;
 
-/* The FIFO word offset of `begin`, sampled once at init as put - used.
+/* The byte offset of `begin` inside the RSX FIFO (the JUMP target of a wrap).
  *
- * The RSX FIFO is a ring in main memory: put/get are word offsets from its base,
- * and librsx places the command buffer 4096 words into it (which is why its own
- * wrap helper, rsxResetCommandBuffer, jumps to a literal 4096).  Measuring the
- * offset instead of assuming it keeps the JUMP target honest if the SDK layout
- * ever differs, and lets the init line print the numbers the guard works from. */
-static uint32_t s_fifo_bias = 4096u;
+ * The FIFO is a ring in main memory and put/get/ref are **byte** offsets from
+ * its base -- not word offsets, which is what an earlier attempt here assumed
+ * and what made its JUMP land 4x too far.  Measured at init from `begin`
+ * itself (rsxAddressToOffset), with `put - used` as the fallback; librsx's own
+ * rsxResetCommandBuffer hard-codes the value as 4096, and this build measures
+ * exactly that, so the two agree. */
+static uint32_t s_ring_base = 4096u;
+
+/* Bounded waits on the RSX: 2000 x 50 us = 100 ms.  A FIFO that has not moved
+ * by then is not going to, and waiting longer only turns a bad frame into a
+ * multi-minute stall (R11 was that, at 100 us x 2000 per readback). */
+#define PS3GL_FIFO_WAIT_SPINS 2000
+#define PS3GL_FIFO_WAIT_US      50
 
 gcmContextData *ps3gl_get_ctx(void)
 {
@@ -135,11 +142,17 @@ int ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h)
     ps3gl.rs.vp_h = (uint16_t)ps3gl.screen_h;
 
     ps3gl_matrices_init();
+    /* Shaders before states (R13): ps3gl_states_init() assembles GL_EXTENSIONS
+     * from ps3gl_shaders_water_ready(), so the four water programs have to be
+     * loaded *before* the extension string is built.  With the old order the
+     * string never contained GL_ARB_fragment_program and AC force-disabled
+     * waterreflect/waterrefract on every console boot
+     * (docs/renderer-integration.md §12.3). */
+    ps3gl_shaders_init();
     ps3gl_states_init();
     ps3gl_textures_init();
     ps3gl_vring_init();
     ps3gl_lists_init();
-    ps3gl_shaders_init();
 
     /* Command-buffer budget (R12): the context may have been created by someone
      * else (ps3video adopts SDL_PSL1GHT's), so its size is measured, not
@@ -167,21 +180,31 @@ int ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h)
 
     if (ctx) {
         uint32_t cap = ps3gl_fifo_capacity();
-        ps3gl.fifo.last_used = ps3gl_fifo_used();
+        uint32_t used_now = ps3gl_fifo_used();
+        uint32_t base = 0;
+
+        ps3gl.fifo.last_used = used_now;
         ps3gl.fifo.say = 48;
+
+        /* Where `begin` lives in the FIFO, in bytes: that is the JUMP target a
+         * wrap has to use.  rsxAddressToOffset() is the SDK's own translation
+         * and works for the console and the host mirror alike; `put - used`
+         * (both bytes) is the fallback for a context whose begin is not
+         * translatable yet. */
         {
-            /* Where `begin` sits in the FIFO ring: put counts from the ring base,
-             * so put - used is the word offset a wrap has to jump back to.  The
-             * SDK places the command buffer at word 4096, which is the constant
-             * librsx's own rsxResetCommandBuffer uses -- measure, then check. */
             gcmControlRegister *ctrl = gcmGetControlRegister();
-            if (ctrl && ctrl->put >= ps3gl.fifo.last_used)
-                s_fifo_bias = (uint32_t)ctrl->put - ps3gl.fifo.last_used;
+
+            if (!ctx->begin || rsxAddressToOffset(ctx->begin, &base) != 0 || !base) {
+                base = (ctrl && ctrl->put >= used_now * 4u)
+                     ? (uint32_t)ctrl->put - used_now * 4u : 0u;
+            }
+            if (base)
+                s_ring_base = base;
         }
-        ps3gl_log("[ps3gl] command buffer: %u words (%u KiB) at FIFO word %u, "
-                  "%u used at init%s\n",
-                  (unsigned)cap, (unsigned)(cap / 256u), (unsigned)s_fifo_bias,
-                  (unsigned)ps3gl.fifo.last_used,
+        ps3gl_log("[ps3gl] command buffer: %u words (%u KiB) at FIFO byte %u, "
+                  "%u words used at init%s\n",
+                  (unsigned)cap, (unsigned)(cap / 256u), (unsigned)s_ring_base,
+                  (unsigned)used_now,
                   cap ? "" : " -- size unknown, budget check disabled");
     }
     return 1;
@@ -239,6 +262,25 @@ void ps3gl_begin_frame(void)
 
     ps3gl.vring.cur_seg ^= 1;
     ps3gl.vring.head = 0;
+
+    /* One line of raster state for the first frame: a black screen with a
+     * healthy FIFO is decided by these numbers (viewport and scissor extents in
+     * particular), and a headless run has no other way to show them. */
+    if (s_frame_index == 1) {
+        ps3gl_log("[ps3gl] frame 1 state: viewport %ux%u+%d+%d, scissor %s %ux%u+%d+%d, "
+                  "depth %s func 0x%x mask %u, cull %s (face 0x%x), blend %s, "
+                  "alpha %s\n",
+                  (unsigned)ps3gl.rs.vp_w, (unsigned)ps3gl.rs.vp_h,
+                  (int)ps3gl.rs.vp_x, (int)ps3gl.rs.vp_y,
+                  ps3gl.rs.scissor_enable ? "on" : "off",
+                  (unsigned)ps3gl.rs.scissor_w, (unsigned)ps3gl.rs.scissor_h,
+                  (int)ps3gl.rs.scissor_x, (int)ps3gl.rs.scissor_y,
+                  ps3gl.rs.depth_test_enable ? "test" : "off",
+                  (unsigned)ps3gl.rs.depth_func, (unsigned)ps3gl.rs.depth_mask,
+                  ps3gl.rs.cull_enable ? "on" : "off", (unsigned)ps3gl.rs.cull_face,
+                  ps3gl.rs.blend_enable ? "on" : "off",
+                  ps3gl.rs.alpha_test_enable ? "on" : "off");
+    }
 }
 
 void ps3gl_end_frame(void)
@@ -249,6 +291,10 @@ void ps3gl_end_frame(void)
 
     if (ps3gl.vring.head > ps3gl.vring.peak_head)
         ps3gl.vring.peak_head = ps3gl.vring.head;
+
+    /* Room for the fence label below: five words (one JUMP + a label write),
+     * the same guarantee every other group gets. */
+    ps3gl_fifo_guard("end_frame/fence");
 
     /* Tell the RSX to poke this segment's label once everything queued so far
      * has executed; ps3gl_begin_frame waits on the label before reusing it. */
@@ -418,52 +464,122 @@ static void fifo_validate(void)
 }
 #endif /* PS3GL_FIFO_DUMP */
 
-void ps3gl_fifo_drain(void)
+/* Wait until the RSX's `get` reaches `target` (a byte offset), bounded.
+ * Returns 1 when it did.  Every caller keeps its stream valid either way: a
+ * timeout is reported and the caller does nothing that depends on the wait. */
+#ifndef PS3GL_HOST_NULL
+static int fifo_wait_get(uint32_t target, const char *why)
+{
+    gcmControlRegister *ctrl = gcmGetControlRegister();
+    int waited = 0;
+
+    if (!ctrl) return 0;
+
+    while ((uint32_t)ctrl->get != target && waited < PS3GL_FIFO_WAIT_SPINS) {
+        usleep(PS3GL_FIFO_WAIT_US);
+        waited++;
+    }
+    if ((uint32_t)ctrl->get != target) {
+        ps3gl_log("[ps3gl] WARNING: FIFO %s wait timed out: get=%u want=%u "
+                  "put=%u (%u words in flight)\n", why,
+                  (unsigned)ctrl->get, (unsigned)target, (unsigned)ctrl->put,
+                  (unsigned)(ctrl->put - ctrl->get));
+        return 0;
+    }
+    return 1;
+}
+#endif /* !PS3GL_HOST_NULL */
+
+/* Wait until the RSX has executed everything published so far. */
+int ps3gl_fifo_drain(void)
 {
     gcmContextData *ctx = ps3gl_ptr ? ps3gl.ctx : NULL;
 #ifndef PS3GL_HOST_NULL
     gcmControlRegister *ctrl = gcmGetControlRegister();
-    int waited = 0;
 
-    if (!ctx || !ctrl) return;
+    if (!ctx || !ctrl) return 0;
+    if ((uint32_t)ctrl->get == (uint32_t)ctrl->put)
+        return 1;                       /* already idle */
 
-    /* Bounded: 4000 x 50 us = 200 ms.  A drain that takes longer means the RSX
-     * is not consuming, and spinning forever would turn a bad frame into a
-     * hang -- the caller keeps its stream valid either way, because the guard
-     * still refuses to write past `end`. */
-    while ((ctrl->put - ctrl->get) > 0 && waited < 4000) {
-        usleep(50);
-        waited++;
+    ps3gl.fifo.drains++;
+    return fifo_wait_get((uint32_t)ctrl->put, "drain");
+#else
+    (void)ctx;
+    return 1;
+#endif
+}
+
+/* Take the command buffer back to its start (R12).
+ *
+ * The FIFO is a ring and put/get/ref are **byte** offsets into it.  A writer
+ * wraps it the way librsx's rsxResetCommandBuffer does, and ps3gl now does the
+ * same thing -- with the target measured instead of hard-coded:
+ *
+ *   1. publish what is pending and let the RSX catch up, so nothing between the
+ *      last publish and the JUMP is lost;
+ *   2. write one JUMP command at `current` (rsxSetJumpCommand: 0x20000000|off,
+ *      one word, no payload);
+ *   3. set `put` back to the ring base.  A put below get is the hardware's
+ *      "finish what is queued, then continue at put" signal, and the JUMP word
+ *      just written is what makes the RSX land exactly there;
+ *   4. wait until `get == base` -- the RSX is now writing/reading at the start
+ *      again -- and only then reset `current` locally.
+ *
+ * Why this and not libgcm's callback: the command buffer this build runs on is
+ * SDL_PSL1GHT's, and it is only 7168 words (28 KiB).  AC's first world frame
+ * emits far more than that, so the callback at `end` runs dozens of times per
+ * frame, and each of those is a wrap ps3gl does not control, does not record
+ * and -- per the freeze in docs/renderer-integration.md §11.5 -- that the RSX
+ * does not survive.  Wrapping here, while the RSX is idle and with the target
+ * measured, keeps the emitted stream and the hardware's position in lockstep;
+ * the guard below never lets `current` reach `end`, so that callback can no
+ * longer fire at all. */
+void ps3gl_fifo_wrap(void)
+{
+    gcmContextData *ctx = ps3gl_ptr ? ps3gl.ctx : NULL;
+#ifndef PS3GL_HOST_NULL
+    gcmControlRegister *ctrl = gcmGetControlRegister();
+    uint32_t put;
+
+    if (!ctx || !ctx->begin || !ctrl) return;
+
+    rsxFlushBuffer(ctx);
+    put = (uint32_t)ctrl->put;
+
+    if ((uint32_t)ctrl->get != put && !ps3gl_fifo_drain()) {
+        /* The RSX stopped consuming.  Do not move `current`: leaving the stream
+         * where it is keeps a slow frame valid, and the guard still refuses to
+         * write past `end`. */
+        ps3gl_log("[ps3gl] WARNING: FIFO wrap skipped, RSX did not drain "
+                  "(put=%u get=%u, %u words used)\n",
+                  (unsigned)put, (unsigned)ctrl->get,
+                  (unsigned)ps3gl_fifo_used());
+        return;
     }
-    if (waited)
-        ps3gl.fifo.drains++;
-    if (waited >= 4000)
-        ps3gl_log("[ps3gl] WARNING: FIFO drain timed out (put=%u get=%u "
-                  "capacity=%u)\n", (unsigned)ctrl->put, (unsigned)ctrl->get,
-                  (unsigned)ps3gl.fifo.capacity);
+
+    rsxSetJumpCommand(ctx, s_ring_base);
+    ctrl->put = s_ring_base;            /* the wrap signal */
+
+    if (!fifo_wait_get(s_ring_base, "wrap")) {
+        /* The RSX never took the JUMP: leave `current` alone (it still has the
+         * JUMP word in front of it) and let the caller continue; the next guard
+         * will try again. */
+        return;
+    }
+
+    ctx->current = ctx->begin;
+    ps3gl.fifo.wraps++;
+    ps3gl.fifo.last_used = 0;
+    ps3gl.fifo.validated = 0;
+    ps3gl.fifo.peak_used = 0;
+    if (ps3gl.fifo.wraps <= 4u || (ps3gl.fifo.wraps % 128u) == 0u)
+        ps3gl_log("[ps3gl] FIFO: wrap %u, byte %u -> base %u (%u words free)\n",
+                  (unsigned)ps3gl.fifo.wraps, (unsigned)put,
+                  (unsigned)s_ring_base, (unsigned)ps3gl_fifo_capacity());
 #else
     (void)ctx;
 #endif
 }
-
-/* Why ps3gl does not wrap the command buffer itself.
- *
- * The context is created by libgcm (rsxInit -> gcmInitBodyEx) and librsx drives
- * it: every command setter starts with RSX_CONTEXT_CURRENT_BEGIN(count), which
- * calls context->callback when the window is full.  That callback is libgcm's,
- * and it hands librsx a *new segment* of the default command buffer
- * (rsxSetupContextData updates begin/current/end).  Measured on RPCS3:
- * put reached 24 016 words while one segment is 7 167, and the client kept
- * rendering -- so the FIFO is a pool of segments and the segment window is not
- * the ring.  A hand-written JUMP back to `begin` (what rsxResetCommandBuffer
- * does internally, with a hard-coded 4096) therefore jumps relative to a base
- * ps3gl cannot know: it is only correct when begin happens to be the ring start,
- * and it hung the client when it was not.
- *
- * What ps3gl does instead: publish early (ps3gl_fifo_guard) so a group of
- * commands never has to straddle a segment boundary, and let libgcm switch
- * segments.  Both are cheap, and neither needs to know the ring geometry.
- */
 
 void ps3gl_fifo_flush(const char *emitter)
 {
@@ -530,7 +646,7 @@ void ps3gl_fifo_flush(const char *emitter)
 
 void ps3gl_fifo_guard(const char *emitter)
 {
-    uint32_t used, capacity, reserve, need;
+    uint32_t used, capacity, reserve;
 
     if (!ps3gl_ptr || !ps3gl.ctx) return;
 
@@ -541,26 +657,23 @@ void ps3gl_fifo_guard(const char *emitter)
 
     used = ps3gl_fifo_used();
 
-    /* Publish before the group would eat into the reserve.  `need` is the
-     * measured batch cost plus the fixed reserve, capped at a quarter of the
-     * buffer so a tiny buffer still makes progress. */
+    /* Keep room for the group about to be emitted: twice the measured batch
+     * cost plus the fixed reserve, capped at half the buffer so a small buffer
+     * still makes progress. */
     reserve = ps3gl.fifo.est_batch ? ps3gl.fifo.est_batch * 2u : 64u;
     reserve += PS3GL_FIFO_RESERVE_WORDS;
     if (reserve > capacity / 2u) reserve = capacity / 2u;
-    need = capacity - reserve;
 
-    if (used >= need || ps3gl.fifo.group_batches >= PS3GL_FIFO_MAX_GROUP) {
+    if (used + reserve >= capacity) {
+        /* The group would not fit: publish, wait for the RSX, and take the
+         * buffer back to its start under ps3gl's own control (R12).  Never let
+         * `current` reach `end`, because librsx's reaction to that is its wrap
+         * callback -- the path that desynchronised the stream. */
+        ps3gl_fifo_wrap();
+    } else if (ps3gl.fifo.group_batches >= PS3GL_FIFO_MAX_GROUP) {
+        /* Periodic publish: lets the RSX run in parallel and gives the batch
+         * cost estimate something to measure. */
         ps3gl_fifo_flush(emitter);
-        used = ps3gl_fifo_used();
-        if (used + reserve >= capacity) {
-            /* The buffer is close to full even after publishing: let the RSX
-             * execute what it has, then wrap under our own control.  Doing the
-             * wrap here (rather than letting librsx's callback do it) is what
-             * keeps the hardware FIFO and ps3gl's idea of the stream in step. */
-            /* Nothing is in flight for long: one publish lets the RSX run,
-             * and the next group starts from the new segment libgcm hands us. */
-            ps3gl_fifo_drain();
-        }
     }
 
 #if PS3GL_FIFO_DUMP

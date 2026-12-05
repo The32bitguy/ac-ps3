@@ -190,11 +190,19 @@ static inline void rsxSetFragmentProgramParameter(gcmContextData *context,
 /* The real ones. */
 static inline void *rsxMemalign(u32 align, u32 size)
 {
-    /* malloc() on the host; the console path uses RSX-local XDR. */
-    void *p = malloc((size_t)size + (size_t)align);
+    /* malloc() on the host; the console path uses RSX-local XDR.
+     *
+     * The bookkeeping pointer lives in the `sizeof(void *)` bytes *before* the
+     * aligned block, so the allocation has to reserve them too: `size + align`
+     * was one word short whenever malloc returned an address that was already
+     * within eight bytes of the alignment, and the store then landed in the
+     * previous block's redzone (ASan: heap-buffer-overflow at this line, and an
+     * irregular abort at exit without it). */
+    void *p = malloc((size_t)size + (size_t)align + sizeof(void *));
     void *aligned;
     if (!p) return NULL;
-    aligned = (void *)(((uintptr_t)p + (align - 1)) & ~(uintptr_t)(align - 1));
+    aligned = (void *)(((uintptr_t)p + sizeof(void *) + (align - 1))
+                       & ~(uintptr_t)(align - 1));
     *(void **)((uintptr_t)aligned - sizeof(void *)) = p;
     return aligned;
 }

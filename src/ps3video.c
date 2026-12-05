@@ -41,6 +41,11 @@
 #define RSX_CB_SIZE     (1 * 1024 * 1024)   /* command buffer, matches T02's sample */
 #define RSX_HOST_SIZE   (8 * 1024 * 1024)   /* IO/host buffer for the command FIFO */
 
+/* Frame diagnostics (defined after ps3video_init): a marker in every colour
+ * buffer at init and a sample readback of the first presented frames. */
+static void ps3video_diag_mark(void);
+static void ps3video_diag_sample(void);
+
 static gcmContextData *s_ctx            = NULL;
 static void          *s_host_addr       = NULL;
 static u32            s_color_pitch     = 0;
@@ -62,6 +67,20 @@ static u32            s_wait_count      = 0;
 static u32            s_wait_us         = 0;
 static volatile int   s_exit_requested  = 0;
 static u64            s_tb_frequency    = 0;
+
+/* Readback staging (main memory).  The colour buffers live in RSX local
+ * memory, which is not where a frame ends up once the RSX has drawn it: the
+ * pixels have to be pulled back with an RSX-side transfer before the PPU may
+ * read them.  On hardware a direct PPU read of GDDR3 is a cache-coherence
+ * hazard; on RPCS3 the rendered surface lives in the host GPU and is only
+ * flushed into guest memory by a transfer/flip.  This buffer is the
+ * destination of that copy. */
+static void          *s_readback_buffer = NULL;
+static u32            s_readback_offset = 0;
+static u32            s_readback_pitch  = 0;
+static u32            s_readback_mapped = 0;
+static int            s_readback_fb     = -1;
+static u32            s_readback_frame  = 0;
 
 /* ------------------------------------------------------------------------- */
 /* helpers                                                                   */
@@ -331,9 +350,115 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
     s_in_frame = 0;
     s_ready = 1;
 
+    /* Staging buffer for PS3_RSX_GetColorBuffer(): how many bytes a blit has
+     * to move per readback, and where it lands. */
+    s_readback_pitch = s_width * 4;
+    /* The destination of the local-to-main blit has to be memory the RSX can
+     * address, which plain main memory is not: it needs an RSX I/O mapping.
+     * librsx maps only the io buffer it was given, so map our own staging
+     * area here (1 MB aligned, a multiple of 1 MB -- the same rule rsxInit
+     * states for its io buffer). */
+    {
+        size_t need = (size_t)s_readback_pitch * s_height;
+        size_t map_size = (need + (1024 * 1024 - 1)) & ~(size_t)(1024 * 1024 - 1);
+
+        s_readback_buffer = memalign(1024 * 1024, map_size);
+        if (s_readback_buffer &&
+            gcmMapMainMemory(s_readback_buffer, (u32)map_size, &s_readback_offset)) {
+            printf("[ps3video] WARNING: gcmMapMainMemory(%u) failed for the readback "
+                   "buffer; glReadPixels falls back to RSX-local memory\n",
+                   (unsigned)map_size);
+            free(s_readback_buffer);
+            s_readback_buffer = NULL;
+            s_readback_offset = 0;
+        }
+        if (s_readback_buffer && !s_readback_offset) {
+            printf("[ps3video] WARNING: readback buffer mapped at offset 0\n");
+            free(s_readback_buffer);
+            s_readback_buffer = NULL;
+        }
+        if (!s_readback_buffer)
+            printf("[ps3video] WARNING: no readback staging buffer\n");
+        s_readback_mapped = (u32)map_size;
+    }
+    s_readback_fb = -1;
+    s_readback_frame = 0;
+
+    /* Fill both colour buffers with a marker before anything draws.  A frame
+     * that still holds the marker after a present was never written by the RSX
+     * (the draw never reached the surface), which is the one thing a black
+     * screenshot cannot tell apart from "the scene really is black" -- see
+     * ps3video_diag_sample() below and docs/renderer-integration.md §11.5. */
+    ps3video_diag_mark();
+
+    printf("[ps3video] offsets: color0=0x%x color1=0x%x depth=0x%x readback=0x%x "
+           "(%u bytes)\n",
+           (unsigned)s_color_offset[0], (unsigned)s_color_offset[1],
+           (unsigned)s_depth_offset, (unsigned)s_readback_offset,
+           (unsigned)s_readback_mapped);
     printf("[ps3video] RSX ready: %ux%u pitch %u, %d display buffers, Z24S8\n",
            s_width, s_height, (unsigned)s_color_pitch, PS3VIDEO_FB_COUNT);
     return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* frame diagnostics (headless runs)                                         */
+/* ------------------------------------------------------------------------- */
+/* RPCS3 runs with --no-gui have no window and no screenshot key, so the only
+ * evidence a frame reached the screen is the guest's own readback.  Two cheap
+ * checks make that evidence conclusive:
+ *
+ *   ps3video_diag_mark()   writes a marker colour into every colour buffer at
+ *                          init;
+ *   ps3video_diag_sample() reads a few pixels of the buffer that was just
+ *                          presented, for the first PS3VIDEO_DIAG_FRAMES frames.
+ *
+ * Marker still there = the RSX never wrote the surface.  Marker gone and black
+ * = the scene drew black (state/program problem, not a draw problem).  Neither
+ * costs anything after the first frames. */
+#define PS3VIDEO_DIAG_FRAMES 3
+
+static void ps3video_diag_mark(void)
+{
+    const u32 marker = 0xFF00FF00u;   /* ARGB: opaque green, obvious by eye too */
+    int i;
+
+    for (i = 0; i < PS3VIDEO_FB_COUNT; i++) {
+        u32 *p = (u32 *)s_color_buffer[i];
+        size_t words = (size_t)s_color_pitch * s_height / sizeof(u32);
+        if (!p) continue;
+        while (words--)
+            *p++ = marker;
+    }
+}
+
+static void ps3video_diag_sample(void)
+{
+    static u32 frame = 0;
+    const void *base;
+    u32 w = 0, h = 0, pitch = 0;
+    u32 probes[5][2];
+    int i;
+
+    if (++frame > PS3VIDEO_DIAG_FRAMES)
+        return;
+
+    base = PS3_RSX_GetColorBuffer(&pitch, &w, &h);
+    if (!base)
+        return;
+
+    probes[0][0] = w / 2; probes[0][1] = h / 2;
+    probes[1][0] = w / 4; probes[1][1] = h / 4;
+    probes[2][0] = w * 3 / 4; probes[2][1] = h / 4;
+    probes[3][0] = w / 4; probes[3][1] = h * 3 / 4;
+    probes[4][0] = w * 3 / 4; probes[4][1] = h * 3 / 4;
+
+    printf("[ps3video] frame %u readback:", (unsigned)frame);
+    for (i = 0; i < 5; i++) {
+        const u32 *row = (const u32 *)((const u8 *)base + probes[i][1] * pitch);
+        printf(" %08x", (unsigned)row[probes[i][0]]);
+    }
+    printf(" (fb %d, %ux%u)\n", s_last_fb, (unsigned)w, (unsigned)h);
 }
 
 void ps3video_shutdown(void)
@@ -364,6 +489,10 @@ void ps3video_shutdown(void)
     if (s_host_addr) {
         free(s_host_addr);
         s_host_addr = NULL;
+    }
+    if (s_readback_buffer) {
+        free(s_readback_buffer);
+        s_readback_buffer = NULL;
     }
 
     s_ctx = NULL;
@@ -441,6 +570,8 @@ void ps3video_present(void)
     s_last_fb = s_cur_fb;
     s_cur_fb = (s_cur_fb + 1) % PS3VIDEO_FB_COUNT;
     s_in_frame = 0;
+
+    ps3video_diag_sample();
 }
 
 uint32_t ps3video_flip_wait_count(void)
@@ -477,13 +608,51 @@ void ps3video_check_callback(void)
  * presented, which is the frame the caller means. */
 void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
 {
-    if (pitch)  *pitch  = s_color_pitch;
-    if (width)  *width  = s_width;
-    if (height) *height = s_height;
+    int fb = s_in_frame ? s_cur_fb : s_last_fb;
 
     if (!s_ready)
         return NULL;
-    return s_color_buffer[s_in_frame ? s_cur_fb : s_last_fb];
+
+    if (!s_readback_buffer) {
+        /* No staging buffer: hand out the RSX-local surface as before.  On an
+         * emulator that copy is not guaranteed to be what the RSX drew. */
+        if (pitch)  *pitch  = s_color_pitch;
+        if (width)  *width  = s_width;
+        if (height) *height = s_height;
+        return s_color_buffer[fb];
+    }
+
+    /* One copy per presented frame, however many readers ask: glReadPixels
+     * (screenshots, dynshadow) and glCopyTexSubImage2D (water) both come
+     * through here. */
+    if (s_readback_fb != fb || s_readback_frame != s_flip_count) {
+        static int warned = 0;
+
+        rsxSetTransferImage(s_ctx, GCM_TRANSFER_LOCAL_TO_MAIN,
+                            s_readback_offset, s_readback_pitch, 0, 0,
+                            s_color_offset[fb], s_color_pitch, 0, 0,
+                            s_width, s_height, 4);
+        rsxFlushBuffer(s_ctx);
+        /* The blit is a FIFO command, so a fence after it means the copy has
+         * completed when it fires -- the same handshake cellGcmSetTransferImage
+         * users do with cellGcmFinish(). */
+        ps3gl_wait_idle(s_ctx);
+        s_readback_fb = fb;
+        s_readback_frame = s_flip_count;
+
+        if (!warned) {
+            printf("[ps3video] readback: %ux%u frame from fb %d via local-to-main "
+                   "transfer (%u bytes)\n",
+                   (unsigned)s_width, (unsigned)s_height, fb,
+                   (unsigned)(s_readback_pitch * s_height));
+            warned = 1;
+        }
+    }
+
+    if (pitch)  *pitch  = s_readback_pitch;
+    if (width)  *width  = s_width;
+    if (height) *height = s_height;
+    return s_readback_buffer;
 }
 
 #else /* !PS3: host build, no RSX -- same contract, "not available" answers. */
