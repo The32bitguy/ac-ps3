@@ -144,14 +144,25 @@ def build_sfo(fields):
     data_table_off = align(data_table_off)
     keys += b"\0" * (data_table_off - key_table_off - len(keys))
 
-    # data table
+    # data table.  maxlen is the RESERVED size (Sony's fixed per-key maximums,
+    # as in retail and working homebrew SFOs), not the aligned used length --
+    # e.g. TITLE reserves 0x80, TITLE_ID 0x10, LICENSE 0x200.  Data is padded
+    # to the reserved size, so the next entry's offset follows it.
+    UTF8_MAX = {
+        "APP_VER": 0x08, "CATEGORY": 0x04, "LICENSE": 0x200,
+        "PS3_SYSTEM_VER": 0x08, "TITLE": 0x80, "TITLE_ID": 0x10,
+        "VERSION": 0x08,
+    }
     data = bytearray()
     index = bytearray()
     for (key, fmt, raw), koff in zip(entries, key_offsets):
         doff = len(data)
+        maxlen = 4 if fmt == FMT_INT else UTF8_MAX.get(key, align(len(raw)))
+        if len(raw) > maxlen:
+            raise ValueError("value of %s (%d bytes) exceeds reserved max %d" % (key, len(raw), maxlen))
         data += raw
-        data += b"\0" * (align(len(data)) - len(data))
-        index += struct.pack("<HHIII", koff, fmt, len(raw), align(len(raw)), doff)
+        data += b"\0" * (maxlen - len(raw))
+        index += struct.pack("<HHIII", koff, fmt, len(raw), maxlen, doff)
 
     header = SFO_MAGIC + struct.pack("<IIII", SFO_VERSION, key_table_off,
                                      data_table_off, len(entries))

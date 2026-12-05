@@ -206,14 +206,15 @@ Both PKGs verified against the known-good `ioquake3_ps3.pkg`: same header
 layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 254 716 bytes, 11 entries
-sha256  6d649d620fd36520bea27b4e7e30fa8a9b8afd49ff21245817be6af0e45f8282
+ac-ps3-1.0.0-engine-only.zip   2 254 732 bytes, 11 entries
+sha256  440d298d60600e5cd8d8effc0baa6c93bdd1676e1e19d448b20be4aa18100db9
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-pkgs    ACPS30001.pkg 1 737 344 B  sha256 a9b4dc542dad9ed89d1cd0d13be7033e1c0c39035b3c24c18b54b69beae7b983
-        ACPS30002.pkg   538 208 B  sha256 467599060431613700cd20d014ce8cd042b1d8e15f13ccfde327f0efb7eb751c
+pkgs    ACPS30001.pkg 1 737 344 B  sha256 74ac5963d148a89ccdc3fe8448f40430de97214f88a3264cb122c6671b9ed8fa
+        ACPS30002.pkg   538 208 B  sha256 d5d3867eec9774a6e429597c4828e38376ad6e85533620e6db797f3c5af5d2de
         raw `pkg` output (NO package_finalize), like the hardware-verified
         ioquake3 PKGs: Type=0x00000001, EBOOT entry = NPDRM SELF, content-id
-        suffix ...0000, debug-encrypted data area, PS3_SYSTEM_VER 01.8000
+        suffix ...0000, debug-encrypted data area, PS3_SYSTEM_VER 01.8000, SFO layout identical to
+        the working ioquake3 SFO (TITLE dmax 0x80, TITLE_ID dmax 0x10, LICENSE 0x200)
 inputs  client EBOOT = ac_client.npdrm.self 1 721 408 B (NPDRM self type 8,
         content-id UP0001-ACPS30001_00-0000000000000000) sha256 f2440b44…
         server EBOOT = ac_server.npdrm.self   522 928 B (same, ACPS30002) sha256 64dd91b4…

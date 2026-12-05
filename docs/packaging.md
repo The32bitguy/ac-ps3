@@ -1027,7 +1027,17 @@ XMB. Root causes found by diffing against the known-good
    RPCS3 boots the NPDRM client to `init: mainloop`, no faults.
    (build/Makefile.ps3 also gained `-lsysfs` for the boot log's sysFs calls.)
 
-5. **Boot trace for hardware debugging.** The client now appends milestones
+5. **SFO reserved max-lengths.** Still "Corrupted Data" after the NPDRM fix.
+   Byte-level diff of the SFO index tables (entry = keyofs, fmt, dlen, dmax,
+   doff) against the working ioquake3 SFO showed ours reserved only the
+   aligned used length per key (TITLE dmax 0x10, TITLE_ID dmax 0x0C) where
+   Sony/homebrew reserve fixed maximums (TITLE 0x80, TITLE_ID 0x10,
+   LICENSE 0x200, CATEGORY 0x04, others 4/8). make-sfo.py now uses those
+   fixed reserved sizes and pads the data table to them — the generated
+   SFO is layout-identical to the working one (same size 1040, same entry
+   offsets and dmax values; only the LICENSE text differs, within its 0x200).
+
+6. **Boot trace for hardware debugging.** The client now appends milestones
    to `/dev_hdd0/acps3-boot.log` via `sysFs` (`acps3_bootlog()`,
    src/ps3platform.cpp — constructor fires pre-main), because a hardware boot
    that soft-launches back to the XMB otherwise leaves no trace. RPCS3
@@ -1043,10 +1053,10 @@ ioquake3's over `0x00..0xC0` except item count (5 vs 4: we also ship
 `PIC1.PNG`), sizes, the content-id string and the digest/signature region.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 254 716 bytes, 11 entries
-sha256  6d649d620fd36520bea27b4e7e30fa8a9b8afd49ff21245817be6af0e45f8282
-ACPS30001.pkg 1 737 344 B  sha256 a9b4dc542dad9ed89d1cd0d13be7033e1c0c39035b3c24c18b54b69beae7b983
-ACPS30002.pkg   538 208 B  sha256 467599060431613700cd20d014ce8cd042b1d8e15f13ccfde327f0efb7eb751c
+ac-ps3-1.0.0-engine-only.zip   2 254 732 bytes, 11 entries
+sha256  440d298d60600e5cd8d8effc0baa6c93bdd1676e1e19d448b20be4aa18100db9
+ACPS30001.pkg 1 737 344 B  sha256 74ac5963d148a89ccdc3fe8448f40430de97214f88a3264cb122c6671b9ed8fa
+ACPS30002.pkg   538 208 B  sha256 d5d3867eec9774a6e429597c4828e38376ad6e85533620e6db797f3c5af5d2de
 ```
 
 Not verified: actual install/boot on CFW/HEN hardware (no console in the
