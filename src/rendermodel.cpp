@@ -559,7 +559,22 @@ void listallmapmodelattributes(char **args, int numargs) // create a list of map
 }
 COMMAND(listallmapmodelattributes, "v");
 
+#ifdef PS3
+// Dynamic model shadows are built by genshadow() (vertmodel.h), which renders a
+// model into the framebuffer and reads the result back with
+// glReadPixels(GL_RED).  ps3gl only implements glReadPixels for
+// GL_RGB/GL_UNSIGNED_BYTE -- the RSX colour buffer that PS3_RSX_GetColorBuffer()
+// exposes is A8R8G8B8 and there is no single-channel (or depth) readback path at
+// all -- so the call returns without writing and AC keeps an uninitialised
+// shadow texture.  Wave 5 hit the resulting stall during
+// preload_playermodels() (docs/renderer-integration.md 11.4, R11), so the PS3
+// default is off.  The variable stays: `dynshadow 40` in a config file turns it
+// back on the day ps3gl grows a GL_RED readback, and `dynshadow 0` is what the
+// staged startup config sets today.
+VARP(dynshadow, 0, 0, 100);
+#else
 VARP(dynshadow, 0, 40, 100);
+#endif
 VARP(dynshadowdecay, 0, 1000, 3000);
 
 struct batchedmodel

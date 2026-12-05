@@ -18,13 +18,37 @@
 #include <string.h>
 
 /* Opaque command buffer. On the console this is the real gcmContextData
- * (current/end/callback); ps3gl only passes the pointer around, so the host
- * mirror is a distinct type with the same name. */
+ * (begin/current/end/callback); ps3gl only passes the pointer around, so the
+ * host mirror is a distinct type with the same name.  `begin` is kept because
+ * the FIFO budget check (ps3gl_fifo_guard, R12) measures the stream in words
+ * between begin and current -- the same arithmetic then runs off-console. */
 typedef struct _gcmContextData {
+    u32 *begin;
     u32 *current;
     u32 *end;
     s32 (*callback)(struct _gcmContextData *, u32);
 } gcmContextData;
+
+/* RSX control register mirror: put/get/ref in words.  A host run never advances
+ * them, which is exactly what the budget check has to tolerate. */
+typedef struct _gcmCtrlRegister {
+    volatile u32 put;
+    volatile u32 get;
+    volatile u32 ref;
+} gcmControlRegister;
+
+static inline gcmControlRegister *gcmGetControlRegister(void)
+{
+    static gcmControlRegister reg = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    return &reg;
+}
+
+/* The console answers the *default* command buffer size in words.  The host
+ * mirror cannot know it, so ps3gl falls back to end - begin there. */
+static inline u32 gcmGetDefaultCommandWordSize(void)
+{
+    return 0;
+}
 
 /* gcmTexture: PSL1GHT field order. */
 typedef struct {

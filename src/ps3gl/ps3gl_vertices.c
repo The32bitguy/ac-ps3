@@ -135,13 +135,22 @@ void ps3gl_wait_idle(gcmContextData *ctx)
         value++;
         rsxSetWriteBackendLabel(ctx, PS3GL_LABEL_WAIT_IDLE, value);
         rsxFlushBuffer(ctx);
-        while (*label != value && waited < 20000) {
-            usleep(10);
+        /* 2000 x 100 us = 200 ms.  A fence that has not fired by then means the
+         * RSX is not consuming the FIFO at all -- spinning longer only turns a
+         * bad frame into a multi-minute stall (R11 was exactly that: `init:
+         * models` sat here for nine minutes because every glReadPixels entered
+         * this loop and the fence never came back).  Report it once, say where
+         * the stream stood, and let the caller continue. */
+        while (*label != value && waited < 2000) {
+            usleep(100);
             waited++;
         }
         if (*label != value)
-            ps3gl_log("[ps3gl] WARNING: wait-idle fence timed out (%u/%u)\n",
-                      (unsigned)value, (unsigned)*label);
+            ps3gl_log("[ps3gl] WARNING: wait-idle fence timed out (%u/%u) after "
+                      "%u words, %u batches (%s)\n",
+                      (unsigned)value, (unsigned)*label,
+                      (unsigned)ps3gl_fifo_used(), (unsigned)ps3gl.fifo.serial,
+                      ps3gl.fifo.emitter ? ps3gl.fifo.emitter : "?");
     }
 #endif
 }

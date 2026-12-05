@@ -84,8 +84,38 @@
 
 /* Hardware fence label indices (16 are reserved by the system). */
 #define PS3GL_LABEL_VRING_SEG0  64
+/* Front-end label: bumped once per emitted batch, so a frozen FIFO names the
+ * last batch the RSX reached (the equivalent of the halo port's checkpoint
+ * label, docs/renderer-integration.md §11.5). */
+#define PS3GL_LABEL_CMD_SERIAL  65
 #define PS3GL_LABEL_VRING_SEG1  66
 #define PS3GL_LABEL_WAIT_IDLE   67
+
+/* ---------------------------------------------------------------- */
+/* Command-stream diagnostics (R12)                                 */
+/* ---------------------------------------------------------------- */
+/* PS3GL_FIFO_DUMP=1 turns on command buffer instrumentation: every emitted
+ * group is walked back as RSX method commands, put/get/ref are compared against
+ * the buffer bounds, and the first inconsistent group is reported together with
+ * the emitter that produced it.  It is compile-time optional --
+ * -DPS3GL_FIFO_DUMP=0 compiles the walk out and leaves the budget check.
+ *
+ * The budget check itself is unconditional: it keeps ps3gl's own emission away
+ * from the buffer end (and away from librsx's wrap callback), because a command
+ * stream that runs off the end of the command buffer is exactly the R12 fatal
+ * (`Verification failed (object: 0x0)`, `call 0x0`). */
+#ifndef PS3GL_FIFO_DUMP
+#define PS3GL_FIFO_DUMP 1
+#endif
+
+/* Words that must stay free beyond the group about to be emitted: one batch
+ * costs state + matrix + two textures + program + draw, measured at run time
+ * (ps3gl.fifo.est_batch) and clamped into this window. */
+#define PS3GL_FIFO_RESERVE_WORDS 1024u
+/* Ceiling on batches per emitted group, so a bad estimate can never let one
+ * group grow without bound -- the hard guarantee is this times the largest
+ * single batch, not the estimate. */
+#define PS3GL_FIFO_MAX_GROUP     64u
 
 /* Dirty state groups, applied once per batch by ps3gl_apply_states(). */
 #define PS3GL_DIRTY_BLEND       0x0001u
@@ -393,6 +423,27 @@ typedef struct {
 
     ps3gl_stats_t stats;
 
+    /* Command buffer accounting and diagnostics (ps3gl_main.c). See the
+     * PS3GL_FIFO_DUMP block above and docs/renderer-integration.md §11.5. */
+    struct {
+        uint32_t capacity;        /* words between begin and end */
+        uint32_t used;            /* words written since the buffer began */
+        uint32_t last_used;       /* `used` at the previous flush */
+        uint32_t group_batches;   /* batches emitted since the previous flush */
+        uint32_t est_batch;       /* measured words per batch (self-tuning) */
+        uint32_t peak_used;       /* frame high-water mark of `used` */
+        uint32_t flushes;         /* flushes this frame */
+        uint32_t drains;          /* times the guard had to wait for the RSX */
+        uint32_t wraps;           /* times the buffer went back to the start */
+        uint32_t bad;             /* validator rejections (R12 forensics) */
+        uint32_t serial;          /* front-end command label value */
+        uint32_t validated;       /* words already walked by the validator */
+        const char *emitter;      /* tag of the group being emitted */
+        char        history[4][16]; /* last four emitter tags, freeze lineage */
+        int         hist;         /* next `history` slot */
+        int         say;          /* per-frame output budget */
+    } fifo;
+
     /* glPixelStorei: only the alignment matters for AC (texture.cpp sets
      * UNPACK_ALIGNMENT=1, main.cpp sets PACK_ALIGNMENT=1 for screenshots). */
     GLint pixel_pack, pixel_unpack;
@@ -442,6 +493,26 @@ void           *ps3gl_vring_alloc_raw(uint32_t bytes, uint32_t *out_offset);
 void            ps3gl_wait_idle(gcmContextData *ctx);
 uint32_t        ps3gl_frame_index(void);
 uint32_t        ps3gl_gl_to_gcm_prim(GLenum mode);
+
+/* Command-buffer budget and stream validation (R12).
+ *
+ * ps3gl_fifo_guard() is called before every group of commands (a batch, a
+ * clear, a texture update).  It publishes whatever is pending once the group
+ * would come within PS3GL_FIFO_RESERVE_WORDS of the end of the buffer, and
+ * waits for the RSX to consume it, so ps3gl never relies on librsx's wrap
+ * callback and never runs a command past `end`.
+ *
+ * ps3gl_fifo_flush()  -- rsxFlushBuffer + accounting + validation
+ * ps3gl_fifo_report() -- one line per frame (capacity, peak, drains, labels)
+ * ps3gl_fifo_trace()  -- record an emitter tag for the freeze lineage
+ */
+uint32_t ps3gl_fifo_capacity(void);
+uint32_t ps3gl_fifo_used(void);
+void     ps3gl_fifo_guard(const char *emitter);
+void     ps3gl_fifo_flush(const char *emitter);
+void     ps3gl_fifo_drain(void);
+void     ps3gl_fifo_report(void);
+void     ps3gl_fifo_trace(const char *emitter);
 
 /* Draw paths */
 void ps3gl_draw_vertices(const ps3gl_vertex_t *verts, int count, GLenum prim);

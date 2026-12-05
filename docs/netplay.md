@@ -1,14 +1,15 @@
-# Netplay: protocol 1300 on the wire (W5-D)
+# Netplay: protocol 1300 on the wire (W5-D + W6-B)
 
 How we prove that this port really speaks AssaultCube's retail **protocol 1300**
-(ext 104) — on the host today, and against an RPCS3-booted PS3 binary as those
-bring-ups land. Everything here is a test harness: no `src/` file is patched by
-this document's scripts.
+(ext 104) — on the host today, and from an RPCS3-booted PS3 binary, which since
+W6-B *joins a host server* (§11). Everything here is a test harness: no `src/`
+file is patched by this document's scripts.
 
 * Files: `tools/tests/netplay_probe.py`, `scripts/netplay-host-test.sh`,
   `scripts/netplay-rpcs3-test.sh`, this document.
 * Artefacts (gitignored): `build-ps3-logs/w5d/host/**`,
-  `build-ps3-logs/w5d/rpcs3/**`.
+  `build-ps3-logs/w5d/rpcs3/**` (written by the W5-D scripts) and
+  `build-ps3-logs/w6b/**` (the W6-B client bring-up, §11).
 * Related: `docs/server-port.md` §2.5 (the first hand-made pong), §6 (console
   port map), `docs/endian-audit.md` (wire byte order), `docs/host-client.md` §8
   (the account wall this document removes), `docs/rpcs3-testing.md` (emulator
@@ -21,13 +22,15 @@ this document's scripts.
 | 1 | host dedicated server answers the protocol-1300 info probe | **PASS** | `scripts/netplay-host-test.sh` stage 1 → `protocol 1300`, `players`, `minremain`, `map`, `desc`, `maxclients`, `pongflags` (below) |
 | 2 | full host client joins that server over UDP, no game account | **PASS** | stage 2: client log `connected to server`, server census `players=1 namelist=['unarmed']`, server log `[ip] client connected` / `logged in` |
 | 3 | server-side bots on the netplay server (`addbot` in a server cfg) | **NOT POSSIBLE in 1.3.0.2** | `addbot` lives in `src/bot/botmanager.cpp` and is `botmode()`-gated (offline games only); the STANDALONE server compiles no `bot/` file (§7) |
-| 4 | RPCS3-booted `ac_server.self` answers a host probe | **FAIL (owner: W5-A)** | guest reaches `dedicated server started`, binds 28762/63/64 on the host, but never answers: `probe-28762.txt` "no reply" (§8) |
-| 5 | RPCS3-booted `ac_client.self` joins a host server | **prepared, blocked** | part B stages the connect cfg (exec'd: marker test §8.1) and watches the server census; the guest's own socket send then fails with `Error sending outgoing packets: Bad file number` — same lv2 gap as #4 (W5-A), plus a dead `sleep` scheduler (W5-B) |
+| 4 | RPCS3-booted `ac_server.self` answers a host probe | **PASS (was W5-A's)** | guest reaches `dedicated server started` and answers `127.0.0.1:28762/28764` with a valid protocol-1300 pong — `docs/server-port.md` §10.4 (M1 closed) |
+| 5 | RPCS3-booted `ac_client.self` joins a host server | **PASS** | `scripts/netplay-rpcs3-test.sh --only b` → client TTY `connected to server`, server census `{"players": 1, "namelist": ["unarmed"], "map": "ac_arctic2"}`, server log `[127.0.0.1] client connected` / `unarmed logged in (default)` (§11.4) |
 | 6 | cross-play with retail PC clients | **expected, unproven** | the same wire format and the same `mandatory_auth` switch a retail server uses; AC3DS ships cross-play on stock 1300 (`docs/feasibility-notes.md`) |
 
-Stages 1–2 are re-runnable at any time on this machine; 4–5 depend on the PS3
-bring-up (waves 4/5) and degrade to a printed SKIP with the reason, never to a
-silent pass.
+Stages 1–2 are re-runnable at any time on this machine; 4–5 need the emulator and
+degrade to a printed SKIP with the reason, never to a silent pass. Getting 5 from
+"the guest sends one packet" to "the server has it in its census" took three
+separate defects, all in the *client build*; §11 is the record, in the order
+they appeared.
 
 ## 2. The wire protocol, as we use it
 
@@ -396,13 +399,19 @@ the server never saw, and a SKIP naming the responsible half otherwise.
 
 ## 10. Open items
 
-1. **PS3 net reply path** (§8) — the one blocking item for console netplay; W5-A.
-   Bound ports, no pong. The probe, the script and the expected output are ready.
-2. **RPCS3 client netplay** — prepared (part B) but unproven, and now pinned
-   to two concrete defects (§8.1): the guest's `sleep` scheduler never fires a
-   scheduled command, and its socket send fails with `Bad file number`. The data
-   staging (`config/`+`packages/` under `/dev_hdd0/game/ACPS30001/USRDIR`) is in
-   place and `config -> found, packages -> found` is logged.
+1. **PS3 net reply path** (§8) — **closed in W5-A** (`docs/server-port.md` §10.4:
+   the RPCS3 server answers protocol-1300 probes). The same three ENet redirects
+   are now in the *client* build too, which is what §11.1 is about.
+2. **RPCS3 client netplay** — **closed in W6-B** (§11): the guest joins a host
+   server and the server's own census sees it. What that run cannot show yet is
+   *gameplay*: the client is still on the server's "wrong map" (the map it is
+   told to load, `ac_arctic2`, is not in the staged `packages/`, and
+   `autodownload 0` is staged), so the 3-D world it renders is its local one and
+   no game state has been exchanged on the wire beyond SERVINFO/WELCOME/CONNECT.
+   A "plays" milestone needs (a) the map present on both sides and (b) a frame
+   loop that keeps running (the PASSING run reached frame 5 and `ps3shot`
+   presented a frame, but W6-A's RSX FIFO work is what makes that hold for
+   minutes rather than frames — §11.3).
 3. **Account auth / master server.** A *listed* server (or one with
    `mandatory_auth:1`, the default) still requires a signed-in client: `sk` from
    `config/authprivate.cfg`, signed by the AC master server
@@ -422,3 +431,295 @@ the server never saw, and a SKIP naming the responsible half otherwise.
    being block-buffered in release builds also affects PS3 TTY evidence and any
    future crash triage. A one-line `fflush` in `src/log.cpp` would remove the
    workaround (not this task's file).
+
+## 11. W6-B: the RPCS3 client joins a host server — three defects, in order
+
+The W5-D harness was right about the *shape* of the client problem and wrong
+about two of its three causes. Getting `netplay-rpcs3-test.sh --only b` from
+"the guest executes the staged connect and dies" (§8.1) to **PASS** needed:
+
+| # | symptom | cause | fix (files) |
+|---|---|---|---|
+| 1 | `Error sending outgoing packets: Bad file number` (EBADF), one line per connect attempt | the **client** build never got W5-A's ENet redirects: it sent `sendmsg`/`recvmsg`/`close` to the LV2 *overlay*, which hands `netSendMsg()` the tagged PSL1GHT handle (`0x4000001a`, not 26) and casts newlib's 64-bit `msghdr` to lv2's `net_msghdr`; it also never redirected `socket`/`select` | `build/Makefile.ps3client`, `build/config-client.mk` (§11.1) |
+| 2 | after (1): `Error sending outgoing packets: I/O error` + a per-frame `Error receiving incoming packets: I/O error`; RPCS3 logs `-SYS_NET_ENOTCONN` / `-SYS_NET_EINVAL` and **no bind at all** | ENet's client form of `enet_host_create(NULL, …)` skips `enet_socket_bind()` (POSIX binds implicitly on the first send; **lv2 does not**), and ENet never calls `connect()` either — lv2's `netSendMsg()`/`netRecvMsg()` refuse an unbound/unconnected socket even when the msghdr names a destination | `src/client.cpp` (§11.2) |
+| 3 | `sleep`-scheduled commands in `autoexec.cfg` "never fire" (W5-D §8.1) | **not a scheduler bug**: the frame loop was dead (RSX FIFO wedge) and/or the socket layer failed, so `updateworld()` was never reached often enough. Measured: scheduled commands *do* fire, and a staged `sleep 8000 "connectadmin …"` fires at the 5th frame (§11.3) | no code change; `src/clientgame.cpp` only gained the bounded `ACPS3-LOOP:` trace |
+
+### 11.1 Defect 1: the client build was missing W5-A's ENet redirects
+
+`build/Makefile.ps3` (server) and `build/Makefile.ps3client` (client) had drifted:
+the server redirected `sendmsg`/`recvmsg`/`close` to the lv2 bridges in
+`src/tools.cpp` and added `-Dsocket=acps3_enet_socket -Dselect=acps3_enet_select`;
+the client still pointed those three at `scripts/enet-ps3-compat`, and had no
+`socket`/`select` redirect. The client rule is now the server's list verbatim:
+
+```make
+# (a) the overlay's sockaddr fixes: sin_len, missing sendmsg/recvmsg in libnet.a
+-Dbind=enet_ps3_bind -Dconnect=enet_ps3_connect -Daccept=enet_ps3_accept
+-Dsendto=enet_ps3_sendto -Drecvfrom=enet_ps3_recvfrom
+-Dgetsockname=enet_ps3_getsockname -Dgetpeername=enet_ps3_getpeername
+# (b) W6-B / W5-A runtime fixes: these go to src/tools.cpp, not the overlay
+-Dsendmsg=acps3_sendmsg -Drecvmsg=acps3_recvmsg -Dclose=acps3_socketclose
+-Dsocket=acps3_enet_socket -Dselect=acps3_enet_select
+```
+
+Why each one matters is in `docs/server-port.md` §10.3 (items 6-8); the client
+symptom that proved it was the `Bad file number` pair. Two checks on the built
+ELF, either of which would have caught the drift:
+
+```text
+$ ppu-objdump -dr build/out/ps3client/obj/enet_unix.o | grep -E 'R_PPC64_REL24.*(acps3_|enet_ps3_)'
+         f8: R_PPC64_REL24   acps3_enet_select     <- enet_socketset_select
+         a0: R_PPC64_REL24   acps3_recvmsg          <- enet_socket_receive
+         6c: R_PPC64_REL24   acps3_sendmsg          <- enet_socket_send
+         64: R_PPC64_REL24   enet_ps3_accept
+         58: R_PPC64_REL24   acps3_recvmsg
+         4c: R_PPC64_REL24   acps3_enet_select      <- enet_socket_wait
+         40: R_PPC64_REL24   enet_ps3_bind
+         3c: R_PPC64_REL24   enet_ps3_connect
+         28: R_PPC64_REL24   enet_ps3_accept
+         24: R_PPC64_REL24   acps3_enet_socket      <- enet_socket_create
+         14: R_PPC64_REL24   acps3_socketclose
+$ ppu-nm build/out/ps3client/ac_client.elf | grep -E ' acps3_(enet_select|enet_socket|sendmsg|recvmsg|socketclose)$'
+000000000031d258 T acps3_enet_select
+000000000031d240 T acps3_enet_socket
+000000000031d2a0 T acps3_recvmsg
+000000000031d288 T acps3_sendmsg
+000000000031d2b8 T acps3_socketclose
+$ ppu-nm -u build/out/ps3client/ac_client.elf      # (no output: no undefined symbols)
+```
+
+The handles ENet hands to `select()` are therefore plain lv2 fds (`socket+1` is
+27, not `0x4000001b`), and `FD_SET`'s `socket >> 6` indexes word 0 — the layout
+`sys_net_select()` reads. `-DFD_SET=…` still cannot be used (`<sys/select.h>`
+re-defines the macro after the command line), which is why the *handle* is what
+gets fixed.
+
+Three build-config changes came with it (`build/config-client.mk`):
+
+* **`-DACPS3_POSIX_SHIMS`** — the client had no working `nanosleep()`
+  (PSL1GHT's newlib stub), which matters because `src/tools.cpp`'s PS3
+  semaphore path (W5-A: `sem_trywait()` + `sl_sleep(1)`) sleeps on every wait.
+  It is also what pulls `<errno.h>` into `tools.cpp` through `ps3platform.h`
+  (`<time.h>`/`<pthread.h>`), which that file's new lv2 bridges need and the
+  client build lacked — the alternative was editing a file this wave does not
+  own.
+* **`PS3_CLIENT_BRINGUP_DEBUG`** (default 1) → `-DACPS3_THREAD_DEBUG`
+  `-DACPS3_CLIENT_LOOP_DEBUG`: the client-side twin of the server's
+  `PS3_BRINGUP_DEBUG`. It prints `ACPS3-THR:`/`ACPS3-TOD:`/`ACPS3-SEL:` lines
+  from `src/tools.cpp` (write(1, …), no stdio) and the bounded `ACPS3-LOOP:`
+  line from `src/clientgame.cpp`. `make … PS3_CLIENT_BRINGUP_DEBUG=0` builds the
+  quiet release binary. It also happens to be required to *compile*
+  `src/server.cpp` for the client: W5-A left one `acps3_debugputval()` call
+  guarded only by `#ifdef PS3` (client build ⇒ undeclared).
+* **`-MMD -MP`** plus a `$(CLIENT_MAKEFILE)` dependency (the *first* word of
+  `MAKEFILE_LIST`): header edits now rebuild, and a `-D` change still rebuilds
+  everything (the makefile is a prerequisite of every object) **without**
+  rebuilding the world on every `make` — the `-include`d `.d` files land in
+  `MAKEFILE_LIST`, so naming that variable would make every object depend on
+  every other object's `.d` file.
+
+### 11.2 Defect 2: lv2 needs the client's ENet socket bound *and* connected
+
+With (1) in place the send error changed from `Bad file number` to
+`I/O error`, i.e. the call now reached lv2 and came back with something the
+`net_errno` table in `src/tools.cpp` does not name (its `default:` maps to
+`EIO`). RPCS3's own log names it exactly (`build-ps3-logs/w6b/part-b-defect2/`):
+
+```text
+sys_net_bnet_socket(family=INET, type=DGRAM, protocol=IPPROTO_IP)
+sys_net_bnet_setsockopt(s=25, …, SO_NBIO)      <- ENet: NONBLOCK, BROADCAST, RCVBUF, SNDBUF
+sys_net_bnet_setsockopt(s=25, …, SO_BROADCAST)
+sys_net_bnet_setsockopt(s=25, …, SO_RCVBUF)
+sys_net_bnet_setsockopt(s=25, …, SO_SNDBUF)
+sys_net_bnet_sendmsg(s=25, …)   -> SYS: 'sys_net_bnet_sendmsg' failed with -SYS_NET_ENOTCONN
+sys_net_bnet_recvfrom(s=25, …)  -> SYS: 'sys_net_bnet_recvfrom' failed with -SYS_NET_EINVAL
+                                 (and *no* sys_net_bnet_bind and no connect on s=25 at all)
+```
+
+`enet_host_create(NULL, …)` is ENet's client form and deliberately skips
+`enet_socket_bind()` (POSIX binds a UDP socket implicitly on the first send);
+ENet's client path never calls `connect()` either. On lv2 both matter: an
+unbound socket cannot receive, and `netSendMsg()` on an unconnected one fails
+even though the msghdr carries the destination. `src/client.cpp` now does
+explicitly what POSIX does implicitly, under `#ifdef PS3` only:
+
+```cpp
+    ENetAddress anyaddress;            // INADDR_ANY:0 -> ENet's *server* branch,
+    anyaddress.host = ENET_HOST_ANY;   // i.e. enet_socket_bind() to an ephemeral port
+    anyaddress.port = 0;
+    clienthost = enet_host_create(&anyaddress, 2, 3, 0, 0);
+    ...
+    connpeer = enet_host_connect(clienthost, &address, 3, 0);
+    if(address.host != ENET_HOST_BROADCAST)
+        enet_socket_connect(clienthost->socket, &address);   // default peer, UDP semantics
+```
+
+`SO_BROADCAST` is set by ENet on both branches, so `lanconnect` still builds a
+broadcast host; a broadcast address cannot be `connect()`ed and is skipped
+(that path is inert over the emulator's NAT anyway, §10 item 5). After the fix
+the same run logs `sys_net_bnet_bind(s=25)` once, `sys_net_bnet_connect(s=25)`
+twice and **14 `sys_net_bnet_sendmsg(s=25)` with no failure line** — the greps
+are quoted in §11.4.
+
+### 11.3 Defect 3: the `sleep` scheduler works; the frame loop was what died
+
+W5-D measured "`sleep`-scheduled commands never fire in the guest" (§8.1) and
+filed it against `src/clientgame.cpp updateworld()`/`lastmillis`. The bounded
+trace added there answers the question in one line per frame. This is W6-A's run
+of the W6-B binary, i.e. the RSX FIFO bug still present (the guest wedges on its
+first rendered frame):
+
+```text
+init: mainloop
+ACPS3-LOOP: frame 1 curtime 4439 lastmillis 4439 totalmillis 4439 sleeps 2
+ACPS3-LOOP: frame 2 curtime 20   lastmillis 4459 totalmillis 4459 sleeps 0   <- 2 schedules FIRED
+ACPS3-LOOP: frame 3 curtime 1556 lastmillis 6015 totalmillis 6015 sleeps 2
+ACPS3-LOOP: frame 4 curtime 5    lastmillis 6020 totalmillis 6020 sleeps 1
+[ps3gl] FIFO frame 1: ... put=6528 get=6528 ref=0xffffffff                   <- then nothing: RSX wedge
+```
+
+So `lastmillis` advances (4439 → 6020), the pending-`sleeps` counter drops
+2 → 0 (those commands ran), and the loop simply **stops** a frame later, inside
+`gl_drawframe()`. A `sleep 8000` scheduled at init is due once `lastmillis`
+passes 8000, so it needs a loop that survives five frames — which the PASSING
+run does:
+
+```text
+ACPS3-LOOP: frame 5 curtime 5758 lastmillis 8556 totalmillis 8556 sleeps 1
+attempting to adminconnect to 127.0.0.1:28771      <- the staged sleep 8000, at lastmillis 8556
+```
+
+Nothing in the time path needed changing: the guest's clock is
+`sysGetCurrentTime()`, reached through the `gettimeofday()` that `src/tools.cpp`
+provides for ENet (`ACPS3-TOD: rc 0`, `sec 1796440547` in every run), and
+`lastmillis`/`totalmillis` are driven by `SDL_GetTicks()` in the frame loop,
+which works on SDL_PSL1GHT. `sysGetTimebaseFrequency()` — the call that eats
+`r1` on this toolchain (`docs/server-port.md` §10.3 item 4) — is on neither path.
+
+### 11.4 The PASS run
+
+```bash
+scripts/netplay-rpcs3-test.sh --only b -t 200
+```
+
+```text
+== part B: host server -> PS3 client ===============================
+  host server up on UDP 28771 (probe 28772):
+    pong from 127.0.0.1:28772 (attempt 1, 16 bytes, request 01010101)   protocol 1300
+  staged .../ACPS30001/USRDIR/config/autoexec.cfg (appended):
+    connectadmin 127.0.0.1 28771
+    sleep 8000 "connectadmin 127.0.0.1 28771" 1
+  guest TTY markers:
+    ACPS3: platform init on PS3 (PSL1GHT), build Dec  5 2026 02:58:46
+    ACPS3:   config -> found, packages -> found
+    ACPS3: netInitialize() = 0
+    ACPS3: platform ready
+    attempting to adminconnect to 127.0.0.1:28771
+    init: localconnect
+    connected to server
+    (96 TTY lines)
+RESULT: PASS  part B: the RPCS3 client joined the host server (server census shows players>=1)
+    {"attempts": 1, "bytes": 35, "desc": "", "from": "127.0.0.1:28772",
+     "hex": "01010101018014050f010a61635f617263746963320000080001756e61726d65640000",
+     "map": "ac_arctic2", "maxclients": 8, "minremain": 10, "mode": 15, "mode_name": "KTF",
+     "namelist": ["unarmed"], "players": 1, "pongflags": 0, "protocol": 1300,
+     "query": 1, "query_name": "namelist", "request": "0101010101"}
+    server: [127.0.0.1] client connected (--)
+```
+
+The `build ... 02:58:46` in the first line is the platform layer's own
+`__DATE__ __TIME__` (`src/ps3platform.cpp`, which did not change); the client
+translation units carrying the fixes are newer. What the census line *is*: an
+`EXTPING_NAMELIST` query that the **host server answered about itself** after the
+guest joined — `players: 1` (the guest), `namelist: ["unarmed"]` (its AC name),
+`map: ac_arctic2`, `mode: 15` (KTF) — the server's own view of its client list,
+not anything the client claimed. The server's syslog ledger of the same session
+has the AC-level handshake:
+
+```text
+<182>AssaultCube[local#28771]: [127.0.0.1] client connected (--)
+<182>AssaultCube[local#28771]: [127.0.0.1] unarmed logged in (default), AC: -1302|1484
+<182>AssaultCube[local#28771]: [127.0.0.1] unarmed is on the wrong map: revision 0/0
+```
+
+`client connected` is the ENet CONNECT; `logged in (default)` is
+`SV_SERVINFO_RESPONSE` + `SV_CONNECT` accepted with `mandatory_auth:0` (§5) — a
+**complete protocol-1300 join**. `is on the wrong map` is expected and is the
+next milestone, not a netplay defect: the server is running `ac_arctic2` (KTF,
+from its own `maprot`) and the staged `packages/` does not contain it —
+
+```text
+could not read map packages/maps/ac_arctic2.cgz
+```
+
+— while the client's `autodownload 0` (staged by the harness) stops it fetching
+the map. So the guest renders its own local map while being a full player on the
+server.
+
+The guest log's own view of the socket path (grep of that run's `RPCS3.log`;
+the file is kept, gitignored, at `build-ps3-logs/w6b/part-b-pass/RPCS3.log`):
+
+```text
+$ grep -oE 'sys_net_bnet_(socket|bind|connect|sendmsg|sendto|recvfrom|close)\(s=[0-9]+' RPCS3.log | sort | uniq -c
+      1 sys_net_bnet_bind(s=25        <- new: ENet's host socket is bound now
+      1 sys_net_bnet_close(s=24
+      2 sys_net_bnet_connect(s=25     <- new: connected to 127.0.0.1:28771
+     14 sys_net_bnet_sendmsg(s=25     <- 14 protocol commands, none failed
+$ grep -E 'sys_net_bnet.*failed with' RPCS3.log
+·E ... sys_net_bnet_connect' failed with 0xffffffcf : -SYS_NET_EADDRNOTAVAIL [1]
+$ grep -c 'Access violation' RPCS3.log
+0
+```
+
+(The one failure is socket 24, the media-server/HTTP path trying to connect to
+`0.0.0.0` because the guest has no DNS — pre-existing and unrelated.)
+
+Artefacts: `build-ps3-logs/w6b/part-b-pass/` (`TTY.log`, `probe-census.txt`,
+`server-syslog.log`, `summary.txt`, `transcript-*.txt`) and
+`build-ps3-logs/w6b/part-b-defect2/` (the pre-fix run, same layout, i.e. the
+`-SYS_NET_ENOTCONN`/`-SYS_NET_EINVAL` evidence of §11.2). The SELF that booted
+in that run is `build/out/ps3client/ac_client.self`, 1 716 352 bytes, sha256
+`4e17fedb3b0daca50e58825a2b940ead300e17fdc6b5f2fee5de337bcb17d09d`;
+`build-ps3-logs/w6b/NOTES.md` records it together with the hashes of the
+following (renderer-only) relink, so a re-run can tell whether it booted the
+same binary.
+
+### 11.5 Reproducing, and what is still open
+
+```bash
+# 1. host client + renderer (unchanged by this work, must stay green)
+scripts/host-client-build.sh --no-deps && tools/tests/render_smoke.sh --no-build
+scripts/netplay-host-test.sh                      # host <-> host, all stages
+
+# 2. the two PS3 binaries
+scripts/wsl.sh -c 'make -f build/Makefile.ps3 self'
+scripts/wsl.sh -c 'make -f build/Makefile.ps3client all'
+scripts/wsl.sh -c 'make -f build/Makefile.ps3client check'   # sections, no undefined syms
+
+# 3. across the emulator boundary (needs the user's RPCS3 and no other instance)
+scripts/netplay-rpcs3-test.sh                     # parts A + B
+scripts/netplay-rpcs3-test.sh --only b -t 200     # just the client
+```
+
+Open, in the order they block a playable console game:
+
+1. **Map agreement** (§11.4) — the server must run a map the guest has, or the
+   guest must be allowed to fetch it (`autodownload 1`, plus a media server it
+   can actually resolve). For test runs the cheapest fix is a server whose
+   `maprot` is an official map.
+2. **Gameplay on the wire** — with map agreement the next packets (`SV_POS`,
+   `SV_CLIENT`, `c2sinfo`, `SV_SOUND`) start flowing; nothing has exercised them
+   on the console yet. The host↔host test proves the encoding and
+   `docs/endian-audit.md` audits it, but that is the first thing to watch once
+   both sides share a map.
+3. **Frame-loop survival** (§11.3) — W6-A's RSX FIFO work. The PASSING run
+   reached frame 5 and `ps3shot` presented a frame, so the loop now survives
+   longer than it did in W5-D; a run that renders continuously is what makes
+   gameplay observable at all.
+4. **`lanconnect` / LAN discovery over the emulator's NAT** (§10 item 5) — still
+   inert; explicit `connectadmin <host> <port>` is the path that works.
+5. **The ENet overlay should get W5-A's masking** in
+   `scripts/enet-ps3-compat/enet_host_backend.c` (`enet_ps3_sendmsg`,
+   `enet_ps3_recvmsg`, `enet_ps3_socketclose` still pass tagged handles and the
+   64-bit msghdr). Both builds now bypass them, so this is cleanup for the
+   overlay's owner, not a blocker.

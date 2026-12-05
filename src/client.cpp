@@ -87,11 +87,47 @@ void connectserv_(const char *servername, int serverport = 0, const char *passwo
     }
 
     if(!clienthost)
+    {
+#ifdef PS3
+        // enet_host_create(NULL, ...) is ENet's *client* form: it deliberately
+        // skips enet_socket_bind(), because POSIX binds a UDP socket implicitly
+        // on the first send.  lv2 does not, so on the console the client's host
+        // socket stays unbound and every ENet command dies before it reaches the
+        // wire - RPCS3 shows exactly that (docs/netplay.md §11.2):
+        //   sys_net_bnet_sendmsg (s=25)   -> -SYS_NET_ENOTCONN
+        //   sys_net_bnet_recvfrom(s=25)   -> -SYS_NET_EINVAL
+        //   (and no sys_net_bnet_bind at all)
+        // which ENet reports as "Error sending outgoing packets: I/O error" and
+        // a per-frame "Error receiving incoming packets: I/O error".
+        // Passing an explicit INADDR_ANY:0 address takes ENet's *server* branch,
+        // which binds to an ephemeral port: portable, and byte-for-byte what a
+        // POSIX kernel would have done implicitly.  SO_BROADCAST is set on both
+        // branches, so `lanconnect` (ENET_HOST_BROADCAST) is unaffected.
+        ENetAddress anyaddress;
+        anyaddress.host = ENET_HOST_ANY;
+        anyaddress.port = 0;
+        clienthost = enet_host_create(&anyaddress, 2, 3, 0, 0);
+#else
         clienthost = enet_host_create(NULL, 2, 3, 0, 0);
+#endif
+    }
 
     if(clienthost)
     {
         connpeer = enet_host_connect(clienthost, &address, 3, 0);
+#ifdef PS3
+        // Second half of the same lv2 gap: a BSD UDP socket is only "connected"
+        // when the program says so, and lv2's netSendMsg()/netRecvMsg() refuse an
+        // unconnected one even when the msghdr carries a destination (the
+        // ENOTCONN/EINVAL pair above).  ENet's client host never calls connect(),
+        // so do it here: on UDP this only fixes the default peer, and ENet keeps
+        // naming the peer explicitly in every send, so no protocol behaviour
+        // changes.  A broadcast (lanconnect) address cannot be connected to and
+        // is left alone - that path is already documented as inert over the
+        // emulator's NAT (docs/netplay.md §10 open items 5).
+        if(address.host != ENET_HOST_BROADCAST)
+            enet_socket_connect(clienthost->socket, &address);
+#endif
         enet_host_flush(clienthost);
         connmillis = totalmillis;
         connattempts = 0;

@@ -661,6 +661,13 @@ void setupworld(int factor)
     sqr *w = world = new sqr[mipsize];
     memset(world, 0, mipsize*sizeof(sqr));
     loopi(LARGEST_FACTOR*2) { wmip[i] = w; w += cubicsize>>(i*2); }
+#ifdef PS3
+    // Memory audit line (docs/renderer-integration.md 12.5): the one allocation
+    // that scales with map size, printed where it happens so a boot log shows
+    // what a map costs in XDR and which cap was in force.
+    acps3_log("[ps3] world: sfactor %d, %d cubes + mips, %.2f MiB sqr array (cap %d)\n",
+        sfactor, mipsize, mipsize * sizeof(sqr) / (1024.0 * 1024.0), LARGEST_FACTOR);
+#endif
 }
 
 void sqrdefault(sqr *s)

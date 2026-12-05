@@ -31,6 +31,16 @@ void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenu
     if (count <= 0)
         return;
 
+    /* Budget first: a group (state + matrices + textures + program + the draw
+     * itself) must fit inside the command buffer, or librsx drops whichever
+     * command hits `end` and the RSX is left with a stream that does not match
+     * what ps3gl believes it issued -- the R12 desync.  See ps3gl_main.c. */
+    ps3gl_fifo_guard(prim == GL_QUADS || prim == GL_QUAD_STRIP ? "submit/quads"
+                     : prim == GL_TRIANGLES || prim == GL_TRIANGLE_STRIP
+                       || prim == GL_TRIANGLE_FAN || prim == GL_POLYGON
+                       ? "submit/tri" : "submit/other");
+    ps3gl.fifo.group_batches++;
+
     ps3gl_apply_states();
     ps3gl_apply_matrices();
     ps3gl_apply_textures();
@@ -62,6 +72,12 @@ void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenu
                              GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
 
     rsxDrawVertexArray(ctx, gcm_prim, 0, (uint32_t)count);
+
+    /* Front-end checkpoint: one label write per batch, so a frozen FIFO names
+     * the last batch the RSX actually reached (the halo port's technique,
+     * docs/renderer-integration.md §11.5).  One word per batch. */
+    if (ctx)
+        rsxSetWriteCommandLabel(ctx, PS3GL_LABEL_CMD_SERIAL, ++ps3gl.fifo.serial);
 }
 
 void ps3gl_draw_vertices(const ps3gl_vertex_t *verts, int count, GLenum prim)

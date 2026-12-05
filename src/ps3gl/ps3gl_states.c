@@ -512,6 +512,9 @@ void glClear(GLbitfield mask)
 
     if (!ctx || !caps) return;
 
+    ps3gl_fifo_guard("clear");
+    ps3gl_fifo_trace("clear");
+
     rsxSetClearColor(ctx, ps3gl.rs.clear_color);
     /* Z24S8 packed into one word: depth in the top 24 bits, stencil in the low
      * 8 (halo-ps3-port/src/ps3_video.c:296 clears 0xffffff00). */

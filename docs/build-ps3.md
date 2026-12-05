@@ -690,9 +690,11 @@ Determinism, measured (three independent builds, two different SDK installs):
 
 For machines where a local install is impossible (no WSL2, no admin rights,
 corporate proxy…), the whole pipeline fits in a workflow that downloads the
-official prebuilt SDK and builds both samples. Put this in
-`.github/workflows/ps3-build.yml` (the file is *not* created by this task; the
-task that owns CI wiring should add it):
+official prebuilt SDK and builds both samples. The workflow below is the
+samples-only sketch that proved the SDK install path; the release pipeline that
+actually exists in this repo is `.github/workflows/ci.yml`, described in
+**§11.1**, which does the same SDK install plus the host suites, both AC
+cross-builds and the release zip:
 
 ```yaml
 name: ps3-build
@@ -786,6 +788,71 @@ Notes for CI:
   involved.
 * If a runner ever lacks `spu-gcc`, drop the SPU stages: nothing in AC uses
   SPUs yet.
+
+### 11.1 The workflow that ships: `.github/workflows/ci.yml`
+
+Written by W6-D. Three jobs on `ubuntu-latest`; **it has never run on a
+runner** — the YAML is parsed (`python3 -c 'import yaml; yaml.safe_load(...)'`)
+and every `run:` block passes `bash -n`, and that is the whole of the evidence.
+
+| job | what it does | depends on |
+|---|---|---|
+| `host` | apt deps, `git clone` of upstream AC at the pinned commit, `make -f build/Makefile.hostclient all`, then the six gating suites (`endian`, `glshim`, `audio`, `input`, `security`, `shot`) plus a best-effort `audio_integration` and a best-effort Xvfb render smoke | — |
+| `ps3` | `scripts/01-fetch-prebuilt-ps3dev.sh` + `scripts/02-install-prebuilt-ps3dev.sh` (pinned `nightly-2026-11-16`, sha256-checked), then `ac_server.self` and `ac_client.self` | — |
+| `release` | `scripts/package-release.sh --dry-run` then the real run, `make-sfo.py --dump`, archive listing + sha256 | `host`, `ps3` |
+
+Decisions worth knowing, because they are not obvious from the YAML:
+
+* **`vendor/AC` is fetched, not committed** — it is git-ignored, and three of
+  the suites plus the media gate's hash rule need it. The clone is pinned to
+  `13f0d8eea4822dee5c976661218d022be74342e3` (the 1.3.0.2 tree this port was
+  developed against).
+* **`scripts/wsl.sh` is not used on the runner.** `host-client-build.sh`,
+  `host-client-run.sh` and `render_smoke.sh` re-enter WSL through it on
+  non-WSL hosts, so CI calls `make -f build/Makefile.hostclient` and its own
+  inline Xvfb sequence instead.
+* **`tools/tests/input_test.sh` hardcodes `CXX=/c/mingw64/bin/g++`,** so the
+  host job creates that path as a symlink to the runner's `g++`/`gcc`/`ar`
+  rather than editing another wave's script.
+* **`audio_integration_test.sh` is MinGW-only by construction:** it puts
+  `vendor/AC/source/include` first on the include path and that copy's
+  `SDL_config.h` is the *Windows* one (`SDL_VIDEO_DRIVER_WINDOWS` →
+  `#include <windows.h>`). It runs `continue-on-error: true` so the log always
+  says why it is red.
+* **Expected reds come from `src/`, not from CI.** While this was written, the
+  PS3 client link failed (`acps3_debugputval` declared only under
+  `#ifdef ACPS3_THREAD_DEBUG`) and `glshim_test.sh` failed on
+  `const char history[4][16]` in `src/ps3gl/`; both were fixed/being fixed in
+  the tree during wave 6 (`docs/packaging.md` §11.6). A red `ps3`/`glshim` step
+  is therefore the workflow doing its job — check that file first.
+* **`.self` artefacts are not reproducible**, so CI publishes the `.elf`
+  hashes and the release zip's own `SHA256SUMS.txt`/sha256 — never a promise
+  that two runs produce the same SELF (`§10` above).
+
+Reproduce the `host` job locally (inside WSL, which is what the runner
+approximates):
+
+```bash
+make -f build/Makefile.hostclient -j"$(nproc)" all
+sh tools/tests/run_endian_test.sh g++
+sh tools/tests/glshim_test.sh
+sh tools/tests/audio_test.sh
+sh tools/tests/input_test.sh          # needs /c/mingw64/bin/g++ or CC/CXX shims
+sh tools/tests/security_test.sh g++
+sh tools/tests/shot_test.sh
+bash scripts/package-release.sh --dry-run
+```
+
+Measured on the WSL machine with those exact commands (2026-12-05):
+`endian` 393 checks / 0 failures, `audio` ALL TESTS PASSED, `input` 251 checks /
+0 failures, `shot` 2 PNGs re-decoded with 0 mismatches, `security` host pass
+(the ASan/UBSan re-run is skipped when `wsl.exe` is absent, i.e. always on a
+runner), `glshim` red on the `src/ps3gl/` edit described above, and
+`audio_integration` not runnable on Linux at all (next bullet).
+
+The six CI suites are the ones that were *executed* here; the seventh
+(`audio_integration_test.sh`) is the reason the workflow keeps a
+`continue-on-error` step instead of pretending it is portable.
 
 ---
 

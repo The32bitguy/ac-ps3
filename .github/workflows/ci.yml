@@ -1,0 +1,342 @@
+# .github/workflows/ci.yml -- AC-PS3 continuous integration.
+#
+# Three jobs, all on ubuntu-latest:
+#
+#   host     host (Linux) build of the client+server binary and the seven
+#            tools/tests suites: endian, glshim, audio, audio_integration,
+#            input, security, shot.  Plus a best-effort Xvfb render smoke.
+#   ps3      the PS3 toolchain (prebuilt ps3dev nightly, scripts/01+02) and
+#            both cross-built artefacts: ac_server.self, ac_client.self.
+#   release  scripts/package-release.sh -> the engine-only zip + media gate,
+#            uploaded as an artifact.
+#
+# Recipe source: docs/build-ps3.md  §11 (prebuilt SDK install, pinned sha256),
+#                §10 (pin and compare .elf hashes, never .self),
+#                §13 + docs/packaging.md §7 (the media gate).
+#
+# STATUS: written by W6-D, YAML-validated, **NOT executed on a runner yet**.
+# Read "Known limits" at the bottom before trusting a red (or green) build.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# A new push to the same branch cancels the previous run: the PS3 job is the
+# expensive one and its artefacts are only interesting for the newest commit.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Pin (docs/build-ps3.md §10): scripts/02-… verifies this archive's sha256
+  # before extracting it, so the runner cannot be fed a different toolchain.
+  PS3DEV_TAG: nightly-2026-11-16
+  # Upstream AssaultCube is git-ignored (vendor/AC/) and is needed for headers,
+  # the official packages/ tree and the media gate's hash denylist.
+  AC_COMMIT: 13f0d8eea4822dee5c976661218d022be74342e3
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # host: compile the port for Linux and run every host test suite
+  # ---------------------------------------------------------------------------
+  host:
+    name: host build + test suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bzip2 xz-utils python3 zlib1g-dev \
+            libsdl2-dev libsdl2-image-dev libopenal-dev libvorbis-dev \
+            libogg-dev libx11-dev libgl-dev mesa-common-dev \
+            libgl1-mesa-dri libglx-mesa0 xvfb x11-utils fluxbox file
+
+      # run_endian_test.sh, security_test.sh and audio_integration_test.sh
+      # compile against upstream headers, and the render smoke loads official
+      # maps: all three need vendor/AC, which is git-ignored and therefore
+      # absent from a fresh checkout.
+      - name: Fetch pristine upstream AssaultCube (vendor/AC)
+        run: |
+          git clone --quiet https://github.com/assaultcube/AC vendor/AC
+          git -C vendor/AC checkout --quiet "$AC_COMMIT"
+          git -C vendor/AC log -1 --format='vendor/AC at %H %ci'
+          test -d vendor/AC/packages/maps/official -a -d vendor/AC/source/enet
+
+      # input_test.sh assigns CXX=/c/mingw64/bin/g++ unconditionally (it was
+      # written on the Windows host).  Rather than edit another wave's script,
+      # CI makes that path resolve to the runner's own compiler.
+      - name: MinGW path shim for the host tests
+        run: |
+          sudo mkdir -p /c/mingw64/bin
+          for t in gcc g++ ar; do
+            sudo ln -sf "$(command -v "$t")" "/c/mingw64/bin/$t"
+          done
+          ls -l /c/mingw64/bin
+
+      - name: Toolchain versions
+        run: |
+          gcc --version | head -1
+          g++ --version | head -1
+          python3 --version
+
+      # The platform layer's #ifdef PS3 paths, type-checked off-console against
+      # build/ps3stub (no PSL1GHT needed).  Best effort: the stub lags src/ —
+      # at HEAD it lacks SYSMODULE_AUDIO/SYSMODULE_ERR_DUPLICATE, which
+      # src/ps3platform.cpp already uses — so it reports rather than gates.
+      - name: Compile-check the PS3 code path (ps3stub, best effort)
+        continue-on-error: true
+        run: make -f build/Makefile.host ps3syntax CXX=g++ CC=gcc
+
+      - name: Host test suites
+        run: |
+          set -x
+          sh tools/tests/run_endian_test.sh g++
+          sh tools/tests/glshim_test.sh
+          sh tools/tests/audio_test.sh
+          sh tools/tests/input_test.sh
+          sh tools/tests/security_test.sh g++
+          sh tools/tests/shot_test.sh
+
+      # MinGW-only by construction: it compiles AC's own TUs with
+      # -Ivendor/AC/source/include first, and that copy's SDL_config.h is the
+      # *Windows* one (SDL_VIDEO_DRIVER_WINDOWS -> #include <windows.h>), which
+      # is fine on the project's MinGW host and not on a Linux runner.  It stays
+      # in the workflow so the log always says why it is red; fixing it means
+      # changing that suite, not CI.
+      - name: audio_integration (MinGW-hosted suite, best effort)
+        continue-on-error: true
+        run: sh tools/tests/audio_integration_test.sh
+
+      # scripts/host-client-build.sh would do this, but on a non-WSL host it
+      # re-enters WSL through scripts/wsl.sh.  Call make directly instead.
+      - name: Build the host client + server binary
+        run: make -f build/Makefile.hostclient -j"$(nproc)" all
+
+      - name: Host binary sanity (links, runs, --version)
+        run: make -f build/Makefile.hostclient check
+
+      # Best effort: needs Xvfb + fluxbox + llvmpipe and a real map load.  This
+      # is the same sequence scripts/host-client-run.sh performs, inline here
+      # only because that script refuses to run outside WSL.
+      - name: Host client render smoke (Xvfb, best effort)
+        continue-on-error: true
+        run: |
+          set -x
+          RUN="$PWD/build/out/hostclient/run"
+          test -x build/out/hostclient/ac_client
+          mkdir -p "$RUN/profile/config" "$RUN/screenshots"
+          rm -rf "$RUN/config"
+          cp -a vendor/AC/config "$RUN/config"
+          ln -sfn "$PWD/vendor/AC/packages" "$RUN/packages"
+          printf 'showmenuonstartup 0\n' > "$RUN/profile/config/saved.cfg"
+          # autodownload off: the runner has no route to packages.cubers.net and
+          # a regression run has to be deterministic.
+          printf 'autodownload 0\n' > "$RUN/regress-preinit.cfg"
+          printf 'screenshottype 2\nscreenshotscale 1\n' > "$RUN/regress-session.cfg"
+          printf 'sleep 9000 "screenshot ci_smoke" 0\nsleep 20000 "quit" 0\n' \
+            >> "$RUN/regress-session.cfg"
+          cd "$RUN"
+          # A window manager is required: without one SDL never reaches the
+          # state where AC renders (docs/host-client.md).
+          timeout 180 xvfb-run -a -s "-screen 0 1120x928x24" bash -c '
+            export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+            export ALSOFT_DRIVERS=null SDL_AUDIODRIVER=dummy
+            fluxbox >/dev/null 2>&1 &
+            sleep 2
+            HOME="$PWD/profile" timeout 120 ../ac_client \
+              -t0 -v0 -w1024 -h768 --home="$PWD/profile" \
+              --loadmap=ac_desert --init="$PWD/regress-preinit.cfg" \
+              "-eexec regress-session.cfg"
+          ' > smoke.log 2>&1 || true
+          tail -40 smoke.log
+          ls -l "$RUN/profile/screenshots" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-build
+          if-no-files-found: warn
+          path: |
+            build/out/hostclient/ac_client
+            build/out/hostclient/run/smoke.log
+            build/out/hostclient/run/profile/screenshots/*.png
+
+  # ---------------------------------------------------------------------------
+  # ps3: prebuilt SDK + both cross builds
+  # ---------------------------------------------------------------------------
+  ps3:
+    name: PS3 toolchain + SELFs
+    runs-on: ubuntu-latest
+    env:
+      # Outside the checkout, so the workspace stays clean and the SDK can be
+      # cached on its own.
+      PS3DEV: ${{ runner.temp }}/ps3dev
+      PSL1GHT: ${{ runner.temp }}/ps3dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bzip2 xz-utils python3 libncurses-dev zlib1g-dev curl
+
+      # ~300 MB.  scripts/02-… verifies the pinned sha256 before extracting, so
+      # a poisoned cache fails the job instead of silently changing the SDK.
+      - name: Cache prebuilt ps3dev SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.PS3DEV }}
+            ${{ runner.temp }}/ps3dev-cache
+          key: ps3dev-${{ env.PS3DEV_TAG }}-linux-X64-${{ hashFiles('scripts/02-install-prebuilt-ps3dev.sh') }}
+
+      - name: Install prebuilt ps3dev SDK (scripts/01 + 02)
+        env:
+          PS3DEV_CACHE: ${{ runner.temp }}/ps3dev-cache
+        run: |
+          bash scripts/01-fetch-prebuilt-ps3dev.sh "$PS3DEV_TAG" "$PS3DEV_CACHE"
+          bash scripts/02-install-prebuilt-ps3dev.sh "$PS3DEV" "$PS3DEV_TAG"
+          echo "PS3DEV=$PS3DEV"
+
+      - name: Toolchain smoke test
+        run: |
+          "$PS3DEV/ppu/bin/ppu-gcc" --version | head -1
+          "$PS3DEV/ppu/bin/ppu-g++" --version | head -1
+          "$PS3DEV/ppu/bin/ppu-ld" --version | head -1
+          for t in make_self fself sprxlinker cgcomp; do
+            test -x "$PS3DEV/bin/$t" || { echo "missing $t"; exit 1; }
+          done
+
+      - name: Fetch pristine upstream AssaultCube (vendor/AC)
+        run: |
+          git clone --quiet https://github.com/assaultcube/AC vendor/AC
+          git -C vendor/AC checkout --quiet "$AC_COMMIT"
+
+      # docs/build-ps3.md §10: .self is not reproducible (make_self/fself pad
+      # with fresh random bytes), so the ELF hashes are the ones to compare.
+      - name: Build ac_server.self (dedicated server)
+        run: |
+          make -f build/Makefile.ps3 -j"$(nproc)" \
+            PS3DEV="$PS3DEV" PSL1GHT="$PS3DEV" self
+          test -s build/out/ps3/ac_server.self
+          sha256sum build/out/ps3/ac_server.elf build/out/ps3/ac_server.self
+          "$PS3DEV/ppu/bin/ppu-objdump" -f build/out/ps3/ac_server.elf | head -12
+
+      # NOTE: at HEAD this step needs the src/tools.h fix listed in
+      # docs/packaging.md §10/§11: server.cpp calls acps3_debugputval(), which
+      # is declared only under #ifdef ACPS3_THREAD_DEBUG - defined by
+      # build/Makefile.ps3, not by build/Makefile.ps3client.  Until that
+      # declaration moves out of the #ifdef, the client build fails here.
+      - name: Build ac_client.self (client)
+        run: |
+          make -f build/Makefile.ps3client -j"$(nproc)" \
+            PS3DEV="$PS3DEV" PSL1GHT="$PS3DEV" self
+          test -s build/out/ps3client/ac_client.self
+          sha256sum build/out/ps3client/ac_client.elf build/out/ps3client/ac_client.self
+          "$PS3DEV/ppu/bin/ppu-objdump" -f build/out/ps3client/ac_client.elf | head -12
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps3-binaries
+          if-no-files-found: error
+          path: |
+            build/out/ps3/ac_server.elf
+            build/out/ps3/ac_server.self
+            build/out/ps3client/ac_client.elf
+            build/out/ps3client/ac_client.self
+            build/out/ps3client/ac_client.fake.self
+            build-ps3-logs/
+
+  # ---------------------------------------------------------------------------
+  # release: engine-only zip + media gate
+  # ---------------------------------------------------------------------------
+  release:
+    name: engine-only release zip
+    needs: [host, ps3]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3 zlib1g-dev
+
+      # upload-artifact keeps the paths relative to the workspace, so unpack at
+      # the workspace root and the script finds build/out/ps3[client]/*.self.
+      - uses: actions/download-artifact@v4
+        with:
+          name: ps3-binaries
+          path: .
+
+      # The hash rule of the media gate (docs/packaging.md §7.1) needs the
+      # official tree to compare against; without it the gate still runs the
+      # path and name rules but reports the fingerprints as "not verified".
+      - name: Fetch pristine upstream AssaultCube (vendor/AC)
+        run: |
+          git clone --quiet https://github.com/assaultcube/AC vendor/AC
+          git -C vendor/AC checkout --quiet "$AC_COMMIT"
+
+      - name: Assemble the release (dry run first)
+        run: |
+          chmod +x scripts/package-release.sh scripts/make-sfo.py
+          bash scripts/package-release.sh --dry-run
+
+      - name: Assemble the release
+        run: bash scripts/package-release.sh | tee release.log
+
+      - name: Verify PARAM.SFO, archive contents and hashes
+        run: |
+          python3 scripts/make-sfo.py --dump \
+            build/out/release/ac-ps3-1.0.0-engine-only/ACPS30001/PARAM.SFO
+          python3 scripts/make-sfo.py --dump \
+            build/out/release/ac-ps3-1.0.0-engine-only/ACPS30002/PARAM.SFO
+          python3 - <<'PY'
+          import hashlib
+          import sys
+          import zipfile
+
+          path = "build/out/release/ac-ps3-1.0.0-engine-only.zip"
+          with zipfile.ZipFile(path) as archive:
+              names = sorted(archive.namelist())
+          print("%d entries in %s" % (len(names), path))
+          for name in names:
+              print("  " + name)
+          digest = hashlib.sha256()
+          with open(path, "rb") as handle:
+              for block in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(block)
+          print("sha256 %s" % digest.hexdigest())
+          if len(names) != 11:
+              sys.exit("expected 11 entries, got %d" % len(names))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ac-ps3-engine-only-release
+          if-no-files-found: error
+          path: |
+            build/out/release/ac-ps3-*-engine-only.zip
+            build/out/release/ac-ps3-*-engine-only/SHA256SUMS.txt
+            release.log
+
+# Known limits of this workflow (state them rather than discover them):
+#
+#   * Never executed on a runner.  The YAML is parsed (python3 -c 'yaml.safe_load')
+#     and the shell steps were reviewed, but no GitHub job has run them
+#     (W6-D, docs/build-ps3.md §11.1).
+#   * The ac_client.self step is red until src/tools.h moves
+#     acps3_debugput()/acps3_debugputval() out of #ifdef ACPS3_THREAD_DEBUG.
+#   * No RPCS3 and no console: nothing here proves the SELFs boot.
+#   * .self artefacts are not reproducible (make_self/fself padding); only the
+#     .elf hashes and the release zip's own SHA256SUMS.txt are comparable
+#     between runs.

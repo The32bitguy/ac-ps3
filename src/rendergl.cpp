@@ -130,6 +130,22 @@ void gl_checkextensions()
         extern int waterreflect, waterrefract;
         waterreflect = waterrefract = 0;
     }
+#ifdef PS3
+    {
+        // A console boot has no `/glext` to interrogate afterwards, so the water
+        // gate decision is recorded once, here.  ps3gl puts
+        // GL_ARB_fragment_program in its extension string only when its four
+        // water fragment programs really loaded (ps3gl_states.c,
+        // ps3gl_shaders_water_ready()), and AC force-disables both water passes
+        // without it.  This line tells a ps3shot PNG comparison whether a
+        // missing reflection was the gate or the draw.  See
+        // docs/renderer-integration.md 12.3.
+        extern int waterreflect, waterrefract;
+        acps3_log("[ps3] water gate: reflect %d refract %d (GL_ARB_fragment_program: %s)\n",
+            waterreflect, waterrefract,
+            hasext(exts, "GL_ARB_fragment_program") ? "yes" : "no");
+    }
+#endif
 
 #ifdef WIN32
     if(strstr(vendor, "S3 Graphics"))
@@ -1019,12 +1035,29 @@ float depthcorrect(float d)
 
 void readdepth(int w, int h, vec &pos)
 {
+#ifdef PS3
+    // ps3gl has no depth readback: its glReadPixels() converts the RSX colour
+    // buffer (GL_RGB/GL_UNSIGNED_BYTE) and logs a warning plus returns for every
+    // other format.  Keeping the call would write one TTY line per frame and
+    // leave `cursordepth` at its initial 0.9, so every hit test built on
+    // `worldpos` (weapon.cpp:377/1048, world.cpp:185, clientgame.cpp:685) would
+    // aim 0.9 units in front of the camera.  Instead, walk the map along the
+    // view ray: `camdir` is the unit view direction read back from the modelview
+    // matrix in readmatrices(), and intersectgeometry() shortens the segment to
+    // the first surface -- the same target point the depth readback produced,
+    // and the replacement the comment above recommends for drivers that break
+    // glReadPixels().
+    (void)w; (void)h;
+    pos = vec(camdir).mul(float(farplane)).add(camera1->o);
+    intersectgeometry(camera1->o, pos);
+#else
     glReadPixels(w/2, h/2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &cursordepth);
     vec screen(0, 0, depthcorrect(cursordepth)*2 - 1);
     vec4 world;
     invmvpmatrix.transform(screen, world);
     pos = vec(world.x, world.y, world.z).div(world.w);
     intersectgeometry(camera1->o, pos);
+#endif
 }
 
 VARP(ignoreoverride_nowaterreflect, 0, 0, 1);
@@ -1032,8 +1065,55 @@ VARP(ignoreoverride_nostencilshadows, 0, 0, 1);
 
 int effective_stencilshadow = 0;
 
+#ifdef PS3
+/* ------------------------------------------------------------------------- */
+/* frame-time budget (W6-C)                                                   */
+/* ------------------------------------------------------------------------- */
+/* One TTY/log line every 120 rendered frames:
+ *
+ *   [ps3perf] 120 frames: frame avg 33.45 ms (29.9 fps, min 28 max 61), draw avg 9.87 ms (max 14.20)
+ *
+ * `frame` is the wall time between two gl_drawframe() calls, i.e. what main.cpp
+ * passes in as `elapsed`; `draw` is the PPU time spent inside gl_drawframe().
+ * The RSX is asynchronous, so `draw` is command building and the difference up
+ * to `frame` is vsync, RSX drain, network and audio.  Compile it away with
+ * -DPS3_FRAMESTATS=0 (build/config-client.mk) or by editing the default below. */
+#ifndef PS3_FRAMESTATS
+    #define PS3_FRAMESTATS 1
+#endif
+
+#if PS3_FRAMESTATS
+#define PS3PERF_FRAMES 120
+static int ps3perf_frames = 0, ps3perf_framemin = 1 << 30, ps3perf_framemax = 0;
+static float ps3perf_framesum = 0.0f, ps3perf_drawsum = 0.0f, ps3perf_drawmax = 0.0f;
+
+static void ps3perf_frame(int elapsed, float drawms)
+{
+    ps3perf_frames++;
+    ps3perf_framesum += (float)elapsed;
+    if(elapsed < ps3perf_framemin) ps3perf_framemin = elapsed;
+    if(elapsed > ps3perf_framemax) ps3perf_framemax = elapsed;
+    ps3perf_drawsum += drawms;
+    if(drawms > ps3perf_drawmax) ps3perf_drawmax = drawms;
+    if(ps3perf_frames < PS3PERF_FRAMES) return;
+
+    float framems = ps3perf_framesum / ps3perf_frames, drawms_avg = ps3perf_drawsum / ps3perf_frames;
+    acps3_log("[ps3perf] %d frames: frame avg %.2f ms (%.1f fps, min %d max %d), draw avg %.2f ms (max %.2f)\n",
+        ps3perf_frames, framems, framems > 0.0f ? 1000.0f / framems : 0.0f,
+        ps3perf_framemin, ps3perf_framemax, drawms_avg, ps3perf_drawmax);
+    ps3perf_frames = 0;
+    ps3perf_framesum = ps3perf_drawsum = ps3perf_drawmax = 0.0f;
+    ps3perf_framemin = 1 << 30;
+    ps3perf_framemax = 0;
+}
+#endif
+#endif
+
 void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
 {
+#if defined(PS3) && PS3_FRAMESTATS
+    unsigned long long ps3perf_start = acps3_microseconds();
+#endif
     extern int mapoverride_nostencilshadows, mapoverride_nowaterreflect;
     effective_stencilshadow = mapoverride_nostencilshadows && !ignoreoverride_nostencilshadows ? 0 : stencilshadow;
     bool effective_waterreflect = waterreflect && !editmode && (!mapoverride_nowaterreflect || ignoreoverride_nowaterreflect);
@@ -1180,5 +1260,9 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     glEnable(GL_FOG);
 
     undodynlights();
+
+#if defined(PS3) && PS3_FRAMESTATS
+    ps3perf_frame(elapsed, float(acps3_microseconds() - ps3perf_start) / 1000.0f);
+#endif
 }
 

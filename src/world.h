@@ -164,7 +164,22 @@ struct mapareastats_s
 #define S(x,y) SW(world,x,y)            // convenient lookup of a lowest mip cube
 #define SMALLEST_FACTOR 6               // determines number of mips there can be
 #define DEFAULT_FACTOR 8
+#ifdef PS3
+// The world is one flat `sqr` array of (1<<sfactor)^2 * 134/100 cubes of 16 bytes
+// (world.cpp:setupworld), so sfactor 11 is a single 85.8 MiB allocation and
+// sfactor 9 is 5.36 MiB.  Inside the console's 256 MiB XDR budget -- next to the
+// 32 MiB ps3gl vertex ring, the texture cache and the RSX host buffer -- 11 is not
+// reachable and a failed `new` aborts the build (-fno-exceptions), so the PS3 cap
+// is 9.  Nothing official needs more: all 44 shipped maps are sfactor 7..9
+// (36x8, 3x9, 5x7).  worldio.cpp:985 rejects a larger file with "illegal map
+// size" and empty_world() clamps newmap/mapenlarge to this value, so the cap
+// turns an impossible allocation into a clean load error.  Not a protocol
+// constant: entitystats (the only LARGEST_FACTOR-sized structure that is filled
+// from a map) never crosses the wire -- rateentitystats() is #if 0 in tools.cpp.
+#define LARGEST_FACTOR 9                // 10 is already insane; see docs/renderer-integration.md 12.5
+#else
 #define LARGEST_FACTOR 11               // 10 is already insane
+#endif
 #define MAXENTITIES 65535
 #define MAXHEADEREXTRA (1<<20)
 #define SOLID(x) ((x)->type==SOLID)

@@ -136,10 +136,10 @@ in an unmodified upstream build with g++ 13.
 
 ### 4.2 Run — rendered map frame
 
-`build-ps3-logs/host-client/ac_client_smoke.png` (1024×768, 1 035 220 bytes) is
+`build-ps3-logs/host-client/ac_client_smoke.png` (1024×768, 1 180 959 bytes) is
 the artefact of `scripts/host-client-run.sh`: AC standing in `ac_desert` — brick
 walls, crates, the lit interior, shotgun viewmodel, HUD (health 100 / MTP-57 ammo
-20+40), minimap, `fps 129` — with the console echo and the main menu on top. The
+20+40), minimap, `fps 85` — with the console echo and the main menu on top. The
 map was loaded by the script (`--loadmap=ac_desert`), not by hand.
 
 ```
@@ -148,15 +148,15 @@ $ scripts/host-client-run.sh
 == running host client (map ac_desert) ==================================
 == waiting for a rendered frame (budget 150s) =================
    probe: 295 distinct colours, top colour 90% of the frame    <- empty X screen
-   probe: 16780 distinct colours, top colour 1% of the frame   <- rendered map
-== captured: X11 window grab (16780 colours, top 1%) -> build-ps3-logs/host-client/ac_client_smoke.png
+   probe: 52316 distinct colours, top colour 1% of the frame   <- rendered map
+== captured: X11 window grab (52316 colours, top 1%) -> build-ps3-logs/host-client/ac_client_smoke.png
 == artefact: build-ps3-logs/host-client/ac_client_smoke.png
--rwxrwxrwx 1 root root 1035220 ... ac_client_smoke.png
+-rwxrwxrwx 1 root root 1180959 ... ac_client_smoke.png
 ```
 
 The frame depends on where the player spawns and which menus are up, so the
 colour count varies between runs: 16 780 – 58 843 distinct colours observed over
-six runs of the same script (a bare-Xvfb loading screen is 1 295 colours, 91 %
+seven runs of the same script (a bare-Xvfb loading screen is 1 295 colours, 91 %
 pure black; an empty X screen ~300 colours at 90 %). The assertion thresholds are
 chosen to accept every real frame above and still reject those two.
 
@@ -200,14 +200,14 @@ $ tools/tests/render_smoke.sh
 == 2/5 run (headless, Xvfb + Mesa software rasteriser) ==============
 ...
 == 3/5 artefact ====================================================
-  PASS  PNG exists, 1035220 bytes (> 20000)
+  PASS  PNG exists, 1180959 bytes (> 20000)
   PASS  PNG signature ok
 == 4/5 image content ===============================================
-  image: 1024x768, 16780 distinct colours, most common colour (0, 0, 0) covers 1.0% of the frame
-  PASS  16780 distinct colours (>= 256)
-  PASS  no single colour dominates (1.0%)
+  image: 1024x768, 52316 distinct colours, most common colour (0, 0, 0) covers 1.1% of the frame
+  PASS  52316 distinct colours (>= 256)
+  PASS  no single colour dominates (1.1%)
 == 5/5 log =========================================================
-  log: build-ps3-logs/host-client/run-20261205-015530.log
+  log: build-ps3-logs/host-client/run-20261205-021939.log
   PASS  map ac_desert was loaded
   renderer: llvmpipe (LLVM 20.1.2, 256 bits) (Mesa)
   PASS  no fatal/abort/segfault in the log

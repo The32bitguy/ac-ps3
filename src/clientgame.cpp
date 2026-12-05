@@ -662,6 +662,27 @@ COMMANDF(resetsleeps, "", (void) { resetsleep(true); });
 
 void updateworld(int curtime, int lastmillis)        // main game update loop
 {
+#ifdef ACPS3_CLIENT_LOOP_DEBUG
+    // Bring-up heartbeat (W6-B, docs/netplay.md §11.3).  On the console this is
+    // the only witness for two independent questions: does the frame loop keep
+    // running after the first in-world frame (the RSX FIFO wedge of W6-A stops
+    // it dead), and does the *game* clock - the one `sleep` schedules on - keep
+    // advancing with it.  A `sleep`-scheduled command only fires when this
+    // function is reached with lastmillis >= the millis recorded at schedule
+    // time, so "sleep 8000 never runs" is either "the loop stopped" or "the
+    // clock stopped", and this line tells them apart.
+    // Bounded on purpose: the first frames, then every 2 s of game time for the
+    // first 600 frames, then silence - no per-frame noise on a console.
+    static int acps3_frames = 0, acps3_lastprint = 0;
+    acps3_frames++;
+    if(acps3_frames <= 8 || (acps3_frames < 600 && lastmillis - acps3_lastprint >= 2000))
+    {
+        acps3_lastprint = lastmillis;
+        printf("ACPS3-LOOP: frame %d curtime %d lastmillis %d totalmillis %d sleeps %d\n",
+               acps3_frames, curtime, lastmillis, totalmillis, sleeps.length());
+    }
+#endif
+
     // process command sleeps
     sleepssemaphore->wait();
     loopv(sleeps)

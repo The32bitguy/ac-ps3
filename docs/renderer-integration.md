@@ -1199,3 +1199,361 @@ cfg lines such as `warm 2` without editing the script.
 | S2/S3 | unchanged: `PS3_RSX_GetColorBuffer()` semantics on hardware, and no RSX sync inside `ps3shot` -- both checkable only once a frame is presented | first boot |
 | O7 | `src/main.cpp` `IMG_Load("packages/misc/icon.png")` is still a relative open inside SDL2_image (harmless: `SDL_SetWindowIcon(NULL)` returns; the icon is desktop-only) -- same `ps3_rwfromfile()` one-liner if anyone wants the line clean | main.cpp owner |
 | O8 | `scripts/rpcs3-stage-data.sh --map` renames maps inside the *emulator's* copy of the user's data (reversible, `--restore-maps`); a launcher that can pass `--loadmap=<map>` would make it unnecessary on hardware | packaging |
+
+## 12. Render polish, memory cap and frame budget (wave 6)
+
+Owner: W6-C. Files changed: `src/rendergl.cpp`, `src/rendermodel.cpp`, plus the
+`LARGEST_FACTOR` cap in `src/world.h` and the log line in `src/world.cpp` (the
+memory decision of 12.5 lives there and nowhere else -- no other wave owns those
+two files), and this section. The rest of the renderer (`rendercubes.cpp`,
+`renderhud.cpp`, `rendertext.cpp`, `renderparticles.cpp`, `shadow.cpp`,
+`menus.cpp`, `scoreboard.cpp`) was audited against ps3gl's implemented entry
+points and needed no change (12.6). `src/ps3gl/**`, `src/ps3video.*`,
+`src/main.cpp`, `build/**` and the other docs belong to other waves and were only
+read.
+
+Wave-6 caveat, stated once and assumed below: R12 (the first-frame RSX FIFO
+desync, 11.5) was still open while this was written, so **no number in this
+section comes from a presented PS3 frame**. Everything is either a static
+consequence of a ps3gl implementation detail (with the file and line that shows
+it), a host measurement, or the ps3gl host-null build. Where a console number is
+missing it says so and says how to take it.
+
+### 12.1 `dynshadow` now defaults to 0 on PS3 (R11 made safe)
+
+`genshadow()` (`vertmodel.h`) builds each model's shadow blob by rendering the
+model and reading the result back with `glReadPixels(GL_RED)`. ps3gl implements
+`glReadPixels` for exactly one format pair and it is not that one
+(`ps3gl_glapi.c`, the `format != GL_RGB || type != GL_UNSIGNED_BYTE` early
+return): the only readback source is `PS3_RSX_GetColorBuffer()`, which is
+A8R8G8B8. So the call logs a warning, returns without writing, and AC keeps an
+uninitialised shadow texture -- which is what stalled `init: models` in wave 5
+(11.4).
+
+Rather than leave that to a hand-written `dynshadow 0` in a staged
+`autoexec.cfg`, the default moved into the source:
+
+```c
+/* src/rendermodel.cpp, VARP(dynshadow) */
+#ifdef PS3
+VARP(dynshadow, 0, 0, 100);
+#else
+VARP(dynshadow, 0, 40, 100);
+#endif
+```
+
+The variable itself is unchanged (still persistent, still 0..100), so
+`dynshadow 40` in a config file re-enables the old behaviour the day ps3gl grows a
+`GL_RED` (or any single-channel) readback, and the host build keeps the upstream
+default of 40 exactly.
+
+### 12.2 No per-frame depth readback on PS3 (`readdepth`)
+
+`gl_drawframe()` calls `readdepth(w, h, worldpos)` every frame to find the
+crosshair's 3D target: `glReadPixels(w/2, h/2, 1, 1, GL_DEPTH_COMPONENT,
+GL_FLOAT, ...)`, then unprojects that depth through the inverse MVP. ps3gl answers
+`GL_DEPTH_COMPONENT` with the same unsupported-format warning as 12.1 -- but this
+call is in the *frame loop*, so the cost was one TTY write per frame plus
+`cursordepth` frozen at its initial `0.9`. Everything built on `worldpos`
+(`weapon.cpp:377`, `weapon.cpp:1048`, `world.cpp:185`, `clientgame.cpp:685`)
+would therefore have aimed 0.9 world units in front of the camera, on the PPU, in
+the middle of the frame budget.
+
+The PS3 path now derives the target from the view ray:
+
+```c
+/* src/rendergl.cpp, readdepth() */
+#ifdef PS3
+    (void)w; (void)h;
+    pos = vec(camdir).mul(float(farplane)).add(camera1->o);
+    intersectgeometry(camera1->o, pos);
+#else
+    glReadPixels(...);                     /* unchanged */
+#endif
+```
+
+`camdir` is the unit view direction that `readmatrices()` already reads back from
+the modelview matrix, and `intersectgeometry()` (`weapon.cpp:435`) shortens the
+segment to the first map surface -- the same point the depth readback produced,
+and exactly the replacement the comment above `readdepth()` in upstream AC
+recommends for drivers that break `glReadPixels()`. The host path is the original
+line, character for character, so `render_smoke.sh` keeps exercising it.
+
+### 12.3 Water reflection: the engine gate is right, ps3gl starves it
+
+AC's rule (`rendergl.cpp`, `gl_checkextensions()`) is "no
+`GL_ARB_fragment_program` -> `waterreflect = waterrefract = 0`". ps3gl's rule
+(`ps3gl_states_init()`) is "advertise it only when all four water fragment
+programs loaded", which is the right conservatism now that
+`ac_fp_interp_const*` / `ac_fp_interp_refl*` are real blobs and not stubs.
+
+**The two rules never meet**, because of init order in `ps3gl_main.c`:
+`ps3gl_states_init()` -- which builds the extension string once, with `strncat` --
+is called at line 126, `ps3gl_shaders_init()` at line 130. When the string is
+built the program slots are all NULL, so `ps3gl_shaders_water_ready()` is false
+and `GL_ARB_fragment_program` is never in `GL_EXTENSIONS`, on hardware as much as
+in the host-null build. Evidence, from `tools/tests/bin/glshim_test.exe` (ps3gl
+host-null, same init sequence):
+
+```text
+[ps3gl] extensions: no ARB_fragment_program (water stays off)
+...
+[ps3gl] shaders: 13 program slots, 9 texenv combos registered
+[ps3gl] overbright: CPU fold (program missing); water programs: loaded
+```
+
+The order is the whole finding: the string is decided first, the programs load
+afterwards, and the report line then confirms the water programs *are* loaded.
+Effect today: water stays off on PS3 even in maps that have it -- a visual gap but
+a safe one (no wrong-program fallback). The fix is one line in `ps3gl_main.c`
+(call `ps3gl_states_init()` after `ps3gl_shaders_init()`, or refresh the string at
+the end of `ps3gl_shaders_init()`); it belongs to the ps3gl owner and is R13
+below.
+
+Engine side, so that a console log can tell the two cases apart without `/glext`,
+the decision is now printed once at startup (PS3 only, `acps3_log()` -> PPU TTY,
+no stdio):
+
+```text
+[ps3] water gate: reflect 0 refract 0 (GL_ARB_fragment_program: no)
+```
+
+With R13 fixed the same line should read `reflect 1 refract 0 ...: yes`, and the
+reflection appears only if the draw path below also works.
+
+When it *is* enabled, the per-frame cost is not the fragment program, it is
+`drawreflection()`: a second full `render_world()` pass at `reflectsize`
+(8 -> 256x256) plus `glCopyTexSubImage2D()`, which in ps3gl is
+`ps3gl_flush_imm()` + `ps3gl_wait_idle()` + a 256 KB copy out of the colour buffer
++ `content_dirty = 1`, i.e. an RSX round trip and a texture re-upload every frame
+(`ps3gl_textures.c:529`). The knobs are AC variables, no code needed:
+`reflectsize` (6 or 7 quarters/halves the copy), `waterrefract 0` (the default),
+`watersubdiv` (`water.cpp`), and the map flag `MHF_DISABLEWATERREFLECT`. Take the
+12.4 budget before and after.
+
+**Fog**: AC sets `GL_FOG` mode/density once (`gl_init()`) and start/end/colour
+every frame in `gl_drawframe()` from the map's `fog`/`fogcolour`, plus the
+underwater variant. ps3gl tracks all of it faithfully and applies none of it
+(`ps3gl_states.c`, fog section; renderer-architecture.md 6.4), so the desktop's
+aerial perspective is missing. What that looks like: the horizon is the *clear
+colour*, which AC sets to the fog colour, so a map reads as a hard horizon rather
+than a wrong-coloured one, and geometry stays fully lit out to `farplane`
+(= `fog*5/2`), which makes the far-plane pop a little more visible. Nothing
+engine-side fixes that -- it needs the fog uniform/permutation in the fragment
+programs. No engine change made here, and no `#ifdef PS3` added: don't "fix" it by
+turning `GL_FOG` off, `glClearColor` is the only fog cue there is.
+
+### 12.4 Frame-time budget (PS3 only)
+
+The instrumentation is in `rendergl.cpp`, at the end of `gl_drawframe()` (with its
+matching `acps3_microseconds()` at the top), so it covers the whole draw call
+including the HUD pass:
+
+```text
+[ps3perf] 120 frames: frame avg 33.45 ms (29.9 fps, min 28 max 61), draw avg 9.87 ms (max 14.20)
+```
+
+* `frame` -- wall time between two `gl_drawframe()` calls, i.e. main.cpp's
+  `elapsed` (network, sound, physics and the loop's own pacing included).
+* `draw` -- PPU time inside `gl_drawframe()`, from `acps3_microseconds()` (PPU
+  timebase, one `mftb`, no syscall). An RSX queues its draws, so this is command
+  building; `frame - draw` is vsync and RSX drain.
+* One line per `PS3PERF_FRAMES` (120) frames, i.e. about every 2 s at 60 fps,
+  through `acps3_log()` -> LV2 TTY and the log file. One `write()`, no stdio lock.
+* Off switch: `-DPS3_FRAMESTATS=0` in `build/config-client.mk` (W6-B's file), or
+  the `#ifndef PS3_FRAMESTATS` default in the source. Compiled out entirely
+  otherwise; the host build never sees the block (`#ifdef PS3` comes first).
+
+**Measurement status: not taken.** A number needs a presented frame, and R12
+(11.5) was still open while this was written, so `ps3shot` and this line have
+nothing to run on yet. (The client does build and link with it -- see 12.8. Two
+earlier attempts during the wave failed in other waves' in-flight files, which is
+why the log line was never reached on the console.) Procedure once the client
+renders:
+
+```text
+scripts/rpcs3-stage-data.sh --map ac_desert
+scripts/rpcs3-shot.sh /dev_hdd0/game/ACPS30001 3 900 build-ps3-logs/rpcs3-runs/w6c-shots
+grep ps3perf log/TTY.log            # inside the RPCS3 install
+```
+
+For a reflection on/off comparison add `waterreflect 0` / `reflectsize 6` through
+`ACPS3_SHOT_EXTRA` (S1: the `/ps3shot` command itself is still unregistered).
+
+What *was* measured, on the host, is that the renderer still produces a full frame
+with both changes in place -- a correctness number, not a perf one:
+`tools/tests/render_smoke.sh` -> `RESULT: PASS`, 1024x768, 1 181 028 bytes,
+**52 319 distinct colours** (map `ac_desert`; a second run of the same assertions
+gave 22 630, the shot is taken at the first presented frame and the spawn view
+differs); the same script with `-m ac_aqueous` (a water map) -> PASS, 840 252
+bytes, 19 384 colours, so the water path draws on a reference GL. Neither says
+anything about RSX speed.
+
+### 12.5 `LARGEST_FACTOR`: cap at 9 for the PS3 build
+
+porting-map.md 11 left this as an open decision ("sfactor <= 9 is realistic;
+capping is a decision, not a finding"). Decision: **`LARGEST_FACTOR` is 9 in the
+PS3 build, 11 everywhere else.**
+
+The arithmetic, straight from `setupworld()` (`world.cpp:659`): `mipsize =
+cubicsize*134/100` cubes of `sizeof(sqr) == 16`, and `cubicsize = (1<<factor)^2`:
+
+| factor | cubes | `sqr` array | note |
+|---|---|---|---|
+| 7 | 128² | 343 KiB | 5 official maps |
+| 8 | 256² | 1.34 MiB | 36 official maps |
+| 9 | 512² | 5.36 MiB | 3 official maps |
+| 10 | 1024² | 21.4 MiB | no official map |
+| 11 | 2048² | **85.8 MiB** | no official map; matches T01's ">= 85 MiB" |
+
+Census of the shipped maps (headers read out of
+`vendor/AC/packages/maps/official/*.cgz`): **44 maps, max `sfactor` = 9** --
+`ac_depot`, `ac_industrial`, `ac_venison` at 9, 36 at 8, 5 at 7. A cap of 9
+therefore changes nothing for any official map. 10 (21.4 MiB) would still be
+affordable, but 11 is a single 85.8 MiB allocation next to the 32 MiB vertex ring,
+the reflect/minimap textures, the texture cache and the RSX host buffer inside a
+256 MiB XDR budget -- and with `-fno-exceptions` in the build a failed `new` is an
+abort, not a slow path. 9 is the conservative line T01 asked for and it keeps AC's
+own "don't enlarge over 10 in MP" behaviour (`clients2c.cpp:882`).
+
+Mechanically the cap is all existing code: `worldio.cpp:985` rejects a file with
+`sfactor > LARGEST_FACTOR` ("illegal map size"), and `empty_world()`
+(`world.cpp:706`) clamps `newmap`/`mapenlarge`/`mapshrink` to it. A hand-edited or
+custom 1024²/2048² map becomes a clean load error instead of an 85 MiB allocation.
+
+**Implemented** in two files outside this wave's renderer list -- `src/world.h` and
+`src/world.cpp`, which no other wave touches and which are where the define and
+the allocation actually live:
+
+```c
+/* src/world.h */
+#ifdef PS3
+#define LARGEST_FACTOR 9                // 10 is already insane; see 12.5
+#else
+#define LARGEST_FACTOR 11               // 10 is already insane
+#endif
+
+/* src/world.cpp, setupworld(), after the allocation and the wmip fill */
+#ifdef PS3
+    acps3_log("[ps3] world: sfactor %d, %d cubes + mips, %.2f MiB sqr array (cap %d)\n",
+        sfactor, mipsize, mipsize * sizeof(sqr) / (1024.0 * 1024.0), LARGEST_FACTOR);
+#endif
+```
+
+Evidence that both builds compile the branch they should (preprocessed
+`src/world.cpp`, so this is the value the compiler saw, not the source):
+
+```text
+g++ (host):       if(factor>11) factor = 11;
+ppu-g++ -DPS3:    if(factor>9)  factor =  9;      sqr *wmip[9*2];
+```
+
+and the startup line it produces on the console is one per map load, e.g. for an
+8-factor map `[ps3] world: sfactor 8, 87818 cubes + mips, 1.34 MiB sqr array (cap 9)`.
+
+Two side effects, both harmless: `entitystats_s.pickupdistance[LARGEST_FACTOR+1]`
+(a single global struct) and `wmip[LARGEST_FACTOR*2]` shrink by bytes, and the
+`loopi(LARGEST_FACTOR+1)` format-string loops in `tools.cpp`/`entities.cpp` get
+shorter. **It is not a protocol constant**: `entitystats` is the only
+`LARGEST_FACTOR`-sized structure that is filled from a map, and it never crosses
+the wire -- `rateentitystats()` is `#if 0` in `tools.cpp:335`, and the reader in
+`calcentitystats()` clamps (`if(r > LARGEST_FACTOR) r = LARGEST_FACTOR`), so a
+desktop server and a PS3 client stay compatible.
+
+**Host side**: the `#else` keeps 11, so nothing a desktop user can load changed --
+`render_smoke.sh` (which loads an official map out of `vendor/AC/packages`) still
+passes, and a factor-10/11 file is still accepted there by construction. What was
+*not* exercised is an actual 1024²/2048² map load: no package ships one and
+building one needs the editor, so the console-side rejection
+(`worldio.cpp:985` -> "illegal map size") is a code read, not a run. If someone
+does craft one, `[ps3] world:` in the TTY says whether `setupworld()` ever ran.
+
+### 12.6 HUD, text, particles and the rest: audited, nothing to fix
+
+The 114 GL entry points ps3gl defines cover every call these nine files make.
+Cross-check (`gl*` symbols used in `rendergl`, `rendercubes`, `renderhud`,
+`rendertext`, `renderparticles`, `rendermodel`, `shadow`, `menus`, `scoreboard`
+minus the definitions in `src/ps3gl/*.c`) leaves only the ARB/EXT aliases AC
+resolves through `getprocaddress()` -> `ps3gl_GetProcAddress()`:
+`glActiveTextureARB`, `glClientActiveTextureARB`, `glMultiTexCoord2fARB`,
+`glMultiTexCoord3fARB`, `glMultiDrawArraysEXT`, `glMultiDrawElementsEXT`,
+`glDrawRangeElementsEXT`, `glActiveStencilFaceEXT`, `glStencilOpSeparateATI`,
+`glStencilFuncSeparateATI`. The ps3gl host-null test checks that all ten probes
+resolve ("all 10 extension entry points resolve through ps3gl_GetProcAddress"), so
+no `hasMT`/`hasMDA` fallback and no NULL call site. Per group:
+
+| group | what it uses | ps3gl side | engine change |
+|---|---|---|---|
+| HUD (`renderhud.cpp`) | `glOrtho` + matrix stack, `glBegin(GL_QUADS/TRIANGLE_STRIP)`, `glBlendFunc`, `glLineWidth`, `glColor4[ub/f]` | all implemented; `glLineWidth` is tracked (RSX line width is 1) | none |
+| text (`rendertext.cpp`) | `glBindTexture` + quads from the font atlas (an ordinary RGBA `Texture`) | implemented | none |
+| particles (`renderparticles.cpp`) | client arrays + `glDrawElements`, 2 TMUs (`glActiveTexture_`/`glClientActiveTexture_`), one `GL_ALPHA` texture (`createexpmodtex()`) | `GL_ALPHA` is accepted by the texture converter (`ps3gl_textures.c:339`), and the `ac.particle_pair` texenv signature is registered and tested | none |
+| cubes (`rendercubes.cpp`) | client arrays + `glMultiDrawArrays_`, `glColorMask` | implemented (`hasMDA` set) | none |
+| models (`rendermodel.cpp`) | display lists (`mdldlist`), batches, `glDepthFunc`/`glColorMask` | implemented (list replay tested) | 12.1 only |
+| shadow volumes (`shadow.cpp`) | two-pass `glCullFace` + `glStencilOp`/`glStencilFunc` + `GL_EXT_stencil_wrap`; `hasST2`/`hasSTS` deliberately unadvertised | implemented and routed to RSX | none -- but the path never runs on PS3, see V4 |
+| menus / scoreboard | `rendertext` + a few quads | inherited | none |
+
+`GL_ALPHA` deserves one caveat: the RSX texture converter has no alpha-only
+format, so `createexpmodtex()`'s blob becomes (v,v,v,v) where desktop GL gives
+(0,0,0,v). AC only consumes its *alpha* (`setuptmu(1,"P * Ta x 4")`), so the
+explosion modulation is unaffected; an effect that read its RGB would not be.
+
+### 12.7 Remaining visual differences vs desktop GL
+
+| # | difference | cause | engine-side? |
+|---|---|---|---|
+| V1 | no water reflection/refraction | `GL_ARB_fragment_program` never advertised (12.3, R13) | no -- ps3gl init order |
+| V2 | no aerial perspective (fog fade) | ps3gl tracks `GL_FOG` and applies nothing (12.3) | no -- needs a fog uniform in the FPs |
+| V3 | no dynamic model shadows | `dynshadow` 0 on PS3 (12.1, R11) | yes, done; reversible with `dynshadow 40` once a `GL_RED` readback exists |
+| V4 | no stencil shadows | `stencilbits` stays 0 on PS3, so `gl_drawframe()`'s `stencilbits >= 8` never passes, although the GCM surface is `ZETA_Z24S8` (`ps3video.c:155`) and ps3gl routes the stencil state; AC would take its two-pass cull-face path | one line in `src/main.cpp` (`#ifdef PS3`: `stencilbits = 8; hasstencil = true;` after window creation) -- main.cpp owner |
+| V5 | overbright highlights clip earlier | CPU fold while `ac_fp_overbright`'s `scale` constant is unresolved (R1); the host-null build still reports the fold | ps3gl |
+| V6 | fog colour as the horizon, far-plane pop | same as V2 | no |
+
+### 12.8 Verification (what was run)
+
+```text
+scripts/host-client-build.sh --no-deps
+    g++ 13.3.0, build/out/hostclient/ac_client; no warnings from the changed files
+
+tools/tests/render_smoke.sh                        (ac_desert)
+    RESULT: PASS   1024x768, 1 181 028 B, 52 319 distinct colours, llvmpipe
+    (the colour count varies run to run -- 52 319 / 22 630 / 16 777 over three
+    runs -- because the shot is the first presented frame and the spawn view
+    differs; the assertions are on "is it a real map frame", not on the count)
+tools/tests/render_smoke.sh --no-build -m ac_aqueous
+    RESULT: PASS   1024x768,   840 252 B, 19 384 distinct colours
+
+make -f build/Makefile.ps3client  build/out/ps3client/obj/client_{rendergl,
+    rendermodel,rendercubes,renderhud,rendertext,renderparticles,shadow,menus,
+    scoreboard}.o
+    all nine compile clean under -DPS3 (ppu-g++ 13.2); no warnings from them
+
+make -f build/Makefile.ps3client            (full, default flags)
+    links and signs (with the 12.5 cap): ac_client.elf 6 409 944 B,
+    ac_client.sprx.elf, ac_client.self 1 716 336 B,
+    ac_client.fake.self 6 412 376 B
+
+preprocessed src/world.cpp, both toolchains
+    host:      if(factor>11) factor = 11;
+    -DPS3:     if(factor>9)  factor =  9;    sqr *wmip[9*2];
+    (the cap is in the binary, not just in the source -- 12.5)
+
+CC=gcc CXX=g++ sh tools/tests/glshim_test.sh       (ps3gl host-null)
+    compiles; the extension-string and water-program report lines are quoted in
+    12.3. NOTE: the script's own "header/definition completeness" python step
+    dies with UnicodeDecodeError on this checkout (it decodes src/ps3gl/*.h as
+    UTF-8 and hits a 0xa7 byte); the compiled test binary runs clean. Test owner.
+```
+
+Not run, and why: an RPCS3 `ps3shot` PNG comparison (nothing to compare: R12
+means no presented frame) and the `ps3perf` line (needs that same frame). Both are
+one command away once M2 closes; the scripts are named in 12.4.
+
+### 12.9 Open items handed back (wave 6)
+
+| # | Item | Owner |
+|---|---|---|
+| R13 | `ps3gl_states_init()` builds `GL_EXTENSIONS` before `ps3gl_shaders_init()` loads the water programs (`ps3gl_main.c:126` vs `:130`), so `GL_ARB_fragment_program` is never advertised and AC keeps water off (12.3) | ps3gl (W6-A) |
+| R11 | still open: a `GL_RED`/single-channel readback for `genshadow()`, after which `dynshadow` can default back to 40 (12.1) | ps3gl (W6-A) |
+| V4 | `stencilbits`/`hasstencil` on PS3: the surface has Z24S8, the engine never enables it, so `stencilshadow` is dead code on the console (12.7) | main.cpp owner |
+| X1 | the *quiet* client build cannot compile: `src/server.cpp` calls `acps3_debugputval()` under plain `#ifdef PS3` while `src/tools.h:1093` declares it only under `ACPS3_THREAD_DEBUG`, which `config-client.mk` adds only while `PS3_CLIENT_BRINGUP_DEBUG=1` (its own comment says so). The default build links; a release build with the diagnostics off (or a link against the quiet objects) fails on `server.cpp`. Fix: guard the four call sites or move the two declarations out of the `#ifdef` | build / server owner |
+| X2 | `tools/tests/glshim_test.sh`'s python completeness step is not charset-safe (12.8) | test owner |

@@ -35,24 +35,55 @@ const void *ps3gl_get_color_buffer(uint32_t *pitch, uint32_t *width, uint32_t *h
 }
 
 /* The RSX surface is A8R8G8B8 with row 0 at the top; GL returns row 0 at the
- * bottom. Y is flipped here so AC's IMAGE_FLIP_Y handling stays untouched. */
+ * bottom. Y is flipped here so AC's IMAGE_FLIP_Y handling stays untouched.
+ *
+ * Formats: AC asks for GL_RGB (main.cpp:mapscreenshot) and GL_RED
+ * (vertmodel.h:1024, genshadow()).  GL_RED is not an optimisation to skip: it is
+ * how AC bakes every dynamic model shadow, so a readback that only answers
+ * GL_RGB leaves shadows undefined -- and, worse, the old code returned *before*
+ * waiting for the RSX, which is what made `init: models` stall for minutes
+ * (R11, docs/renderer-integration.md §11.4).  Every accepted format now goes
+ * through the same wait-then-read path.
+ *
+ * `type` must be GL_UNSIGNED_BYTE (AC's only case); row packing honours
+ * GL_PACK_ALIGNMENT, which AC sets to 1 for screenshots. */
 void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h,
                   GLenum format, GLenum type, void *pixels)
 {
     uint32_t pitch = 0, sw = 0, sh = 0;
     const uint8_t *base;
     uint8_t *dst = (uint8_t *)pixels;
+    int ncomp, align, rowbytes;
     GLint row;
 
     if (!ps3gl_ptr || !pixels) return;
+    if (w <= 0 || h <= 0) return;
 
-    if (format != GL_RGB || type != GL_UNSIGNED_BYTE) {
-        ps3gl_log("[ps3gl] WARNING: glReadPixels(0x%x,0x%x) unsupported; "
-                  "AC only asks for GL_RGB/GL_UNSIGNED_BYTE\n",
-                  (unsigned)format, (unsigned)type);
+    switch (format) {
+    case GL_RGB:       ncomp = 3; break;
+    case GL_RGBA:      ncomp = 4; break;
+    case GL_RED:
+    case GL_GREEN:
+    case GL_BLUE:
+    case GL_ALPHA:
+    case GL_LUMINANCE: ncomp = 1; break;
+    default:
+        ps3gl_log("[ps3gl] WARNING: glReadPixels format 0x%x unsupported\n",
+                  (unsigned)format);
+        return;
+    }
+    if (type != GL_UNSIGNED_BYTE) {
+        ps3gl_log("[ps3gl] WARNING: glReadPixels type 0x%x unsupported; "
+                  "AC only asks for GL_UNSIGNED_BYTE\n", (unsigned)type);
         return;
     }
 
+    align = ps3gl.pixel_pack ? (int)ps3gl.pixel_pack : 4;
+    if (align != 1 && align != 2 && align != 4 && align != 8) align = 4;
+    rowbytes = ((w * ncomp) + align - 1) & ~(align - 1);
+
+    /* Everything the frame issued must have executed before the colour buffer is
+     * read: the RSX writes it, the PPU reads it. */
     ps3gl_flush_imm();
     ps3gl_wait_idle(ps3gl_get_ctx());
 
@@ -61,7 +92,7 @@ void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h,
         /* Host null build, or before the first frame: deterministic fill so a
          * screenshot path still produces a valid image buffer. */
         static int warned = 0;
-        memset(pixels, 0x20, (size_t)w * (size_t)h * 3);
+        memset(pixels, 0x20, (size_t)h * (size_t)rowbytes);
         if (!warned) {
             ps3gl_log("[ps3gl] NOTE: glReadPixels has no colour buffer "
                       "(host null build or pre-first-frame); filled 0x20\n");
@@ -72,27 +103,51 @@ void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h,
 
     for (row = 0; row < h; row++) {
         GLint sy = (GLint)sh - 1 - (y + row);
-        uint8_t *drow = dst + (size_t)row * (size_t)w * 3;
-        GLint col;
+        uint8_t *drow = dst + (size_t)row * (size_t)rowbytes;
 
         if (sy < 0 || sy >= (GLint)sh) {
-            memset(drow, 0, (size_t)w * 3);
+            memset(drow, 0, (size_t)w * (size_t)ncomp);
             continue;
         }
 
         {
             const uint32_t *srow = (const uint32_t *)(base + (size_t)sy * pitch);
-            for (col = 0; col < w; col++) {
+            for (GLint col = 0; col < w; col++) {
                 GLint sx = x + col;
                 uint32_t argb;
+                uint8_t r, g, b, a;
+
                 if (sx < 0 || sx >= (GLint)sw) {
-                    drow[col * 3 + 0] = drow[col * 3 + 1] = drow[col * 3 + 2] = 0;
+                    memset(drow + (size_t)col * (size_t)ncomp, 0, (size_t)ncomp);
                     continue;
                 }
                 argb = srow[sx];
-                drow[col * 3 + 0] = (uint8_t)(argb >> 16);   /* R */
-                drow[col * 3 + 1] = (uint8_t)(argb >> 8);    /* G */
-                drow[col * 3 + 2] = (uint8_t)argb;           /* B */
+                r = (uint8_t)(argb >> 16);
+                g = (uint8_t)(argb >> 8);
+                b = (uint8_t)argb;
+                a = (uint8_t)(argb >> 24);
+
+                if (ncomp == 3) {
+                    drow[col * 3 + 0] = r;
+                    drow[col * 3 + 1] = g;
+                    drow[col * 3 + 2] = b;
+                } else if (ncomp == 4) {
+                    drow[col * 4 + 0] = r;
+                    drow[col * 4 + 1] = g;
+                    drow[col * 4 + 2] = b;
+                    drow[col * 4 + 3] = a;
+                } else {
+                    switch (format) {
+                    case GL_RED:   drow[col] = r; break;
+                    case GL_GREEN: drow[col] = g; break;
+                    case GL_BLUE:  drow[col] = b; break;
+                    case GL_ALPHA: drow[col] = a; break;
+                    default:       /* GL_LUMINANCE */
+                        drow[col] = (uint8_t)(((uint32_t)r * 77u + (uint32_t)g * 151u
+                                               + (uint32_t)b * 28u) >> 8);
+                        break;
+                    }
+                }
             }
         }
     }

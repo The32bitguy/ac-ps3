@@ -1,15 +1,36 @@
+# --- upstream clone: fetched, never committed (scripts use it read-only) -----
 vendor/AC/
-build-ps3-logs/
+
+# --- build artifacts --------------------------------------------------------
+build/out/
+build/out/release/
+build/ps3sdk/
 *.o
 *.obj
 *.a
 *.elf
 *.self
+*.sprx
+*.pkg
 *.iso
 *.iso.*
-build/out/
+*.exe
+*.dll
+*.zip
 tools/tests/bin/
-__pycache__/
-*.log
+
+# --- logs and captured evidence --------------------------------------------
+build-ps3-logs/
 logs/
+*.log
+*.stackdump
+
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.pyc
+
+# --- private / local-only material (never published) ------------------------
 private/
+*.key
+*.pem
+*.snk

@@ -38,49 +38,91 @@ all: self
 # ---------------------------------------------------------------------------
 # objects
 # ---------------------------------------------------------------------------
+# -MMD -MP: header dependencies, as in build/Makefile.ps3 (W5-A's lesson: a
+# header edit - e.g. the fd_set shim in src/tools.h - rebuilt nothing, which
+# under the emulator looks exactly like "my fix has no effect").  -MP keeps a
+# deleted header from breaking the build.
+DEPFLAGS := -MMD -MP
+
 $(OBJ_DIR)/client_%.o: $(SRC_DIR)/%.cpp
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(OBJ_DIR)/bot_%.o: $(SRC_DIR)/bot/%.cpp
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(OBJ_DIR)/ps3gl_%.o: $(SRC_DIR)/ps3gl/%.c
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(OBJ_DIR)/ps3video_%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(OBJ_DIR)/ps3audio_%.o: $(SRC_DIR)/ps3audio/%.c
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) -c -o $@ $<
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) -c -o $@ $<
 
 # The platform layer needs a PSL1GHT prototype its source does not include yet
 # (build/ps3compat/acps3_platform_force.h explains which and why).
 $(OBJ_DIR)/plat_%.o: $(SRC_DIR)/%.cpp
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(INCLUDES) \
+	$(PPU_GXX) $(CXXFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) \
 		-include $(BUILD_DIR)/ps3compat/acps3_platform_force.h -c -o $@ $<
 
 # ENet needs the PSL1GHT socket overlay (scripts/enet-ps3-compat: net/socket.h,
 # arpa/inet.h with bswap-based htons, ioctl(FIONBIO) -> SO_NBIO) ahead of its
 # own headers.  Same flags scripts/30-build-enet-ps3.sh proved.
-# ENet's LV2 redirects: exactly the list scripts/enet-ps3-compat/enet_host_backend.h
-# documents (sin_len must be set, libnet.a exports no sendmsg/recvmsg, close() is
-# netClose, net_errno is translated to errno).  Without them unix.c references
-# the missing sendmsg/recvmsg and every bind() reaches LV2 with sin_len == 0.
+#
+# The redirect list has two groups.  Group (a) is the overlay's sockaddr fixes
+# (sin_len must be set, libnet.a exports no sendmsg/recvmsg, close() is
+# netClose, net_errno is translated to errno); it is what
+# scripts/enet-ps3-compat/enet_host_backend.h documents.
+#
+# Group (b) is W5-A's runtime fix and must stay byte-identical to the server
+# build's (build/Makefile.ps3): on RPCS3, ENet's own send/recv/select over the
+# *tagged* PSL1GHT handles is what killed the guest.  Everything in group (b)
+# therefore goes to src/tools.cpp instead of the overlay:
+#
+#   -Dsendmsg=acps3_sendmsg -Drecvmsg=acps3_recvmsg -Dclose=acps3_socketclose
+#        The overlay's enet_ps3_sendmsg()/recvmsg() hand lv2 netSendMsg() the
+#        tagged handle (0x4000001a, not 26) and cast newlib's 64-bit-pointer
+#        struct msghdr to lv2's 32-bit-address struct net_msghdr.  lv2 answers
+#        the bad descriptor with NET_EBADF, which the overlay translates to
+#        errno = EBADF, and ENet's perror() prints exactly the client symptom
+#        this build used to show: "Error sending outgoing packets: Bad file
+#        number" (docs/server-port.md §10.3, docs/netplay.md §11).
+#        acps3_sendmsg()/recvmsg() strip the tag, use sendto()/recvfrom() for
+#        the single-iovec case every ENet packet is, and set sin_len.
+#   -Dsocket=acps3_enet_socket
+#        Untags ENet's handles at socket() time (26, not 0x4000001a) so that
+#        ENet's *own* newlib FD_SET()/FD_ISSET() in enet_socket_wait() index
+#        word 0 bit 26 - the layout lv2's sys_net_select() reads - instead of
+#        128 MB past the buffer.
+#   -Dselect=acps3_enet_select
+#        Masks nfds (ENet passes socket + 1 = 0x4000001b) and bounces the sets
+#        through full-size (128-byte) buffers, because sys_net_select() writes
+#        the whole lv2 fd_set back while newlib's fd_set is 64 bytes: without
+#        the bounce the write-back overwrote enet_socket_wait()'s frame
+#        (`VM: Access violation writing location 0x40`).
+#   -DFD_SET=... cannot do this job: <sys/select.h> #defines the macro after
+#   the command line, so the -D is silently lost (W5-A tried it first).
 ENET_REDIRECTS := -Dbind=enet_ps3_bind -Dconnect=enet_ps3_connect \
                   -Daccept=enet_ps3_accept -Dsendto=enet_ps3_sendto \
-                  -Drecvfrom=enet_ps3_recvfrom -Dsendmsg=enet_ps3_sendmsg \
-                  -Drecvmsg=enet_ps3_recvmsg -Dgetsockname=enet_ps3_getsockname \
-                  -Dgetpeername=enet_ps3_getpeername -Dclose=enet_ps3_socketclose
+                  -Drecvfrom=enet_ps3_recvfrom -Dgetsockname=enet_ps3_getsockname \
+                  -Dgetpeername=enet_ps3_getpeername \
+                  -Dsendmsg=acps3_sendmsg -Drecvmsg=acps3_recvmsg -Dclose=acps3_socketclose \
+                  -Dsocket=acps3_enet_socket -Dselect=acps3_enet_select
 
+# The acps3_*() bridges live in src/tools.cpp (compiled for PS3 above) and are
+# called from C, so they need unmangled names; src/tools.h declares them
+# extern "C" and the C side gets the implicit declaration gnu99 allows.  The
+# five ENet translation units that call them are the same ones the server build
+# redirects, so nothing new has to link.
 $(OBJ_DIR)/enet_%.o: $(ENET_DIR)/%.c
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(ENET_REDIRECTS) -I$(ENET_COMPAT) -I$(ENET_DIR)/include \
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(ENET_REDIRECTS) -I$(ENET_COMPAT) -I$(ENET_DIR)/include \
 		-I$(PSL1GHT_INC) -I$(PORTLIBS_INC) -c -o $@ $<
 
 $(ENET_LIB): $(ENET_OBJS)
@@ -93,15 +135,28 @@ $(ENET_LIB): $(ENET_OBJS)
 # ENet's peer, so it is compiled with the same overlay include path.
 $(ENET_BACKEND_OBJ): $(ENET_BACKEND_SRC)
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) -I$(ENET_COMPAT) \
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) -I$(ENET_COMPAT) \
 		-I$(ENET_DIR)/include -I$(PSL1GHT_INC) -I$(PORTLIBS_INC) -c -o $@ $<
 
 # ---------------------------------------------------------------------------
 # link
 # ---------------------------------------------------------------------------
+# header dependencies from -MMD (the .d files land next to the objects; the
+# leading '-' means the very first build has none yet).
+-include $(ALL_OBJS:.o=.d)
+
 # A flag change in either makefile must rebuild every object: otherwise a stale
-# .o quietly keeps the old defines (this bit during the wave-2 ENet redirects).
-$(ALL_OBJS) $(ENET_LIB): $(MAKEFILE_LIST) $(BUILD_DIR)/config-client.mk
+# .o quietly keeps the old defines (this bit during the wave-2 ENet redirects,
+# and again in W5-A when -Dselect was added to the server build and make
+# relinked a stale enet_unix.o).
+#
+# The dependency names $(CLIENT_MAKEFILE), not $(MAKEFILE_LIST): by the time
+# this line is read the -include above has already put every .d file into
+# MAKEFILE_LIST, and .d files are rewritten by every compile - that makes each
+# object depend on all the others' .d files and rebuilds the world on every
+# `make`.  build/Makefile.ps3 keeps the first word for the same reason.
+CLIENT_MAKEFILE := $(word 1,$(MAKEFILE_LIST))
+$(ALL_OBJS) $(ENET_LIB): $(CLIENT_MAKEFILE) $(BUILD_DIR)/config-client.mk
 
 $(CLIENT_ELF): $(ALL_OBJS) $(ENET_LIB)
 	@mkdir -p $(OUT_DIR)

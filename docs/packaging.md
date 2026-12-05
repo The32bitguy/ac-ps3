@@ -7,8 +7,15 @@ were run to produce the log in §9. Not done: neither `.self` has been booted on
 a console or in RPCS3 (that is W3-A's guest-start fix), so nothing here is
 claimed about runtime behaviour beyond file formats and layout.
 
-* Owner: W3-D. Files: `docs/packaging.md`, `scripts/make-sfo.py`,
-  `scripts/package-release.sh`, `README.md` (PS3 install section).
+**Wave-6 release cut** (§11): the zip was rebuilt from freshly linked SELFs,
+the media gate passed with all three rules live, both `PARAM.SFO` files were
+re-read by the SDK's own `sfo` tool, and two consecutive runs produced the same
+archive hash (§11.3). §11.6 records the `src/` state at cut time.
+
+* Owner: W3-D (packaging), W6-D (wave-6 release run + CI, §11 and
+  `docs/build-ps3.md` §11.1). Files: `docs/packaging.md`,
+  `scripts/make-sfo.py`, `scripts/package-release.sh`,
+  `.github/workflows/ci.yml`, `README.md`.
 * Related: `docs/build-ps3.md` (toolchain, ELF→SELF, PKG tools),
   `docs/server-port.md` (§5 — path rooting, `ACPS3_DEFAULT_ROOT`,
   `/app_home` fallback), `docs/PLAN.md` (decision A4/A6).
@@ -492,3 +499,203 @@ Open items:
 5. Server title: no way to pass `-dedicated` arguments from the XMB, which is
    the whole reason for `ACPS30002`; if a launcher ever passes args, the second
    title can be dropped.
+
+---
+
+## 11. Wave-6 release run: assembled, gated, SFO verified (W6-D)
+
+This is the first release cut *after* the wave-5 port work: the same scripts as
+§7–§9, run for real on `HEAD = 02c79fa` (2026-12-05 02:29 UTC) and checked with
+the SDK's own `sfo` reader as well as `make-sfo.py`.
+
+```bash
+bash scripts/package-release.sh              # -> build/out/release/ac-ps3-1.0.0-engine-only.zip
+bash scripts/package-release.sh --dry-run    # same assembly, no zip
+bash scripts/package-release.sh --self-test  # gate both ways
+python scripts/make-sfo.py --dump  build/out/release/ac-ps3-1.0.0-engine-only/ACPS30001/PARAM.SFO
+bash scripts/wsl.sh -c '. scripts/ps3dev-env.sh && sfo -p -l \
+    build/out/release/ac-ps3-1.0.0-engine-only/ACPS30001/PARAM.SFO'
+```
+
+### 11.1 Inputs (what went into this zip)
+
+| input | size | `.self` sha256 | `.elf` sha256 | note |
+|---|---|---|---|---|
+| `build/out/ps3client/ac_client.self` | 1 715 696 | `90139335a0d83dda92a2d70fd34d731a0a4357134d92b8889e16eb01c762a4d0` | `23f22ae9a461485dba88502ee7cec32f251da3a4e7031919409025a8f4d04f7f` | CEX-signed, linked 2026-12-05 02:54 |
+| `build/out/ps3/ac_server.self` | 4 819 656 | `62a7c90e431b411441a1c62850c55099b7fb15b6d45b2857fc2962fd83674fa8` | `b1da42ec76057528956a1568c008318feac854cf2ab37401706036b292d7ab8e` | `fself`, linked 2026-12-05 02:12 |
+
+Neither `.self` is reproducible (fresh `make_self`/`fself` padding, §10 item 4),
+so the `.self` hashes identify *this* zip and nothing later; the `.elf` hashes
+are the reproducible ones (`docs/build-ps3.md` §10) and are what a rebuild should
+be compared against.
+
+Provenance, stated because it matters: `git HEAD` was `02c79fa`, but the tree
+carried **uncommitted wave-6 changes** in `src/ps3gl/**`, `src/rendergl.cpp`,
+`src/rendermodel.cpp`, `src/clientgame.cpp`, `src/world.*` and
+`build/Makefile.ps3client` when the SELFs were linked. This zip is a snapshot of
+that working tree, not of the commit.
+
+### 11.2 Media gate (step 5/5, real run)
+
+```
+== 5/5  MEDIA POLICY CHECK (engine-only distribution)
+   files scanned : 10
+   hash denylist : 1834 files from vendor/AC/packages, vendor/AC/config, vendor/AC/demos, vendor/AC/mods, vendor/AC/bot
+   manifest audio      matches (160 files)
+   manifest crosshairs matches (16 files)
+   manifest maps       matches (92 files)
+   manifest misc       matches (50 files)
+   manifest models     matches (928 files)
+   manifest textures   matches (516 files)
+   PASS: no AssaultCube game media in build/out/release/ac-ps3-1.0.0-engine-only
+   SHA256SUMS.txt: 10 entries
+
+== post-zip check: names inside the archive
+   11 entries inspected
+   PASS: archive contains no game media
+```
+
+All three rules were live for this run (the pristine `vendor/AC` clone was
+present), so the `manifest … matches` lines are the embedded fingerprint
+speaking, not "not verified" (§7.1).
+
+### 11.3 Contents and hashes of the archive
+
+```
+      1948  ac-ps3-1.0.0-engine-only/ACPS30001/ICON0.PNG
+       828  ac-ps3-1.0.0-engine-only/ACPS30001/PARAM.SFO
+     12557  ac-ps3-1.0.0-engine-only/ACPS30001/PIC1.PNG
+   1715696  ac-ps3-1.0.0-engine-only/ACPS30001/USRDIR/EBOOT.BIN
+      1948  ac-ps3-1.0.0-engine-only/ACPS30002/ICON0.PNG
+       840  ac-ps3-1.0.0-engine-only/ACPS30002/PARAM.SFO
+     12557  ac-ps3-1.0.0-engine-only/ACPS30002/PIC1.PNG
+   4819656  ac-ps3-1.0.0-engine-only/ACPS30002/USRDIR/EBOOT.BIN
+      1624  ac-ps3-1.0.0-engine-only/NOTICE.txt
+      3075  ac-ps3-1.0.0-engine-only/README.txt
+      1000  ac-ps3-1.0.0-engine-only/SHA256SUMS.txt
+```
+
+```text
+sha256  : cec15d5c5cd6700b82199a5100b16252cc54552a961dd9ca4942a40ba1b6ea72
+size    : 3445817 bytes
+```
+
+Two consecutive runs on the same inputs printed the same hash, which is the
+determinism claim of §7 measured again (`--version 1.0.0`, 11 entries).
+
+`SHA256SUMS.txt` (inside the zip, the per-file manifest users can check):
+
+```text
+731d78e5f5e949ac48d2a6e305d322e5203fb03a9b9263324bf63f723c75bbab  ACPS30001/ICON0.PNG  (1948 bytes)
+26823d219285ef0a504251200eabdc890e460ca65482e43ff5d32f84a3a69b5e  ACPS30001/PARAM.SFO  (828 bytes)
+65f4e81b45be34f3c6a7c41600b2085e7af000bcc28c478818ee5dddbb11a9b4  ACPS30001/PIC1.PNG  (12557 bytes)
+90139335a0d83dda92a2d70fd34d731a0a4357134d92b8889e16eb01c762a4d0  ACPS30001/USRDIR/EBOOT.BIN  (1715696 bytes)
+731d78e5f5e949ac48d2a6e305d322e5203fb03a9b9263324bf63f723c75bbab  ACPS30002/ICON0.PNG  (1948 bytes)
+82653d8c85773c89b6aae7dd1427080b5d08d793a5c4dc98e5da3d4277c404f1  ACPS30002/PARAM.SFO  (840 bytes)
+65f4e81b45be34f3c6a7c41600b2085e7af000bcc28c478818ee5dddbb11a9b4  ACPS30002/PIC1.PNG  (12557 bytes)
+62a7c90e431b411441a1c62850c55099b7fb15b6d45b2857fc2962fd83674fa8  ACPS30002/USRDIR/EBOOT.BIN  (4819656 bytes)
+fd3ca253f46ee0e9af1500e14a9d0e31c1538d799a11275d68d5f4807cabd78d  NOTICE.txt  (1624 bytes)
+9813ac98ed6fb42fbe535015031fa77b71b89d0a4109ac146ee1a2fa43dc9096  README.txt  (3075 bytes)
+```
+
+The zip hash differs from the one recorded in §7 (`dd699fae…`) because the
+server `.self` was re-linked in between; the *staging* content is otherwise the
+same 11 entries. Publish the hash of the zip actually shipped, never a
+"reproducible" promise (§10 item 4).
+
+### 11.4 `PARAM.SFO`, read by two independent parsers
+
+`make-sfo.py --dump` (our writer re-reading its own file):
+
+```
+  size 828 bytes, 13 entries, PSF version 0x00000101, key table @0xe4, data table @0x168
+  KEY                VALUE                 FMT    LEN/MAX
+  APP_VER            01.00                 utf8   6/8
+  ATTRIBUTE          0 (0x00000000)        int    4/4
+  BOOTABLE           1 (0x00000001)        int    4/4
+  CATEGORY           HG                    utf8   3/4
+  CONTENT_ID         UP0001-ACPS30001_00-0 utf8   37/40
+  LICENSE            AssaultCube PS3 engin utf8   351/352
+  PARENTAL_LEVEL     3 (0x00000003)        int    4/4
+  PS3_SYSTEM_VER     04.9300               utf8   8/8
+  RESOLUTION         63 (0x0000003f)       int    4/4
+  SOUND_FORMAT       279 (0x00000117)      int    4/4
+  TITLE              AssaultCube PS3       utf8   16/16
+  TITLE_ID           ACPS30001             utf8   10/12
+  VERSION            01.00                 utf8   6/8
+  layout: OK
+```
+
+The SDK tool (`/opt/ps3dev/bin/sfo`, the same binary the toolchain ships) reads
+the file it did not write:
+
+```
+--- client ---
+{'APP_VER': '01.00', 'ATTRIBUTE': 0, 'BOOTABLE': 1, 'CATEGORY': 'HG',
+ 'CONTENT_ID': 'UP0001-ACPS30001_00-0000000000000000',
+ 'LICENSE': 'AssaultCube PS3 engine-only port. …',
+ 'PARENTAL_LEVEL': 3, 'PS3_SYSTEM_VER': '04.9300', 'RESOLUTION': 63,
+ 'SOUND_FORMAT': 279, 'TITLE': 'AssaultCube PS3', 'TITLE_ID': 'ACPS30001',
+ 'VERSION': '01.00'}
+--- server ---
+{'APP_VER': '01.00', 'ATTRIBUTE': 0, 'BOOTABLE': 1, 'CATEGORY': 'HG',
+ 'CONTENT_ID': 'UP0001-ACPS30002_00-0000000000000000', …
+ 'TITLE': 'AssaultCube PS3 Dedicated', 'TITLE_ID': 'ACPS30002', 'VERSION': '01.00'}
+```
+
+(LICENSE line trimmed here; both files carry the full engine-only sentence.)
+The two readers agree on every field, which is what §5.1 argued from retail
+bytes — now also from our own file.
+
+### 11.5 `--self-test` on this tree
+
+```
+SELF-TEST 1/3: clean release must pass
+   ok (exit 0)
+SELF-TEST 2/3: a renamed game file must be caught (hash rule)
+   ok (refused)
+SELF-TEST 3/3: a game file under packages/ must be caught (path rule)
+   ok (refused)
+
+SELF-TEST OK: media check passes a clean tree and refuses both leak shapes.
+  grep the logs for the finding:
+       MEDIA LEAK: … ACPS30001/USRDIR/zz-leak-probe.bin  (identical to vendor/AC/packages/misc/bullethole.png (game media renamed))
+       MEDIA LEAK: … ACPS30001/USRDIR/packages/bullethole.png  (path component 'packages' is AssaultCube data)
+```
+
+### 11.6 `src/` state while this release was cut
+
+The packaging files did not have to change for this cut, but two `src/` build
+failures were hit and are worth recording, because they decide whether the next
+`package-release.sh` ships a current client or a stale one:
+
+1. **PS3 client link — was broken, now fixed in the working tree.** Earlier in
+   wave 6, `src/server.cpp` called `acps3_debugputval()` while
+   `src/tools.h` declared it only inside `#ifdef ACPS3_THREAD_DEBUG` (defined by
+   `build/Makefile.ps3`, not by `build/Makefile.ps3client`), so
+   `make -f build/Makefile.ps3client all` died with
+   `'acps3_debugputval' was not declared in this scope`. That is fixed on disk
+   now: a full client rebuild was run as part of this cut and produced
+   `ac_client.elf` 6 344 288 B / `ac_client.self` 1 715 696 B at 02:54, which is
+   what this zip carries. **If the client build regresses again, this zip's
+   client half becomes the stale one — check the timestamps in §11.1 before
+   publishing.**
+2. **`tools/tests/glshim_test.sh` — in flux (W6-A's area).** It first failed on
+   `const char history[4][16]` (`src/ps3gl/ps3gl.h:442`) being assigned in
+   `ps3gl_fifo_trace()` (`src/ps3gl/ps3gl_main.c:338`); the `const` was then
+   dropped, and at the moment of writing the same file does not preprocess
+   (`ps3gl_main.c:342: error: unterminated #if`) because it is being edited.
+   Nothing here was changed to work around it: the suite is the gate, and CI
+   runs it.
+
+The host suites were re-run on this tree while cutting the release: `endian`
+(393 checks), `audio`, `input` (251 checks), `security` and `shot` pass;
+`glshim` is red as described above, and `audio_integration` is a MinGW-hosted
+suite (`docs/build-ps3.md` §11.1).
+
+Regenerating the zip once those land is one command and needs no edits here:
+
+```bash
+bash scripts/wsl.sh -c '. scripts/ps3dev-env.sh && make -f build/Makefile.ps3client all'
+bash scripts/package-release.sh            # prints the new sha256
+```

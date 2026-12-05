@@ -136,9 +136,38 @@ INCLUDES := \
 # ACPS3_PATH_WRAP    ps3platform.h rewrites the stdio call sites so AC's
 #                    relative "packages/..." paths land under the install root
 #                    (docs/server-port.md, decision A4)
+# ACPS3_POSIX_SHIMS  fills clock_gettime()/nanosleep()/sem_timedwait()/
+#                    pthread_setname_np() from src/ps3platform.cpp.  PSL1GHT's
+#                    newlib leaves them as ENOSYS stubs, and src/tools.cpp's
+#                    PS3 semaphore path (W5-A: sem_trywait() + sl_sleep(1))
+#                    depends on a *working* nanosleep - without it wait() spins.
+#                    The same define is what pulls <errno.h> into tools.cpp
+#                    through ps3platform.h's <pthread.h>/<time.h> (the server
+#                    build relied on that implicitly).
 # HAS_SOCKLEN_T      PSL1GHT already defines socklen_t (ENet, docs/build-ps3.md)
 # SOMAXCONN          not in PSL1GHT's <net/socket.h>
-DEFINES := -DPS3 -DACPS3_PATH_WRAP -DHAS_SOCKLEN_T -DSOMAXCONN=128
+DEFINES := -DPS3 -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DHAS_SOCKLEN_T -DSOMAXCONN=128
+
+# Bring-up diagnostics for the *client* guest (the server's equivalent is
+# PS3_BRINGUP_DEBUG in build/Makefile.ps3).  With this on, src/tools.cpp prints
+# straight to the LV2 TTY with write(1,...) - no stdio, so nothing can be lost
+# to a lock:
+#   ACPS3-THR: sl_semaphore/sl_createthread calls (thread bring-up)
+#   ACPS3-SEL: the first two ENet select() calls with their nfds            <-
+#              this is the runtime proof that ENet no longer hands lv2 a
+#              tagged handle (nfds 27, not 0x4000001b)
+#   ACPS3-TOD: the first two gettimeofday() calls
+# src/server.cpp's PS3 block also needs the two helpers declared, so a client
+# build without it does not compile at all (W5-A left one unguarded call there).
+# PS3_CLIENT_BRINGUP_DEBUG=0 on the make command line builds the quiet release
+# binary.
+PS3_CLIENT_BRINGUP_DEBUG ?= 1
+ifeq ($(PS3_CLIENT_BRINGUP_DEBUG),1)
+    DEFINES += -DACPS3_THREAD_DEBUG
+    # one bounded line per frame/timeout from src/clientgame.cpp updateworld():
+    # frame counter, curtime, lastmillis, totalmillis, pending `sleep`s
+    DEFINES += -DACPS3_CLIENT_LOOP_DEBUG
+endif
 
 # Two symbols src/ps3platform.cpp (wave-2 W2-B, not this task's file) reaches for
 # that PSL1GHT does not declare under that name.  They are shimmed here rather

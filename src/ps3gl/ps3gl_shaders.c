@@ -440,12 +440,27 @@ void ps3gl_apply_shader(void)
     /* Every slot shares the vertex program, so only the constant block and the
      * fragment program change between batches. */
     if (ps3gl.active_program != bound) {
+        /* A program switch emits the whole vertex-program microcode (one inline
+         * payload per 128 words), which is the largest single group ps3gl issues
+         * outside a batch: make room for it first. */
+        ps3gl_fifo_guard("program/switch");
         rsxLoadVertexProgram(ctx, ps3gl.programs[bound].vp,
                              ps3gl.programs[bound].vp_ucode);
+        /* GCM_LOCATION_RSX, not GCM_LOCATION_CELL: the microcode copy below (and
+         * every fragment-program constant) lives in rsxMemalign() memory, i.e. in
+         * RSX local memory, and fp_offset is an RSX-local offset.  Declaring it as
+         * main memory makes the RSX fetch microcode -- and write constants -- at
+         * that offset in cell memory instead, which on RPCS3 shows up as
+         *   rsx::get_address(offset=0xbf72e30, location=0xfeed0001):
+         *   RSXIO memory not mapped!
+         * and then as a dead RSX thread (the bogus constant write can land
+         * anywhere, including the CFIFO ring -- the R12 desync).  Both reference
+         * ports pass GCM_LOCATION_RSX here (ps3gl-xash/ps3gl_shaders.c:106,
+         * halo-ps3-port/src/ps3_gpu.c:957). */
         if (ps3gl.programs[bound].fp_ucode)
             rsxLoadFragmentProgramLocation(ctx, ps3gl.programs[bound].fp,
                                            ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_CELL);
+                                           GCM_LOCATION_RSX);
         ps3gl.active_program = bound;
         ps3gl.mvp_uploaded_gen = 0;
         /* New program, new constant bank: re-send every uniform it declares. */
@@ -473,14 +488,14 @@ void ps3gl_apply_shader(void)
             rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].env0_const,
                                            ps3gl.tmu[0].env.color,
                                            ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_CELL);
+                                           GCM_LOCATION_RSX);
             ps3gl.tmu_env_dirty &= ~1u;
         }
         if (ps3gl.programs[bound].env1_const && (ps3gl.tmu_env_dirty & 2u)) {
             rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].env1_const,
                                            ps3gl.tmu[1].env.color,
                                            ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_CELL);
+                                           GCM_LOCATION_RSX);
             ps3gl.tmu_env_dirty &= ~2u;
         }
         if (ps3gl.programs[bound].scale_const && ps3gl.scale_dirty) {
@@ -491,7 +506,7 @@ void ps3gl_apply_shader(void)
             scale[3] = 1.0f;
             rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].scale_const,
                                            scale, ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_CELL);
+                                           GCM_LOCATION_RSX);
             ps3gl.scale_dirty = 0;
         }
         /* Fog: uploaded whenever the bound program declares the uniforms.  No
@@ -501,7 +516,7 @@ void ps3gl_apply_shader(void)
             rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].fog_color_const,
                                            ps3gl.fog.color,
                                            ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_CELL);
+                                           GCM_LOCATION_RSX);
             ps3gl.fog_dirty &= ~1u;
         }
         if (ps3gl.programs[bound].fog_params_const && (ps3gl.fog_dirty & 2u)) {
@@ -512,7 +527,7 @@ void ps3gl_apply_shader(void)
             params[3] = 0.0f;
             rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].fog_params_const,
                                            params, ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_CELL);
+                                           GCM_LOCATION_RSX);
             ps3gl.fog_dirty &= ~2u;
         }
     }

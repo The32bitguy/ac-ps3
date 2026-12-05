@@ -150,6 +150,8 @@ static inline void ps3gl_rsx_stub(void *ctx, ...)
 #define rsxSetClearDepthStencil         ps3gl_rsx_stub
 #define rsxClearSurface                 ps3gl_rsx_stub
 #define rsxSetWriteBackendLabel         ps3gl_rsx_stub
+#define rsxSetWriteCommandLabel         ps3gl_rsx_stub
+#define rsxSetJumpCommand               ps3gl_rsx_stub
 #define rsxSetWaitLabel                 ps3gl_rsx_stub
 #define rsxFlushBuffer                  ps3gl_rsx_stub
 #define rsxFinish                       ps3gl_rsx_stub
