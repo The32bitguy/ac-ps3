@@ -1000,7 +1000,18 @@ XMB. Root causes found by diffing against the known-good
    slashes, debug-decryptable, zero tail — structurally identical to
    `ioquake3_oa_ps3.pkg`.
 
-3. **Boot trace for hardware debugging.** The client now appends milestones
+3. **PS3_SYSTEM_VER.** After the raw-pkg fix the install succeeded but the
+   XMB still showed "Corrupted Data" and multiMan refused the EBOOT. Extracting
+   the hardware-verified `ioquake3_oa_ps3.pkg` (its data area is
+   debug-encrypted, so it decrypts with the public debug keystream) showed the
+   SFOs have identical key sets but ours declared `PS3_SYSTEM_VER 04.9300`
+   while the working pkg declares `01.8000` — on a console running firmware
+   below 4.93 that field alone makes the entry "Corrupted Data".
+   `scripts/make-sfo.py` now defaults to `01.8000`. The EBOOT SELF headers
+   were compared field-by-field and are structurally identical (same magic,
+   key revision/type, ECDSA sig shape, embedded ELF header).
+
+4. **Boot trace for hardware debugging.** The client now appends milestones
    to `/dev_hdd0/acps3-boot.log` via `sysFs` (`acps3_bootlog()`,
    src/ps3platform.cpp — constructor fires pre-main), because a hardware boot
    that soft-launches back to the XMB otherwise leaves no trace. RPCS3
@@ -1016,10 +1027,10 @@ ioquake3's over `0x00..0xC0` except item count (5 vs 4: we also ship
 `PIC1.PNG`), sizes, the content-id string and the digest/signature region.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 253 919 bytes, 11 entries
-sha256  0b95071ac22a963bc76c4a014ec3c733768aa568131253de9790b248df3ae669
-ACPS30001.pkg 1 737 264 B  sha256 abf8dc2299861eaffc97b7c30720bbb0a05f5de33b36de6f5b8dc5b249db33a0
-ACPS30002.pkg   538 112 B  sha256 b18b6820b2b1f034db73a569283f6772f5f80a5a9bd310e76590e535b376ec46
+ac-ps3-1.0.0-engine-only.zip   2 253 914 bytes, 11 entries
+sha256  db9b5e1b5eb3381bd230c2782d7510bb728a5a8a8d1cce05a3b60cb2d3a8e87c
+ACPS30001.pkg 1 737 264 B  sha256 173a860cd3596232031b50c25203815734be5d2f07f6cb05580b65c877d6c9d3
+ACPS30002.pkg   538 112 B  sha256 9006f65b31b08aafe988458ddd82668171d4b88731ad8279ca2d4233c414da55
 ```
 
 Not verified: actual install/boot on CFW/HEN hardware (no console in the

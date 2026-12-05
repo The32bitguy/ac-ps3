@@ -206,14 +206,15 @@ Both PKGs verified against the known-good `ioquake3_ps3.pkg`: same header
 layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 253 919 bytes, 11 entries
-sha256  0b95071ac22a963bc76c4a014ec3c733768aa568131253de9790b248df3ae669
+ac-ps3-1.0.0-engine-only.zip   2 253 914 bytes, 11 entries
+sha256  db9b5e1b5eb3381bd230c2782d7510bb728a5a8a8d1cce05a3b60cb2d3a8e87c
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-pkgs    ACPS30001.pkg 1 737 264 B  sha256 abf8dc2299861eaffc97b7c30720bbb0a05f5de33b36de6f5b8dc5b249db33a0
-        ACPS30002.pkg   538 112 B  sha256 b18b6820b2b1f034db73a569283f6772f5f80a5a9bd310e76590e535b376ec46
+pkgs    ACPS30001.pkg 1 737 264 B  sha256 173a860cd3596232031b50c25203815734be5d2f07f6cb05580b65c877d6c9d3
+        ACPS30002.pkg   538 112 B  sha256 9006f65b31b08aafe988458ddd82668171d4b88731ad8279ca2d4233c414da55
         raw `pkg` output (NO package_finalize), like the hardware-verified
         ioquake3 PKGs: Type=0x00000001, EBOOT entry = NPDRM SELF, content-id
-        suffix ...0000, debug-encrypted data area
+        suffix ...0000, debug-encrypted data area, PS3_SYSTEM_VER 01.8000
+        (04.9300 made the XMB show 'Corrupted Data' on HEN < 4.93)
 inputs  client ac_client.self 1 721 280 B (retail-signed) sha256 4448debd…
         server ac_server.self   522 128 B (retail-signed) sha256 135c1137…
 ```

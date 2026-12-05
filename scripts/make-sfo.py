@@ -93,7 +93,10 @@ DEFAULT_CATEGORY = "HG"
 DEFAULT_PARENTAL_LEVEL = 3
 DEFAULT_RESOLUTION = 63          # 1080p / all modes, what PSL1GHT uses
 DEFAULT_SOUND_FORMAT = 279       # LPCM 2ch 48kHz + AC3/DTS bits, SDK default
-DEFAULT_PS3_SYSTEM_VER = "04.9300"
+# 01.8000 like the hardware-verified ioquake3 homebrew PKGs: a higher value
+# (e.g. 04.9300) makes the XMB flag the installed entry as "Corrupted Data"
+# on consoles running older firmware (HEN supports < 4.93).
+DEFAULT_PS3_SYSTEM_VER = "01.8000"
 DEFAULT_ATTRIBUTE = 0
 DEFAULT_BOOTABLE = 1
 
