@@ -550,6 +550,11 @@ uint64_t ps3gl_texture_chain_bytes(int width, int height);
 /* Colour-buffer accessor implemented in ps3gl_glapi.c: RSX A8R8G8B8 surface,
  * row 0 at the top, or NULL when there is no surface (host null build). */
 const void *ps3gl_get_color_buffer(uint32_t *pitch, uint32_t *width, uint32_t *height);
+
+/* One rectangle of the same surface (x, y = lower left, clamped by the video
+ * layer), rows top-down, or NULL when only the whole frame is available. */
+const void *ps3gl_get_color_region(int x, int y, int w, int h, uint32_t *pitch,
+                                   int *out_w, int *out_h);
 void             ps3gl_flush_deferred_texture_frees(void);
 
 /* RGB scale from the live TMU0 texenv (AC's overbright "x 2").  Returns what the
@@ -621,6 +626,18 @@ static inline uint32_t ps3gl_scale_color(uint32_t c, float scale)
     if (b > 255) b = 255;
     return (r << 24) | (g << 16) | (b << 8) | a;
 }
+
+/* Texel byte order: the upload path keeps the *vertex attribute* order above.
+ *
+ * W7-A briefly added a "texel order" packer here (0xAARRGGBB, i.e. bytes
+ * A,R,G,B, which is what an RSX A8R8G8B8 *word* looks like in big-endian
+ * memory) and used it in convert_level().  It is a plausible reading of the
+ * format and it is wrong in practice: with it the console presents black frames
+ * (ps3shot 2.8-17 KB at 1280x720, 98.8-99.3 % pure black, mean luminance
+ * 1.2/255) and with this order the same build draws ac_desert (1.31 MB, 505
+ * distinct colours, mean luminance 71, 60 fps).  Do not reintroduce it without a
+ * present-frame check -- the glshim test pins the working order on purpose.
+ * See docs/renderer-integration.md §13.2. */
 
 static inline int ps3gl_texsrc_code(GLenum src)
 {

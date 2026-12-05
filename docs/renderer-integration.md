@@ -1674,3 +1674,265 @@ one command away once M2 closes; the scripts are named in 12.4.
 | V4 | `stencilbits`/`hasstencil` on PS3: the surface has Z24S8, the engine never enables it, so `stencilshadow` is dead code on the console (12.7) | main.cpp owner |
 | X1 | the *quiet* client build cannot compile: `src/server.cpp` calls `acps3_debugputval()` under plain `#ifdef PS3` while `src/tools.h:1093` declares it only under `ACPS3_THREAD_DEBUG`, which `config-client.mk` adds only while `PS3_CLIENT_BRINGUP_DEBUG=1` (its own comment says so). The default build links; a release build with the diagnostics off (or a link against the quiet objects) fails on `server.cpp`. Fix: guard the four call sites or move the two declarations out of the `#ifdef` | build / server owner |
 | X2 | `tools/tests/glshim_test.sh`'s python completeness step is not charset-safe (12.8) | test owner |
+
+
+## 13. Lighting, water and the command FIFO (wave 7, W7-A/W7-A2)
+
+Owner: W7-A2 (finishing W7-A, whose session died before the decisive RPCS3
+test).  Files touched: `src/ps3gl/ps3gl_shaders.c` (registry + signature),
+`src/ps3gl/ps3gl_textures.c` (`glCopyTexSubImage2D`), `src/ps3gl/ps3gl.h`,
+`src/ps3gl/ps3gl_glapi.c` (`ps3gl_get_color_region`), `src/ps3video.c/.h`
+(guarded FIFO request, region readback), `src/main.cpp` (one call site),
+`tools/tests/glshim_test.*`, and this section.  Everything below is measured on
+this machine's RPCS3 0.0.43 (`--no-gui`, Vulkan) with
+`scripts/rpcs3-stage-data.sh --map ac_desert` +
+`scripts/rpcs3-shot.sh /dev_hdd0/game/ACPS30001 5 380 ...`; every claim that is
+not a console measurement says so.
+
+### 13.1 Root cause: the texenv signature had a history
+
+The world pass was drawn with `modulate` instead of AC's overbright program, so
+the map had no per-vertex lighting contribution and no `x 2` -- the "flat,
+unlit-looking" picture of 11.9.  The signature printed once per run was
+`sig0=00000000aa42c1a1`, which is
+
+```text
+TMU0 rgb   MODULATE arg0 TEXTURE  arg1 PREVIOUS  arg2 PRIMARY   RGB_SCALE 2
+TMU0 alpha MODULATE(TEX, PREV, CONST) SRC_ALPHA x1        (the INITTMU default)
+```
+
+against the registry row for `rendergl.cpp:754 setuptmu(0,"T * P x 2")`, which is
+the same picture with `arg2 = CONSTANT/SRC_COLOR` (`0xaa428121`).  The only
+difference is **an argument MODULATE never reads**, and it was not AC's fault
+that it differed: `texture.cpp:parsetmufunc()` writes only the sources and
+operands its `setuptmu()` string names, so `Arg2` keeps whatever the previous
+call left there.  `water.cpp:167` (`"T , K @ Ca"`) leaves `PRIMARY/SRC_ALPHA` in
+it, and the world pass that follows inherits it.  The signature was therefore a
+function of *which pass ran before it* -- the registry could never match
+reliably, and one water frame was enough to poison every later world batch.
+
+**Fix** (`ps3gl_shaders.c`): the signature is now canonical.
+`canonicalise_func()` walks the combine's real arity -- `REPLACE` reads `Arg0`,
+`MODULATE/ADD/SUBTRACT/DOT3` read `Arg0..Arg1`, `INTERPOLATE` reads all three --
+and pads every argument beyond it with the neutral
+`(CONSTANT, SRC_COLOR)` / `(CONSTANT, SRC_ALPHA)` pair the registry rows use.
+Same GL program picture, history-independent signature.  The two particle rows
+that had encoded the *old* (history-dependent) spelling are re-signed to match,
+and `ps3gl_shader_key()` now reports **every distinct signature pair once** with
+the program it resolved to, so a fallback can never be silent again (the old
+NOTE also only fired on `texenv_unknown == 0`, a counter `ps3gl_apply_shader()`
+only bumped when the *selected* program had no blob -- i.e. never for a
+fallback).  `ps3gl.stats.texenv_unknown` is now incremented where the fallback is
+decided, so "no fallbacks" is measurable instead of assumed.
+
+What the console prints now, from the run in 13.5:
+
+```text
+[ps3gl] texenv sig0=00000000aa420121 sig1=0000000000000000 -> modulate
+[ps3gl] texenv sig0=00000000aa428121 sig1=0000000000000000 -> overbright2x
+[ps3gl] texenv sig0=00000000ba6241c3 sig1=0000000000000000 -> interp_refl_t0
+```
+
+Three distinct signatures in the whole run, all three *registered*, zero
+`UNREGISTERED` lines in 8.5 MB of TTY (the tree before the fix printed
+`aa42c1a1 ... (UNREGISTERED: drawing with modulate)`).  `aa420121` is the plain
+`T * P` pass (models/HUD), `aa428121` is the world's `T * P x 2`, `ba6241c3` is
+water's `"T , K @ Ca"`.
+
+### 13.2 The texel-order "fix" was a regression: measured, reverted
+
+W7-A also added `ps3gl_pack_texel()` (`0xAARRGGBB`, bytes A,R,G,B) and used it in
+`convert_level()`, on the theory that an RSX A8R8G8B8 *surface* wants that byte
+order while the vertex path's `ps3gl_pack_color_ub()` (bytes R,G,B,A) does not.
+The reasoning is plausible and the measurement says it is wrong.  Same tree,
+same staging, one line apart, `every 1`, 5 frames:
+
+| upload order | ps3shot_1 | colours | mean luminance | pure black |
+|---|---|---|---|---|
+| `ps3gl_pack_texel` (A,R,G,B) | 17 010 B | 1 | 1.21/255 | 98.82 % |
+| `ps3gl_pack_color_ub` (R,G,B,A) | 1 312 508 B | 505 | 71.49/255 | 2.57 % |
+
+So the "texel order" build presents a black world (`verify_png.py`: FAIL, "no
+scene"), and the shipping order renders `ac_desert` at 60 fps.  The helper is
+gone, `glshim_test.c` now pins the order that renders (and says why), and the
+`convert_level()` call site carries a comment so it is not "improved" again
+without a present-frame check.  Whatever the format/remap combination really is
+on hardware, it is not a byte permutation to be guessed: the console answers the
+question loudly.
+
+### 13.3 The FIFO request is guarded, because RPCS3 faults inside it
+
+`gcmInitBody()` ignores the command-buffer size its caller passes and allocates
+gcm's *default*: the renderer prints `command buffer: 7167 words (27 KiB)`
+although SDL passes 0x10000 bytes to `rsxInit()`.  The only lever over that
+default is `gcmSetDefaultCommandBufferAndSegmentWordSize()`, called before the
+context is created -- and that import is what killed W7-B's relinked client with
+`Access violation reading location 0x4`.
+
+Two standalone probes (`build-ps3-logs/w7a2/probe`, `.../probe2`, built by their
+own `build.sh`, booted with `scripts/rpcs3-run.sh`, ~30 s each) settled what the
+guard can key on:
+
+```text
+[probe] gcmSetDefaultCommandBufferAndSegmentWordSize   stub=100d04e4 entry=100c36d0 toc=100d88d0
+[probe] gcmSetDisplayBuffer (known working)            stub=100d0374 entry=100c1dbc toc=100d88d0
+[probe] gcmSetFlipMode (known working)                 stub=100d036c entry=100c1db0 toc=100d88d0
+[probe] calling gcmSetDefaultCommandBufferAndSegmentWordSize(262144, 32768) pre-init
+   <process dies: no further line>
+```
+
+```text
+[probe2] calling gcmGetDefaultCommandWordSize()   -> 0
+[probe2] calling gcmGetDefaultSegmentWordSize()   -> 0
+[probe2] rsxInit ret=0 ctx=0x100d0ccc
+[probe2] ring before setter: begin=0x40101000 end=0x40107ffc -> 7167 words (27 KiB)
+[probe2] calling setter POST-init (262144, 32768) -> rc=-2145320705 (0x802100ff)
+[probe2] ring after setter:  7167 words (27 KiB)
+```
+
+Read together:
+
+1. the loader **does** bind the import -- its stub word holds an ordinary
+   function descriptor, the same shape as two gcm imports that work -- so "check
+   whether the pointer is set" cannot discriminate and a call cannot be made safe
+   by inspecting the address;
+2. a pre-init call dies inside RPCS3's handler (W7-B's crash, reproduced);
+3. a post-init call returns `0x802100ff` and leaves the ring alone, so it cannot
+   retro-fit a bigger FIFO either;
+4. the getter pair of the same gcm state is harmless there and reports **0**,
+   while hardware's reports gcm's real default (the 7168 words above).
+
+So the getter is the canary.  `ps3video_config_default_fifo()` asks
+`gcmGetDefaultCommandWordSize()` first and only calls the setter when the loader
+admits to having a default FIFO; otherwise it prints one line and leaves the
+7168-word ring and its (correct, W6-A2) wrap path alone:
+
+```text
+[ps3video] gcm default FIFO: 0 words in 0-word segments
+[ps3video] command FIFO request SKIPPED: this cellGcmSys has no settable default
+           FIFO ... on RPCS3 the setter faults inside the emulator (Access
+           violation at 0x4, build-ps3-logs/w7a2/probe), on hardware this is the
+           supported path.  docs/renderer-integration.md 13.3
+```
+
+`ACPS3_FIFO_WORDS=<words>` overrides the size *and* forces the call, for a real
+console (and only there).  The call site is `src/main.cpp`'s
+`SDL_Init(SDL_INIT_TIMER|SDL_INIT_VIDEO)` -- the one place that runs before
+SDL_PSL1GHT creates the context -- plus `ps3video_init()`'s own `rsxInit()`
+fallback; both are idempotent.
+
+**Measured cost of *not* having it** (world frames, `ac_desert`, 60 fps): with
+the water mirror in front of the camera the 7168-word ring wraps **14-15 times
+per frame** (12 830 frames at 14, 7 690 at 15, one 80-wrap first world frame)
+with 44 flushes per frame; a run whose view does not draw the mirror reports
+**3 wraps/frame** (22 235 frames), which is the same ring with a fifth of the
+commands.  Both: `0 bad`, `put == get` at every frame boundary.
+
+```text
+[ps3gl] FIFO frame 20522: used 2213/7167 words peak, est 29/batch, 44 flushes,
+        14 drains, 15 wraps, 0 bad, label 57368845; put=13224 get=13224 ref=0xffffffff
+```
+
+Each wrap is two full RSX idle waits, so on hardware the 1 MiB request is worth
+having; on RPCS3 it is not available at any call site that works, and that is
+what the guard documents instead of crashing.
+
+### 13.4 Water: the reflection pass costs ~8 ms/frame, and the region transfer is not safe yet
+
+`drawreflection()` runs a second world pass into a corner viewport and copies the
+result out with `glCopyTexSubImage2D()`.  With the default (`waterreflect 1`),
+measured over the steady state of two otherwise identical runs:
+
+| `waterreflect` | view | `[ps3perf]` frame avg | `[ps3perf]` draw avg | wraps |
+|---|---|---|---|---|
+| 1 (default) | mirror drawn | 16.67 ms (60.0 fps) | **11.3-11.8 ms** | 14-15 |
+| 0 | same map, mirror off | 16.67 ms (60.0 fps) | **3.5 ms** | 3-4 |
+| 1 | mirror not in view | 16.67 ms (60.0 fps) | **2.4-2.5 ms** | 3 |
+
+so when the mirror is drawn it costs **~7.9 ms of a 16.7 ms frame** -- 47 % of
+the budget, and the single largest renderer cost on this port (the AC spawn view
+differs run to run, so the third row is the same code without the pass; all
+three rows are the same build).  The frame rate is unchanged (vsync), which is
+exactly why the draw average is the number to watch: the headroom is gone.
+
+The transfer is the part that can be fixed, and W7-A implemented it:
+`PS3_RSX_GetColorRegion()` pulls back just the mirrored rectangle (1 048 576 B
+for AC's 512x512 mirror instead of 3 686 400 B for the frame -- 28.4 %), and the
+console logs it.  It is **off by default** (`PS3GL_COPY_REGION`, 0 in
+`ps3gl_textures.c`) because with it every presented frame is black -- 17 010 B at
+1280x720, 98.8 % pure black, on a build that renders normally with the
+full-frame path (13.2's second row).  The mirror texture is not the only thing a
+sub-rectangle transfer touches, and an experiment that has to be understood
+before it is trusted does not belong on the default path.  The capability and the
+video-layer function stay (they are the right shape, and hardware may behave),
+the call site is one `#if`.
+
+Practical recommendation on hardware until then: `waterreflect 0` in
+`config/autoexec.cfg` (or per map, `mapoverride_nowaterreflect`), given the
+7.9 ms; `reflectsize` only shrinks the *reflection render*, not the transfer, so
+it is not the knob to reach for.
+
+### 13.5 Verification (W7-A2, this tree)
+
+```text
+sh tools/tests/glshim_test.sh                      -> 113 checks, 0 failure(s), rc 0
+scripts/wsl.sh -c 'ASAN=1 CC=gcc CXX=g++ sh tools/tests/glshim_test.sh'
+                                                   -> 113 checks, 0 failure(s), no ASan report
+scripts/wsl.sh -c 'make -f build/Makefile.ps3client all'
+                                                   -> ELF + CEX/sprx .self + fake .self
+scripts/host-client-build.sh --no-deps             -> host client builds and links
+tools/tests/render_smoke.sh --no-build             -> RESULT: PASS (ac_desert)
+scripts/rpcs3-stage-data.sh --map ac_desert        -> EBOOT.BIN restaged
+scripts/rpcs3-shot.sh /dev_hdd0/game/ACPS30001 5 380 <outdir>
+                                                   -> 5 frames, boots, 60 fps, 0 UNREGISTERED
+```
+
+The frames of the run that carries the lighting fix
+(`build-ps3-logs/rpcs3-runs/w7a2-vertexorder/`, compared with W7-A's pre-fix
+baseline `.../w7a-before/` by `build-ps3-logs/w7a/compare_png.py --pair`):
+
+```text
+w7a-before (modulate fallback)     283 distinct colours, mean luminance 69.57,
+                                   bands 104-129: 0.25 %, 130-155: 0.00 %
+w7a2-vertexorder (overbright2x)    505 distinct colours, mean luminance 71.49,
+                                   bands 104-129: 15.07 %, 130-155: 3.74 %
+delta                              +222 colours, +14.8 pp in 104-129, +3.7 pp
+                                   in 130-155, mean +1.92/255
+```
+
+That is what "the lighting fix is visible" means numerically: the pre-fix frame
+had almost nothing above luminance 103 (the CPU-folded, unlit picture), the new
+one has 19 % of its pixels there, which is the per-vertex light and the `x 2`
+overbright contribution arriving in the fragment program.  `verify_png.py`:
+**PASS (rendered scene)**, 0.1 % pure black, 1280x720.
+
+The final tree -- after the texel order was reverted and the dead helper removed
+-- was booted once more from a fresh stage
+(`build-ps3-logs/rpcs3-runs/w7a2-final/`): boots, renders, 5 frames,
+`PASS (rendered scene)`, 1 266 071 B, 330 distinct colours, mean luminance
+72.61/255, 0.13 % pure black, 0 `UNREGISTERED`, same three registered signatures,
+`draw avg 2.4-2.5 ms` in a view without the mirror.
+
+Two things to know when reading those numbers:
+
+* dump *parity* matters.  `ps3shot` reads the buffer that was just flipped, and
+  on RPCS3 only one of the two display buffers ever receives a present, so
+  `every 1` alternates content/blank while an even `every` (240, 60) lands on the
+  blank one every time and looks like a black-world regression.  All the frames
+  quoted here are `every 1`, index 1.  This is a capture-harness property, not a
+  renderer one -- `docs/gameplay.md` 4.4 saw the same effect.
+* the earlier W7-A "final" run in `build-ps3-logs/w7a/` (07:14) was *not* a
+  renderer regression: its five frames are the loading screen with the map
+  preview, because the run armed the dump during the load (81 % black,
+  397 colours).  13.2's black frames are different: they are uniform
+  (2.7-17 KB) and they follow the texel-order change.
+
+### 13.6 What is left
+
+| # | item | owner |
+|---|---|---|
+| 13-A | a 1 MiB FIFO on hardware: needs a console run with `ACPS3_FIFO_WORDS=262144` (env of a real build), and the wrap count from `[ps3gl] FIFO frame` should go 14-15 -> 0-1 | hardware owner |
+| 13-B | the sub-rectangle readback (`PS3GL_COPY_REGION 1`): black frames on RPCS3, unexplained; fixing it pays back 2.6 MB/frame of transfer | ps3gl |
+| 13-C | water reflection at 7.9 ms/frame: default it off on PS3 until 13-B, or move the mirror to a real render target | ps3gl / renderer |
+| 13-D | `every`-parity in `ps3shot` (13.5): make the dump read the presented buffer deterministically instead of documenting the workaround | ps3shot owner |
+| 13-E | RPCS3 does not implement `cellGcmSetDefaultCommandBufferAndSegmentWordSize` at all (probe evidence above); a guard is the only portable answer while that is true | RPCS3 upstream |

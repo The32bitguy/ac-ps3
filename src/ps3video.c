@@ -21,6 +21,7 @@
 #include "ps3gl.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef PS3
@@ -40,6 +41,13 @@
 
 #define RSX_CB_SIZE     (1 * 1024 * 1024)   /* command buffer, matches T02's sample */
 #define RSX_HOST_SIZE   (8 * 1024 * 1024)   /* IO/host buffer for the command FIFO */
+
+/* Command FIFO size asked of GCM, in 32-bit words (the unit the gcm API is
+ * named after).  One MiB: the reference ports allocate the same, and a world
+ * frame of ac_desert emits ~300 000 words, so a 262 144-word ring never has to
+ * wrap inside a frame. */
+#define PS3VIDEO_FIFO_WORDS     (1024u * 1024u / 4u)
+#define PS3VIDEO_FIFO_SEG_WORDS (PS3VIDEO_FIFO_WORDS / 8u)
 
 /* Frame diagnostics (defined after ps3video_init): a marker in every colour
  * buffer at init and a sample readback of the first presented frames. */
@@ -82,9 +90,116 @@ static u32            s_readback_mapped = 0;
 static int            s_readback_fb     = -1;
 static u32            s_readback_frame  = 0;
 
+/* Rectangle readback cache (PS3_RSX_GetColorRegion).  Same staging buffer as
+ * the full-frame path -- one 256x256 region is at most a fourteenth of a frame,
+ * so a second allocation would be waste -- with its own key, and taking either
+ * one invalidates the other. */
+static int            s_region_fb       = -1;
+static u32            s_region_frame    = 0;
+static int            s_region_x        = 0;
+static int            s_region_y        = 0;
+static int            s_region_w        = 0;
+static int            s_region_h        = 0;
+static u32            s_region_pitch    = 0;
+
 /* ------------------------------------------------------------------------- */
 /* helpers                                                                   */
 /* ------------------------------------------------------------------------- */
+
+/* 0 = not asked yet, 1 = the request was accepted, -1 = this gcm has no
+ * settable default FIFO (see ps3video_config_default_fifo). */
+static int s_fifo_request = 0;
+
+/* Size the RSX command FIFO before anyone creates the RSX context.
+ *
+ * Who allocates it: whichever of the two callers reaches gcmInitBody() first.
+ * In this port that is SDL_PSL1GHT, inside SDL_Init(SDL_INIT_VIDEO) in
+ * src/main.cpp ("init: sdl"); ps3video_init() only allocates one when SDL did
+ * not, because a second context is CELL_ENOMEM.
+ *
+ * Why it has to be set here: gcmInitBody() ignores the cmdSize argument its
+ * caller passes and allocates gcm's *default* command word size instead, which
+ * is 7168 words (28 KiB).  Measured in the renderer's own init line:
+ *
+ *     [ps3gl] command buffer: 7167 words (27 KiB) at FIFO byte 4096
+ *
+ * although SDL passes 0x10000 bytes (16 384 words) to rsxInit().  A world
+ * frame of ac_desert emits ~300 000 words, so the writer reaches the end of the
+ * ring 2-6 times per frame and ps3gl_fifo_wrap() has to drain the RSX twice per
+ * wrap -- pure latency (docs/renderer-integration.md §11.9 and §13.3).
+ * gcmSetDefaultCommandBufferAndSegmentWordSize() is the only lever that changes
+ * what the next gcmInitBody() allocates, so main.cpp calls this immediately
+ * before SDL_Init() and ps3video_init() calls it again before its own rsxInit()
+ * fallback.  Both calls are idempotent.
+ *
+ * Why there is a guard: the setter is an import from cellGcmSys and it is not
+ * implemented everywhere this port runs.  Measured on this machine's RPCS3
+ * 0.0.43 (the two standalone probes under build-ps3-logs/w7a2/probe and
+ * .../probe2):
+ *
+ *   - the loader *does* bind the import: its stub word holds a normal function
+ *     descriptor (entry 0x100c36d0, TOC 0x100d88d0), the same shape as the two
+ *     gcm imports that work (gcmSetDisplayBuffer 0x100c1dbc, gcmSetFlipMode
+ *     0x100c1db0).  So "is the stub word set" cannot discriminate, and a
+ *     call cannot be made safe by checking the pointer;
+ *   - calling it *before* the RSX context exists dies with an access violation
+ *     at 0x4 inside the emulator's handler -- exactly the boot crash W7-B saw
+ *     on a client relinked with this change;
+ *   - calling it *after* the context exists returns 0x802100ff and leaves the
+ *     ring untouched, so it cannot retro-fit a bigger FIFO either;
+ *   - the getter pair of the same gcm state (cellGcmGetDefaultCommandWordSize /
+ *     ...SegmentWordSize) *is* harmless there and reports 0.
+ *
+ * Hardware's getter reports gcm's real default (the 7168 words above), so the
+ * getter is the canary: ask it first, and only touch the setter when the loader
+ * admits to having a default FIFO size at all.  A loader without the API costs
+ * one log line instead of a boot crash.  ACPS3_FIFO_WORDS overrides the size,
+ * and forces the call even when the canary fails -- an escape hatch for a real
+ * console whose getter would behave differently, never something to set on
+ * RPCS3. */
+int ps3video_config_default_fifo(void)
+{
+    u32 words, seg, want = PS3VIDEO_FIFO_WORDS, want_seg = PS3VIDEO_FIFO_SEG_WORDS;
+    const char *env;
+    s32 rc;
+
+    if (s_fifo_request)
+        return s_fifo_request > 0;
+
+    env = getenv("ACPS3_FIFO_WORDS");
+    if (env && *env) {
+        unsigned long v = strtoul(env, NULL, 0);
+        if (v >= 1024 && v <= (4u * 1024u * 1024u / 4u)) {
+            want = (u32)v & ~7u;
+            want_seg = (want / 8u) & ~7u;
+        }
+    }
+
+    words = gcmGetDefaultCommandWordSize();
+    seg   = gcmGetDefaultSegmentWordSize();
+    printf("[ps3video] gcm default FIFO: %u words in %u-word segments%s\n",
+           (unsigned)words, (unsigned)seg, env && *env ? " (ACPS3_FIFO_WORDS set)" : "");
+
+    if ((!env || !*env) && (words < 1024u || seg == 0u || (words & 7u) != 0u)) {
+        printf("[ps3video] command FIFO request SKIPPED: this cellGcmSys has no "
+               "settable default FIFO (getter reports %u words / %u-word "
+               "segments).  Keeping the SDK's 7168-word ring and its wrap path "
+               "-- on RPCS3 the setter faults inside the emulator (Access "
+               "violation at 0x4, build-ps3-logs/w7a2/probe), on hardware this "
+               "is the supported path.  docs/renderer-integration.md 13.3\n",
+               (unsigned)words, (unsigned)seg);
+        s_fifo_request = -1;
+        return 0;
+    }
+
+    rc = gcmSetDefaultCommandBufferAndSegmentWordSize(want, want_seg);
+    printf("[ps3video] command FIFO request: %u words (%u KiB) in %u segments of "
+           "%u words -- rc %d\n",
+           (unsigned)want, (unsigned)(want * 4u / 1024u),
+           (unsigned)(want / want_seg), (unsigned)want_seg, (int)rc);
+    s_fifo_request = (rc == 0) ? 1 : -1;
+    return s_fifo_request > 0;
+}
 
 static u64 ps3video_ticks(void)
 {
@@ -278,6 +393,10 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
         printf("[ps3video] RSX already up (gGcmContext=%p), reusing the SDK context\n",
                (void *)s_ctx);
     } else {
+        /* SDL did not create the context, so this call is the one that
+         * sizes it (see ps3video_config_default_fifo).  No-op when
+         * main.cpp already asked. */
+        ps3video_config_default_fifo();
         ret = rsxInit(&s_ctx, RSX_CB_SIZE, RSX_HOST_SIZE, s_host_addr);
         printf("[ps3video] rsxInit ret=%d ctx=%p (cb %u KiB, io %u MiB)\n",
                (int)ret, (void *)s_ctx, RSX_CB_SIZE / 1024, RSX_HOST_SIZE / (1024 * 1024));
@@ -639,6 +758,9 @@ void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
         ps3gl_wait_idle(s_ctx);
         s_readback_fb = fb;
         s_readback_frame = s_flip_count;
+        /* A full-frame copy overwrites the region path's contents too. */
+        s_region_fb = -1;
+        s_region_frame = 0;
 
         if (!warned) {
             printf("[ps3video] readback: %ux%u frame from fb %d via local-to-main "
@@ -652,6 +774,82 @@ void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
     if (pitch)  *pitch  = s_readback_pitch;
     if (width)  *width  = s_width;
     if (height) *height = s_height;
+    return s_readback_buffer;
+}
+
+/* One rectangle of the presented frame, pulled back on its own.  Same handshake
+ * as the full-frame path (transfer command, then a wait on a fence behind it),
+ * but the bytes moved are w * h * 4 instead of the whole surface: AC's water
+ * reflection asks for the 256x256 corner it renders the mirror into
+ * (rendergl.cpp:drawreflection() sets glViewport(0,0,size,size) and then copies
+ * exactly that), and 262 KB instead of 3.7 MB is most of what that pass costs
+ * on the console (docs/renderer-integration.md §13.2). */
+void *PS3_RSX_GetColorRegion(int x, int y, int w, int h, uint32_t *dst_pitch,
+                             int *out_w, int *out_h)
+{
+    int fb = s_in_frame ? s_cur_fb : s_last_fb;
+    size_t need;
+    u32 dpitch;
+    u32 src_x, src_y;
+
+    if (!s_ready || !s_readback_buffer || !s_readback_offset)
+        return NULL;
+    if (w <= 0 || h <= 0 || x < 0 || y < 0)
+        return NULL;
+    if ((u32)x + (u32)w > s_width || (u32)y + (u32)h > s_height)
+        return NULL;
+
+    /* The transfer engine needs a whole number of 16-byte units per row; 64 is
+     * what the tile granularity likes and costs nothing. */
+    dpitch = (((u32)w * 4u) + 63u) & ~63u;
+    need = (size_t)dpitch * (size_t)h;
+    if (need > (size_t)s_readback_pitch * (size_t)s_height)
+        return NULL;
+
+    /* RSX rows run top-down, GL rows bottom-up: the rectangle's top row is
+     * (s_height - y - h) in surface coordinates. */
+    src_x = (u32)x;
+    src_y = s_height - (u32)y - (u32)h;
+
+    if (!(s_region_fb == fb && s_region_frame == s_flip_count &&
+          s_region_x == x && s_region_y == y &&
+          s_region_w == w && s_region_h == h)) {
+        static int region_reports = 0;
+
+        rsxSetTransferImage(s_ctx, GCM_TRANSFER_LOCAL_TO_MAIN,
+                            s_readback_offset, dpitch, 0, 0,
+                            s_color_offset[fb], s_color_pitch, src_x, src_y,
+                            (u32)w, (u32)h, 4);
+        rsxFlushBuffer(s_ctx);
+        ps3gl_wait_idle(s_ctx);
+
+        /* One line per run (W7-A): the whole point of this path is that the
+         * transfer is small, and the number is what the docs quote. */
+        if (region_reports < 2) {
+            printf("[ps3video] readback: %dx%d region at %d,%d from fb %d "
+                   "(%u bytes, %.1f%% of the %u-byte frame)\n",
+                   w, h, x, y, fb, (unsigned)need,
+                   100.0f * (float)need / (float)(s_readback_pitch * s_height),
+                   (unsigned)(s_readback_pitch * s_height));
+            region_reports++;
+        }
+
+        /* The full-frame cache no longer describes the staging buffer. */
+        s_readback_fb = -1;
+        s_readback_frame = 0;
+
+        s_region_fb    = fb;
+        s_region_frame = s_flip_count;
+        s_region_x     = x;
+        s_region_y     = y;
+        s_region_w     = w;
+        s_region_h     = h;
+        s_region_pitch = dpitch;
+    }
+
+    if (dst_pitch) *dst_pitch = s_region_pitch;
+    if (out_w)     *out_w     = w;
+    if (out_h)     *out_h     = h;
     return s_readback_buffer;
 }
 
@@ -685,6 +883,24 @@ void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
     if (width)  *width = 0;
     if (height) *height = 0;
     return NULL;
+}
+
+void *PS3_RSX_GetColorRegion(int x, int y, int w, int h, uint32_t *dst_pitch,
+                             int *out_w, int *out_h)
+{
+    (void)x; (void)y; (void)w; (void)h;
+    if (dst_pitch) *dst_pitch = 0;
+    if (out_w)     *out_w = 0;
+    if (out_h)     *out_h = 0;
+    return NULL;
+}
+
+int ps3video_config_default_fifo(void)
+{
+    /* No RSX on the host; the renderer keeps its ps3gl_get_color_buffer()
+     * contract of "colour buffer not available".  Nothing to size, and the
+     * "canary says no" answer is what the PS3 path would give too. */
+    return 0;
 }
 
 #endif /* PS3 */

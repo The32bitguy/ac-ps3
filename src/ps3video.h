@@ -46,6 +46,22 @@ int  ps3video_init(uint32_t req_w, uint32_t req_h);
 void ps3video_shutdown(void);
 int  ps3video_is_ready(void);
 
+/* Size the RSX command FIFO.  Must run *before* the RSX context is created --
+ * in this port that is SDL_Init(SDL_INIT_VIDEO) in src/main.cpp, because
+ * SDL_PSL1GHT brings the RSX up and ps3video adopts its context.  gcm allocates
+ * its 28 KiB default whatever size the caller asks for, so the default has to
+ * be replaced first; ps3gl measures the ring it actually got and prints it
+ * ("[ps3gl] command buffer: N words").
+ *
+ * Guarded: the setter is a cellGcmSys import that RPCS3 does not implement and
+ * faults on (Access violation at 0x4, before the RSX exists), so this asks
+ * gcmGetDefaultCommandWordSize() first and does nothing when the loader reports
+ * no default FIFO.  ACPS3_FIFO_WORDS=<words> overrides the size and forces the
+ * call (hardware escape hatch).  Idempotent; returns 1 when a request was made,
+ * 0 when it was skipped or on the host build.
+ * See docs/renderer-integration.md §13.3. */
+int ps3video_config_default_fifo(void);
+
 /* GCM context ps3gl_init() needs.  NULL when the video layer is down. */
 void *ps3video_context(void);
 
@@ -73,6 +89,22 @@ void ps3video_check_callback(void);
  * A8R8G8B8 surface currently being drawn (or the last presented one when
  * called between frames), row 0 at the top, or NULL on a host build. */
 void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height);
+
+/* One rectangle of the same surface, for glCopyTexSubImage2D's callers (water
+ * reflection, map-model preview, minimap).  GL window coordinates -- (x, y) is
+ * the *lower* left corner -- clamped to the surface; the returned pointer is
+ * the region's top row, `dst_pitch` its row pitch in bytes and `w`/`h` the
+ * clamped size (rows top-down, like PS3_RSX_GetColorBuffer()).
+ *
+ * Why it exists: the transfer that makes RSX pixels readable by the PPU costs
+ * bytes moved, and AC asks for a 256x256 corner of a 1280x720 frame.  Pulling
+ * back the whole frame for that is 3 686 400 bytes instead of 262 144 -- 14x
+ * more traffic plus the same full RSX idle wait (docs/renderer-integration.md
+ * §13.2).  Returns NULL when the region cannot be produced (host build, no
+ * colour buffer, bigger than the staging buffer): the caller then falls back
+ * to PS3_RSX_GetColorBuffer(). */
+void *PS3_RSX_GetColorRegion(int x, int y, int w, int h, uint32_t *dst_pitch,
+                             int *out_w, int *out_h);
 
 #ifdef __cplusplus
 }

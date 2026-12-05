@@ -229,14 +229,16 @@ static unsigned char *level_source(int w, int h, int level)
     return src;
 }
 
-/* The word a texture level's first texel must hold.  Textures are RSX
- * A8R8G8B8 *surfaces* (bytes A,R,G,B in memory, ps3gl_pack_texel()), not vertex
- * attributes (bytes R,G,B,A, ps3gl_pack_color*()).  Getting that wrong is
- * silent in a unit test and violet on screen: docs/renderer-integration.md
- * section 13.1. */
+/* The word a texture level's first texel must hold, built with the packer the
+ * upload path actually uses (ps3gl_pack_color_ub: bytes R,G,B,A).  W7-A switched
+ * convert_level() to an A8R8G8B8 "texel order" packer (ps3gl_pack_texel, bytes
+ * A,R,G,B) on the theory that the RSX wants that; on the console it makes every
+ * presented frame black, and reverting it brings ac_desert back on the very same
+ * build (docs/renderer-integration.md 13.2).  The expectation therefore stays on
+ * the order that renders. */
 static uint32_t level_texel(int level)
 {
-    return ps3gl_pack_texel((uint8_t)level, (uint8_t)level, (uint8_t)level, 255);
+    return ps3gl_pack_color_ub((uint8_t)level, (uint8_t)level, (uint8_t)level, 255);
 }
 
 /* Upload level 0 plus the rest of the chain of a w x h image, one glTexImage2D
@@ -958,13 +960,17 @@ int main(void)
     }
 
     /* ------------------------------------------------------------ */
-    /* 13d. texel byte order (RSX A8R8G8B8 surface vs GL vertex attr) */
+    /* 13d. texel byte order: measured on the console, not assumed */
     /* ------------------------------------------------------------ */
-    /* A texture block holds 0xAARRGGBB, i.e. bytes A,R,G,B in big-endian
-     * memory.  The vertex-attribute packer is one byte away from that
-     * (ps3gl_pack_color*() -> bytes R,G,B,A); using it for texels makes the RSX
-     * read A=R, R=G, G=B, B=255, so every texture gains a saturated blue
-     * channel -- the violet world of docs/renderer-integration.md 13.1. */
+    /* The upload path packs a level's texels with the vertex/attribute order
+     * (bytes R,G,B,A -> 0xRRGGBBAA).  W7-A's counter-theory -- that the RSX's
+     * A8R8G8B8 surfaces want bytes A,R,G,B -- is what ps3gl_pack_texel() encoded,
+     * and on RPCS3 it is wrong: with convert_level() using it every presented
+     * frame is black (ps3shot 2.8-17 KB, 98.8-99.3 % pure black, mean luminance
+     * 1.2/255), while the same build with this order draws ac_desert (1.31 MB,
+     * 505 distinct colours, 60 fps).  See docs/renderer-integration.md 13.2.
+     * The checks below pin the shipping order, so a future "fix" has to change
+     * them on purpose. */
     {
         static const unsigned char px[3] = { 0x11, 0x22, 0x33 };
         ps3gl_texture_t *t;
@@ -976,10 +982,10 @@ int main(void)
                      GL_UNSIGNED_BYTE, px);
         t = ps3gl_texture_find(probe);
         check(t != NULL && t->data != NULL, "1x1 RGB probe uploaded");
-        check(t && t->data && ((const uint32_t *)t->data)[0] == 0xFF112233u,
-              "a texel is stored A,R,G,B (RSX A8R8G8B8), not R,G,B,A");
-        check(ps3gl_pack_texel(1, 2, 3, 4) == 0x04010203u,
-              "the texel packer puts alpha in the most significant byte");
+        check(t && t->data && ((const uint32_t *)t->data)[0] == 0x112233FFu,
+              "a texel is stored R,G,B,A (the order the RSX path renders with)");
+        check(ps3gl_pack_color_ub(1, 2, 3, 4) == 0x01020304u,
+              "the texel packer keeps alpha in the least significant byte");
         glDeleteTextures(1, &probe);
     }
 

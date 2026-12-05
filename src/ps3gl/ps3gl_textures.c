@@ -122,6 +122,10 @@ static void convert_level(uint8_t *dst, const uint8_t *src, int w, int h,
             } else {
                 r = g = b = 0; a = 255;
             }
+            /* Vertex order, not the A8R8G8B8 texel order: see the switch
+             * above convert_level().  Measured on RPCS3, using
+             * ps3gl_pack_texel() here makes every presented frame black
+             * (build-ps3-logs/w7a2/, §13.2). */
             drow[x] = ps3gl_pack_color_ub(r, g, b, a);
             srow += components;
         }
@@ -532,6 +536,8 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
     ps3gl_texture_t *t;
     const uint8_t *base;
     uint32_t pitch = 0, sw = 0, sh = 0;
+    int rx = 0, ry = 0, rw = 0, rh = 0;
+    int region = 0;
     GLint row;
 
     if (!ps3gl_ptr || target != GL_TEXTURE_2D || level != 0) return;
@@ -553,7 +559,39 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
     ps3gl_flush_imm();
     ps3gl_wait_idle(ps3gl_get_ctx());
 
-    base = (const uint8_t *)ps3gl_get_color_buffer(&pitch, &sw, &sh);
+    /* Whole frame, or just the rectangle?  PS3_RSX_GetColorRegion() exists and
+     * works (the video layer logs "readback: WxH region ..."), and on paper it
+     * is the right transfer for this call: AC's water reflection renders the
+     * mirror into a 512x512 viewport and copies exactly that, so the full-frame
+     * path moves 3.7 MB where 1.0 MB would do (docs/renderer-integration.md
+     * §13.4).
+     *
+     * It is off by default because of what the console shows when it is on: the
+     * first world frames are already black (ps3shot 17 KB / 1280x720, 98.8 %
+     * pure black, mean luminance 1.2/255) while the very same build with the
+     * full-frame path draws ac_desert (505 distinct colours, mean luminance
+     * 71.5 -- build-ps3-logs/w7a2/, §13.4).  The mirror texture is not the only thing
+     * the sub-rect transfer touches, so the difference is not a texture bug to
+     * paper over; until it is understood the correct-by-construction path wins.
+     * Define PS3GL_COPY_REGION=1 to re-test (hardware may behave). */
+#ifndef PS3GL_COPY_REGION
+#define PS3GL_COPY_REGION 0
+#endif
+#if PS3GL_COPY_REGION
+    base = (const uint8_t *)ps3gl_get_color_region(x, y, w, h, &pitch, &rw, &rh);
+    if (base && pitch && rw >= w && rh >= h) {
+        region = 1;
+        sw = (uint32_t)rw;
+        sh = (uint32_t)rh;
+    } else
+#endif
+    {
+        base = (const uint8_t *)ps3gl_get_color_buffer(&pitch, &sw, &sh);
+        if (base && pitch) {
+            rx = 0;
+            ry = 0;
+        }
+    }
     if (!base || !pitch) {
         static int warned = 0;
         if (!warned) {
@@ -565,9 +603,12 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
     }
 
     for (row = 0; row < h; row++) {
-        GLint sy = (GLint)sh - 1 - (y + row);
+        /* Region reads are already the rectangle: its top row is GL row
+         * y + h - 1, and column 0 is GL column x (the transfer did the
+         * cropping).  The full-frame path keeps the explicit Y flip. */
+        GLint sy = region ? (GLint)h - 1 - row : (GLint)sh - 1 - (y + row);
         uint8_t *drow = t->data + ((size_t)(yoff + row) * t->width + xoff) * 4;
-        GLint sx = x;
+        GLint sx = region ? 0 : x;
 
         if (sy < 0 || sy >= (GLint)sh) {
             memset(drow, 0, (size_t)w * 4);
@@ -584,6 +625,8 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
         if (w > 0)
             memcpy(drow, base + (size_t)sy * pitch + (size_t)sx * 4, (size_t)w * 4);
     }
+    (void)rx;
+    (void)ry;
 
     t->content_dirty = 1;
     ps3gl.tmu[ps3gl.active_tmu].dirty = 1;

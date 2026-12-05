@@ -108,6 +108,48 @@ static uint64_t pack_func_ex(const ps3gl_texfunc_t *f)
     return pack_func(c, s0, s1, s2, o0, o1, o2, f->scale);
 }
 
+/* Arguments a combine actually reads (ARB_texture_env_combine /
+ * ARB_texture_env_dot3):
+ *
+ *   REPLACE               Arg0
+ *   MODULATE ADD SUBTRACT Arg0, Arg1        (DOT3 is Arg0 x Arg1 as well)
+ *   INTERPOLATE           Arg0, Arg1, Arg2  (the only three-input mode)
+ *
+ * The arguments a mode does not read are dead GL state, and AC leaves them
+ * dirty on purpose: texture.cpp:parsetmufunc() only writes the sources and
+ * operands its setuptmu() string names, so TMU0's Arg2 keeps whatever the last
+ * setuptmu() put there.  water.cpp:167 ("T , K @ Ca") leaves PRIMARY/SRC_ALPHA
+ * in Arg2, and the very next world pass -- rendergl.cpp:754
+ * setuptmu(0,"T * P x 2") -- then signs as MODULATE{TEXTURE,PREVIOUS,PRIMARY}
+ * {SRC_COLOR,SRC_COLOR,SRC_ALPHA} x2 = 0xaa42c1a1 instead of the overbright
+ * row's 0x...c1a0-and-friends, misses the registry and renders with plain
+ * modulate: flat, unlit-looking world (docs/renderer-integration.md §13).
+ *
+ * So the signature has to be canonical: pad every argument the combine ignores
+ * with the neutral (CONSTANT, SRC_COLOR for RGB / SRC_ALPHA for alpha) pair the
+ * registry rows use.  Same GL program picture, but now history-independent. */
+static int combine_arity(int combine)
+{
+    switch (combine) {
+    case PS3GL_COMBINE_REPLACE:     return 1;
+    case PS3GL_COMBINE_INTERPOLATE: return 3;
+    default:                        return 2;   /* MODULATE, ADD, SUBTRACT, DOT3 */
+    }
+}
+
+static void canonicalise_func(ps3gl_texfunc_t *f, int alpha)
+{
+    int arity = combine_arity(ps3gl_texcombine_code(f->combine));
+    int i;
+
+    if (arity < 1)
+        arity = 1;      /* unknown/0: keep whatever the driver last saw */
+    for (i = arity; i < 3; i++) {
+        f->src[i] = GL_CONSTANT_ARB;
+        f->op[i]  = alpha ? GL_SRC_ALPHA : GL_SRC_COLOR;
+    }
+}
+
 /* A legacy texenv mode is defined in terms of the equivalent combine, so the
  * signature is computed from the expansion, never from the mode field. */
 static void effective_funcs(const ps3gl_texenv_t *env,
@@ -148,6 +190,11 @@ uint64_t ps3gl_texenv_signature(const ps3gl_texenv_t *env)
         return 0;
 
     effective_funcs(env, &rgb, &alpha);
+    /* Dead arguments out of the signature: setuptmu() never resets them (see
+     * canonicalise_func()), so without this the world pass signs differently
+     * depending on which water/particle pass ran before it. */
+    canonicalise_func(&rgb, 0);
+    canonicalise_func(&alpha, 1);
     sr = pack_func_ex(&rgb);
     sa = pack_func_ex(&alpha);
     if (!sr || !sa)
@@ -179,7 +226,7 @@ static const ps3gl_texenv_program_t s_registry[] = {
 
     /* renderparticles.cpp:115  setuptmu(0,"C * T","= Ca") */
     { SIG(F(CM_MOD, S_PRIM, S_TEX, S_CONST, O_C, O_C, O_C, 1),
-          F(CM_REP, S_PRIM, S_PREV, S_CONST, O_A, O_A, O_A, 1)),
+          F(CM_REP, S_PRIM, S_CONST, S_CONST, O_A, O_A, O_A, 1)),
       0, PS3GL_PROG_MOD_ALPHA, "ac.particle_tmu0",
       "renderparticles.cpp setuptmu(0,\"C * T\",\"= Ca\")" },
 
@@ -203,7 +250,7 @@ static const ps3gl_texenv_program_t s_registry[] = {
 
     /* renderparticles.cpp:115+121  explosion: TMU0 "C * T"/"= Ca", TMU1 "P * Ta x 4" */
     { SIG(F(CM_MOD, S_PRIM, S_TEX, S_CONST, O_C, O_C, O_C, 1),
-          F(CM_REP, S_PRIM, S_PREV, S_CONST, O_A, O_A, O_A, 1)),
+          F(CM_REP, S_PRIM, S_CONST, S_CONST, O_A, O_A, O_A, 1)),
       SIG(F(CM_MOD, S_PREV, S_TEX, S_CONST, O_C, O_A, O_C, 4),
           F(CM_MOD, S_PREV, S_TEX, S_CONST, O_A, O_A, O_A, 4)),
       PS3GL_PROG_MOD_ALPHA, "ac.particle_pair",
@@ -406,8 +453,42 @@ const char *ps3gl_shader_key_name(int prog)
     return s_program_names[prog];
 }
 
-/* Sticky count of unregistered texenv signatures already reported. */
-static int texenv_note_count = 0;
+/* Distinct texenv signatures seen this run, and the program each resolved to.
+ * Bounded on purpose: AC emits thousands of batches per frame, so a per-batch
+ * report wrote 788 MB of TTY.log in ten minutes on RPCS3 and starved the
+ * emulator (W6-A2 run 1, build-ps3-logs/w6a2/).  Eight pairs is every
+ * combination AC has been observed to use plus margin.
+ *
+ * This is the console's answer to "which texenv combination is the world pass
+ * actually asking for": *every* distinct pair appears once, registered or not,
+ * with the program it selected -- so a fallback can never be silent, and a
+ * registered row that stopped matching shows up as a changed signature rather
+ * than as nothing at all (docs/renderer-integration.md §13). */
+#define PS3GL_SIG_LOG_MAX 8
+static uint64_t s_sig_log[PS3GL_SIG_LOG_MAX][2];
+static int      s_sig_log_count = 0;
+
+static void note_texenv_signature(uint64_t sig0, uint64_t sig1, int prog,
+                                  int registered)
+{
+    int i;
+
+    for (i = 0; i < s_sig_log_count; i++)
+        if (s_sig_log[i][0] == sig0 && s_sig_log[i][1] == sig1)
+            return;
+    if (s_sig_log_count >= PS3GL_SIG_LOG_MAX)
+        return;
+
+    s_sig_log[s_sig_log_count][0] = sig0;
+    s_sig_log[s_sig_log_count][1] = sig1;
+    s_sig_log_count++;
+
+    ps3gl_log("[ps3gl] texenv sig0=%08x%08x sig1=%08x%08x -> %s%s\n",
+              (unsigned)(sig0 >> 32), (unsigned)sig0,
+              (unsigned)(sig1 >> 32), (unsigned)sig1,
+              ps3gl_shader_key_name(prog),
+              registered ? "" : " (UNREGISTERED: drawing with modulate)");
+}
 
 int ps3gl_shader_key(void)
 {
@@ -427,26 +508,19 @@ int ps3gl_shader_key(void)
 
     for (i = 0; i < s_registry_count; i++) {
         const ps3gl_texenv_program_t *e = &s_registry[i];
-        if (e->sig0 == sig0 && e->sig1 == sig1)
+        if (e->sig0 == sig0 && e->sig1 == sig1) {
+            note_texenv_signature(sig0, sig1, e->prog, 1);
             return e->prog;
+        }
     }
 
-    /* Unregistered: keep drawing, report it once per distinct signature.  The
-     * signature is printed so a shader can be authored for exactly this
-     * combination.  The counter has to be sticky: ps3gl.stats is reset every
-     * frame, so printing on `texenv_unknown == 0` wrote one line per batch --
-     * 788 MB of TTY.log in ten minutes on RPCS3, which starved the emulator
-     * (W6-A2 run 1, build-ps3-logs/w6a2/). */
-    if (ps3gl.stats.texenv_unknown == 0 && texenv_note_count < 8) {
-        texenv_note_count++;
-        ps3gl_log("[ps3gl] NOTE: unregistered texenv sig0=%08x%08x sig1=%08x%08x "
-                  "(tmu0 mode=0x%x en=%d, tmu1 mode=0x%x en=%d) -- using modulate%s\n",
-                  (unsigned)(sig0 >> 32), (unsigned)sig0,
-                  (unsigned)(sig1 >> 32), (unsigned)sig1,
-                  (unsigned)ps3gl.tmu[0].env.mode, (unsigned)ps3gl.tmu[0].enabled,
-                  (unsigned)ps3gl.tmu[1].env.mode, (unsigned)ps3gl.tmu[1].enabled,
-                  texenv_note_count == 8 ? " (further notes suppressed)" : "");
-    }
+    /* Unregistered: keep drawing (with modulate) and count it, so "no texenv
+     * fallbacks" is measurable instead of assumed.  ps3gl_apply_shader() used
+     * to be the only place that incremented this, and only when the *selected*
+     * program had no blob -- which a fallback never is, so the counter stayed
+     * at 0 for exactly the case it was meant to measure (W7-A). */
+    note_texenv_signature(sig0, sig1, PS3GL_PROG_MODULATE, 0);
+    ps3gl.stats.texenv_unknown++;
 
     return PS3GL_PROG_MODULATE;
 }
@@ -469,6 +543,9 @@ void ps3gl_apply_shader(void)
 
     ps3gl_shader_select(prog);
 
+    /* The unregistered-signature fallback is counted in ps3gl_shader_key();
+     * this covers the other shape -- a registered row whose fragment program
+     * blob is missing -- so the two never double count. */
     if (prog != bound)
         ps3gl.stats.texenv_unknown++;
 

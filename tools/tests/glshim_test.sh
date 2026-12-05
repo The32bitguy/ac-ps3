@@ -33,6 +33,14 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 CC=${CC:-/c/mingw64/bin/gcc}
 CXX=${CXX:-/c/mingw64/bin/g++}
 OUT="$ROOT/tools/tests/bin"
+# mingw's g++ appends ".exe" to a suffix-less output name, so the binary this
+# script must run is $BIN: on Windows "$OUT/glshim_test" would still be an old
+# Linux (WSL/ASan) binary, and bash fails on it with
+#   cannot execute binary file: Exec format error
+BIN="$OUT/glshim_test"
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) BIN="$BIN.exe" ;;
+esac
 OBJ="$OUT/obj"
 
 INC="-I$ROOT/src/ps3gl/host -I$ROOT/src/ps3gl/include -I$ROOT/src/ps3gl"
@@ -87,9 +95,9 @@ else
 fi
 
 echo "== linking"
-eval "\"$CXX\" -o \"$OUT/glshim_test\" $OBJ/glshim_test.o $OBJS $LDFLAGS -lm"
-echo "   $OUT/glshim_test"
+eval "\"$CXX\" -o \"$BIN\" $OBJ/glshim_test.o $OBJS $LDFLAGS -lm"
+echo "   $BIN"
 
 echo "== running"
 echo
-"$OUT/glshim_test"
+"$BIN"

@@ -1522,6 +1522,15 @@ int main(int argc, char **argv)
 #ifdef _DEBUG
     par = SDL_INIT_NOPARACHUTE;
 #endif
+#ifdef PS3
+    // Size the RSX command FIFO *before* SDL_PSL1GHT creates the context:
+    // gcmInitBody() allocates gcm's default 7168 words whatever size its caller
+    // asks for, and this is the only lever that changes that default.  Guarded --
+    // the setter is a cellGcmSys import RPCS3 does not implement, and calling it
+    // there dies before the frame loop (src/ps3video.c, docs/renderer-
+    // integration.md 13.3).
+    ps3video_config_default_fifo();
+#endif
     if(SDL_Init(SDL_INIT_TIMER|SDL_INIT_VIDEO|par)<0) fatal("Unable to initialize SDL");
 #ifdef PS3
     // Right after the SDL bring-up: PSL1GHT's pad/keyboard/mouse ports

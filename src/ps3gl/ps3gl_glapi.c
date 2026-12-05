@@ -23,15 +23,35 @@ static void *ps3gl_host_color_buffer(uint32_t *pitch, uint32_t *width, uint32_t 
     if (height) *height = 0;
     return NULL;
 }
+static void *ps3gl_host_color_region(int x, int y, int w, int h, uint32_t *pitch,
+                                     int *out_w, int *out_h)
+{
+    (void)x; (void)y; (void)w; (void)h;
+    if (pitch) *pitch = 0;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    return NULL;
+}
 #define PS3_RSX_GetColorBuffer ps3gl_host_color_buffer
+#define PS3_RSX_GetColorRegion ps3gl_host_color_region
 #else
 extern void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height);
+extern void *PS3_RSX_GetColorRegion(int x, int y, int w, int h, uint32_t *dst_pitch,
+                                    int *out_w, int *out_h);
 #endif
 
 /* Shared by glReadPixels (screenshots) and glCopyTexSubImage2D (water/mapshot). */
 const void *ps3gl_get_color_buffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
 {
     return PS3_RSX_GetColorBuffer(pitch, width, height);
+}
+
+/* One rectangle only -- what a glCopyTexSubImage2D of a scissored region needs
+ * (water reflection: 256x256 of a 1280x720 frame).  See ps3video.h. */
+const void *ps3gl_get_color_region(int x, int y, int w, int h, uint32_t *pitch,
+                                   int *out_w, int *out_h)
+{
+    return PS3_RSX_GetColorRegion(x, y, w, h, pitch, out_w, out_h);
 }
 
 /* The RSX surface is A8R8G8B8 with row 0 at the top; GL returns row 0 at the
