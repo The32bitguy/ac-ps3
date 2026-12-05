@@ -53,6 +53,7 @@ includes ps3platform.h under #ifdef PS3.
     #include <sysmodule/sysmodule.h>
     #include <sysutil/sysutil.h>
     #include <net/net.h>
+    #include <lv2/sysfs.h>        /* acps3_bootlog(): early boot trace on HDD */
 
     #ifdef ACPS3_HAVE_DEBUGNET
         #include <debugnet.h>
@@ -684,7 +685,11 @@ static void acps3_sysutil_callback(u64 status, u64 param, void *userdata)
 {
     (void)param;
     (void)userdata;
-    if(status == SYSUTIL_EXIT_GAME) acps3_exit_req = 1;
+    if(status == SYSUTIL_EXIT_GAME)
+    {
+        acps3_exit_req = 1;
+        acps3_bootlog("ACPS3-BOOT: XMB exit-game request\n");
+    }
 }
 #endif
 
@@ -756,6 +761,41 @@ void acps3_net_shutdown(void)
 /* init / teardown                                                            */
 /* ------------------------------------------------------------------------- */
 
+#ifdef PS3
+/* Early boot trace on the HDD.  The console has no tty: PSL1GHT stdout only
+   reaches RPCS3's TTY.log, so a boot that dies (or is refused) on real
+   hardware leaves nothing.  Every milestone appends one line to
+   /dev_hdd0/acps3-boot.log via cellFs, readable from multiMan's file manager
+   after the soft-launch back to XMB.  The constructor fires before main(), so
+   even a crash inside platform init leaves the first lines. */
+static s32 acps3_bootlog_fd = -1;
+
+void acps3_bootlog(const char *msg)
+{
+    if(acps3_bootlog_fd < 0)
+    {
+        s32 rc = sysFsOpen("/dev_hdd0/acps3-boot.log",
+                           SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
+                           &acps3_bootlog_fd, NULL, 0);
+        if(rc != 0)
+            return; /* never let diagnostics break the boot */
+    }
+    u64 written = 0;
+    sysFsWrite(acps3_bootlog_fd, msg, strlen(msg), &written);
+}
+
+__attribute__((constructor))
+static void acps3_bootlog_ctor(void)
+{
+    acps3_bootlog("ACPS3-BOOT: constructor (pre-main)\n");
+}
+#else
+void acps3_bootlog(const char *msg)
+{
+    (void)msg; /* host builds: no-op */
+}
+#endif
+
 const char *acps3_platform_name(void)
 {
 #ifdef PS3
@@ -792,16 +832,29 @@ bool acps3_platform_init(void)
 
     acps3_log_init(true);
     acps3_log("ACPS3: platform init on %s, build " __DATE__ " " __TIME__, acps3_platform_name());
+#ifdef PS3
+    acps3_bootlog("ACPS3-BOOT: platform init begin\n");
+#endif
 
 #ifdef PS3
     /* XMB quit handling has to be registered before anything can block. */
     sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT0, acps3_sysutil_callback, NULL);
     acps3_log("ACPS3: sysutil callback registered (slot 0)");
+#ifdef PS3
+    acps3_bootlog("ACPS3-BOOT: sysutil callback registered\n");
+#endif
 #endif
 
     /* Filesystem root.  Everything the engine opens relatively ("packages/...",
        "config/...", "logs/...") is rooted here by acps3_resolve_path(). */
     acps3_log("ACPS3: install root = %s", acps3_probe_root());
+#ifdef PS3
+    {
+        char bl[ACPS3_MAXPATH + 64];
+        snprintf(bl, sizeof(bl), "ACPS3-BOOT: install root = %s\n", acps3_root());
+        acps3_bootlog(bl);
+    }
+#endif
     acps3_log("ACPS3:   %s -> %s, %s -> %s",
         ACPS3_ROOT_MARKER_1, acps3_root_marker_exists(ACPS3_ROOT_MARKER_1) ? "found" : "MISSING",
         ACPS3_ROOT_MARKER_2, acps3_root_marker_exists(ACPS3_ROOT_MARKER_2) ? "found" : "MISSING");
@@ -830,6 +883,13 @@ bool acps3_platform_init(void)
         s32 ret = sysModuleLoad(SYSMODULE_AUDIO);
         acps3_log("ACPS3: sysModuleLoad(SYSMODULE_AUDIO) = 0x%08x%s", (unsigned int)ret,
                   ret == 0 ? "" : (ret == (s32)SYSMODULE_ERR_DUPLICATE ? " (already loaded)" : " (FAILED)"));
+#ifdef PS3
+        {
+            char bl[96];
+            snprintf(bl, sizeof(bl), "ACPS3-BOOT: sysModuleLoad(AUDIO) = 0x%08x\n", (unsigned int)ret);
+            acps3_bootlog(bl);
+        }
+#endif
     }
 #endif
 
@@ -837,6 +897,9 @@ bool acps3_platform_init(void)
 
     acps3_ready = 1;
     acps3_log("ACPS3: platform ready");
+#ifdef PS3
+    acps3_bootlog("ACPS3-BOOT: platform ready\n");
+#endif
     return true;
 }
 
@@ -846,6 +909,9 @@ void acps3_platform_shutdown(void)
     acps3_shutting_down = 1;
 
     acps3_log("ACPS3: platform shutdown");
+#ifdef PS3
+    acps3_bootlog("ACPS3-BOOT: platform shutdown (clean exit)\n");
+#endif
     acps3_net_shutdown();
     acps3_log_shutdown();
     acps3_ready = 0;

@@ -610,6 +610,7 @@ void setupscreen(int &useddepthbits, int &usedfsaa)
     if(!ps3gl_init((gcmContextData *)ps3video_context(),
                    ps3video_width(), ps3video_height()))
         fatal("ps3gl_init failed");
+    acps3_bootlog("ACPS3-BOOT: video up (ps3video_init + ps3gl_init ok)\n");
 
     screenw = (int)ps3video_width();
     screenh = (int)ps3video_height();
@@ -1387,6 +1388,7 @@ int main(int argc, char **argv)
     // process on the console, so the platform layer comes up before anything
     // opens a file, reads the clock or creates a socket (src/ps3platform.h).
     acps3_platform_init();
+    acps3_bootlog("ACPS3-BOOT: main() entered, platform init done\n");
 #endif
     DEBUGCODE(sanitychecks());
     extern struct servercommandline scl;
@@ -1703,6 +1705,9 @@ int main(int argc, char **argv)
     if(initscript) execute(initscript);
 
     initlog("mainloop");
+#ifdef PS3
+    acps3_bootlog("ACPS3-BOOT: mainloop reached\n");
+#endif
 
     inputgrab(grabinput = true);
 

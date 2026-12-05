@@ -676,47 +676,28 @@ print("   PASS: archive contains no game media")
 PY
 
 # Optional installable PKGs (Package Manager -> Install -> guaranteed XMB entry).
-# Built with the ps3dev SDK tools when available: pkg + package_finalize.
+# Built with the ps3dev SDK's `pkg` tool ONLY — do NOT run package_finalize:
+# both known-good homebrew PKGs (ioquake3_ps3.pkg, ioquake3_oa_ps3.pkg, both
+# verified to install on HEN) are still debug-encrypted, i.e. raw `pkg`
+# output. package_finalize re-encrypts the data area with the retail pkg key,
+# which makes the console apply retail signature/QA checks the file fails
+# (install error 0x80029563), and it rewrites the Type byte to 0x80000001.
 step "pkg (installable packages for the XMB)"
 pkg_tool() {
   if command -v pkg >/dev/null 2>&1; then pkg "$@";
   elif [ -x "$ROOT/scripts/wsl.sh" ]; then "$ROOT/scripts/wsl.sh" -c "pkg $*";
   else say "   SKIP: ps3dev 'pkg' tool not found (install the SDK; zip layout is unaffected)"; return 1; fi
 }
-fin_tool() {
-  if command -v package_finalize >/dev/null 2>&1; then package_finalize "$@";
-  elif [ -x "$ROOT/scripts/wsl.sh" ]; then "$ROOT/scripts/wsl.sh" -c "package_finalize $*";
-  else return 1; fi
-}
 for title in ACPS30001 ACPS30002; do
-  cid="UP0001-${title}_00-$(printf '%016d' 1)"
+  # Content-id suffix ...0000 like the known-good homebrew PKGs (the SFO
+  # carries no CONTENT_ID key, so nothing to mismatch).
+  cid="UP0001-${title}_00-0000000000000000"
   # NOTE: the source dir MUST end in "/" — without it pkg stores entry names
   # as "/USRDIR/EBOOT.BIN" (leading slash), the strcmp against
   # "USRDIR/EBOOT.BIN" fails, EBOOT is packed as raw data instead of
   # NPDRM SELF, and the XMB rejects the pkg (0x80029563 / "Corrupted data").
   if pkg_tool "--contentid=$cid" "$REL_DIR/$title/" "$OUT_DIR/${title}.pkg"; then
-    # package_finalize runs on the Windows-hosted copy: copy back via wsl path if needed
-    if fin_tool "$OUT_DIR/${title}.pkg" 2>/dev/null || "$ROOT/scripts/wsl.sh" -c "package_finalize /mnt/c/${OUT_DIR#/c/}/${title}.pkg" 2>/dev/null; then
-      say "   $title.pkg  ($(wc -c < "$OUT_DIR/${title}.pkg" | tr -d ' ') bytes, content id $cid)"
-    else
-      say "   $title.pkg built but package_finalize unavailable - install with a CFW that accepts unsigned-finalized pkgs, or finalize on the console SDK"
-    fi
-    # package_finalize writes Type=0x80000001 at offset 4 and appends a
-    # trailing SHA-1 (first 0x14 bytes of the last 0x20) computed over the
-    # whole file INCLUDING offset 4. Patching the Type without recomputing
-    # that hash makes the console reject the pkg with 0x80029563, so: set
-    # Type=0x00000001 (like known-good ioquake3_ps3.pkg) and re-hash.
-    # Must run AFTER package_finalize, which rewrites the Type byte itself.
-    "$PYTHON" - "$OUT_DIR/${title}.pkg" <<'PYEOF2' || true
-import hashlib, sys
-p = sys.argv[1]
-d = bytearray(open(p, "rb").read())
-if d[0:4] == bytes([0x7f]) + b"PKG" and d[4:8] == bytes([0x80, 0, 0, 1]):
-    d[4:8] = bytes([0, 0, 0, 1])
-    d[-0x20:-0x0C] = hashlib.sha1(bytes(d[:-0x20])).digest()
-    open(p, "wb").write(bytes(d))
-    print("   %s: pkg Type 0x80000001 -> 0x00000001 + trailing SHA-1 recomputed" % p.rsplit("/", 1)[-1])
-PYEOF2
+    say "   $title.pkg  ($(wc -c < "$OUT_DIR/${title}.pkg" | tr -d ' ') bytes, content id $cid, raw pkg output - no package_finalize)"
   fi
 done
 

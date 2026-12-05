@@ -122,6 +122,11 @@ extern void acps3_platform_shutdown(void);
 /* True between init and shutdown. */
 extern bool acps3_platform_ready(void);
 
+/* PS3 only: append one line to /dev_hdd0/acps3-boot.log via cellFs, so a boot
+   that dies (or is refused) before any TTY/stdout exists still leaves a
+   trace readable from multiMan's file manager.  No-op off-console. */
+extern void acps3_bootlog(const char *msg);
+
 /* "PS3 (PSL1GHT)" on the console, "host check" off-console.  For the boot log. */
 extern const char *acps3_platform_name(void);
 

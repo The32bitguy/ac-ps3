@@ -206,15 +206,22 @@ Both PKGs verified against the known-good `ioquake3_ps3.pkg`: same header
 layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   2 253 918 bytes, 11 entries
-sha256  22f6dde7152f793e02bb1c5b4869e34aaac390441d1d143ca3239bbe610e3ac9
+ac-ps3-1.0.0-engine-only.zip   2 253 919 bytes, 11 entries
+sha256  0b95071ac22a963bc76c4a014ec3c733768aa568131253de9790b248df3ae669
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-pkgs    ACPS30001.pkg 1 737 264 B  sha256 1ce8dfdc7d92befe16c4233184c53a25257480e2a0d329c2b72518b5d7a42411
-        ACPS30002.pkg   538 112 B  sha256 d0e9a40c2c0921e910f7bae157822a10598d3766e70e5ecf615b82ab7604cf82
-        (EBOOT packed as NPDRM SELF, Type=0x00000001, trailing SHA-1 recomputed)
-inputs  client ac_client.self 1 721 280 B (retail-signed) sha256 127ea567…
+pkgs    ACPS30001.pkg 1 737 264 B  sha256 abf8dc2299861eaffc97b7c30720bbb0a05f5de33b36de6f5b8dc5b249db33a0
+        ACPS30002.pkg   538 112 B  sha256 b18b6820b2b1f034db73a569283f6772f5f80a5a9bd310e76590e535b376ec46
+        raw `pkg` output (NO package_finalize), like the hardware-verified
+        ioquake3 PKGs: Type=0x00000001, EBOOT entry = NPDRM SELF, content-id
+        suffix ...0000, debug-encrypted data area
+inputs  client ac_client.self 1 721 280 B (retail-signed) sha256 4448debd…
         server ac_server.self   522 128 B (retail-signed) sha256 135c1137…
 ```
+
+The client binary carries an early boot trace: every boot appends milestones
+to `/dev_hdd0/acps3-boot.log` (constructor, platform init, root, video up,
+mainloop, clean shutdown), so a hardware boot that soft-launches back to the
+XMB still leaves a readable trace via multiMan's file manager.
 
 Superseded cuts: W7-C `c61ae819…` (3 450 512 B), wave-6 `c61ae819…`
 (3 445 817 B). Inputs, gate log and per-file sums:
