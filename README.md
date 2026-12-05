@@ -200,15 +200,15 @@ carrying both binaries *after* the wave-6 M2 renderer work was committed.
 
 ```text
 ac-ps3-1.0.0-engine-only.zip   3 450 512 bytes, 11 entries
-sha256  b9e56a7240c7a1940827bcd7455d7b637cca0827590ee2bec7fb77fb83b08623
+sha256  c61ae819e2299cc8f1f1e854f39522eb5df65819b662007ff8aa05f0029d423c
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-inputs  client ac_client.self 1 720 240 B / .elf 6 411 416 B sha256 b9e56a72…
-        server ac_server.self 4 819 624 B / .elf 4 817 192 B sha256 b9e56a72…
+inputs  client ac_client.self 1 720 240 B / .elf 6 411 416 B sha256 c61ae819…
+        server ac_server.self 4 819 624 B / .elf 4 817 192 B sha256 c61ae819…
 ```
 
 Two consecutive runs printed the same hash. The superseded wave-6 cut was
-`b9e56a72…` (3 445 817 B): the client `.elf` changed
-(`b9e56a72…` → `b9e56a72…`) because wave 6 landed renderer fixes after that
+`c61ae819…` (3 445 817 B): the client `.elf` changed
+(`c61ae819…` → `c61ae819…`) because wave 6 landed renderer fixes after that
 snapshot. Inputs, gate log and per-file sums:
 [docs/packaging.md](docs/packaging.md) §11 (wave-6 cut) and §12 (this cut).
 

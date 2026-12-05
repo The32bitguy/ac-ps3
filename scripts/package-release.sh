@@ -512,9 +512,9 @@ assemble() {
   # VERSION inside PARAM.SFO stays at the PS3 2-digit style ("01.00"), which is
   # what APP_VER/VERSION hold on a console; the release version only names the
   # zip.  Pass --version to make-sfo.py to override it.
-  "$PYTHON" scripts/make-sfo.py --role client \
+  "$PYTHON" scripts/make-sfo.py --role client --no-content-id \
       --out "$REL_DIR/ACPS30001/PARAM.SFO" || die "make-sfo.py failed (client)"
-  "$PYTHON" scripts/make-sfo.py --role server \
+  "$PYTHON" scripts/make-sfo.py --role server --no-content-id \
       --out "$REL_DIR/ACPS30002/PARAM.SFO" || die "make-sfo.py failed (server)"
 
   step "2/5  XMB artwork (generated, no third-party image assets)"

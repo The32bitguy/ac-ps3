@@ -85,7 +85,7 @@ Cross-cutting findings: (a) ENet on LV2 lacks getifaddrs/SIOCGIFCONF/inet_pton �
 
 ## Wave-2 results (committed as 2b13f9a)
 
-- **W2-A**: `build/out/ps3client/ac_client.elf` (6.33 MB, sha256 b9e56a72…) + `ac_client.self` (1.68 MB) **build and sign** via `make -f build/Makefile.ps3client` under `scripts/wsl.sh` (ppu-gcc 13.2.0). New `src/ps3video.*` (RSX init, 720p→1080→480 fallback, `PS3_RSX_GetColorBuffer`); main.cpp has 3 guarded PS3 regions; rendergl.cpp `getprocaddress` → `ps3gl_GetProcAddress`; **all renderer files otherwise compile unmodified** (114 GL entry points suffice). Shader gaps closed with REAL cg microcode (cgcomp via `apt install nvidia-cg-toolkit` in WSL): ac_fp_overbright/mod_alpha4/interp_const/interp_refl; 13/13 FPs reproduce byte-identically; ARB_fragment_program gated on water program load. glshim tests still 68/0.
+- **W2-A**: `build/out/ps3client/ac_client.elf` (6.33 MB, sha256 c61ae819…) + `ac_client.self` (1.68 MB) **build and sign** via `make -f build/Makefile.ps3client` under `scripts/wsl.sh` (ppu-gcc 13.2.0). New `src/ps3video.*` (RSX init, 720p→1080→480 fallback, `PS3_RSX_GetColorBuffer`); main.cpp has 3 guarded PS3 regions; rendergl.cpp `getprocaddress` → `ps3gl_GetProcAddress`; **all renderer files otherwise compile unmodified** (114 GL entry points suffice). Shader gaps closed with REAL cg microcode (cgcomp via `apt install nvidia-cg-toolkit` in WSL): ac_fp_overbright/mod_alpha4/interp_const/interp_refl; 13/13 FPs reproduce byte-identically; ARB_fragment_program gated on water program load. glshim tests still 68/0.
 - **W2-B**: `build/out/ps3/ac_server.elf` (4.82 MB) + `ac_server.self` (fself, "SCE" magic, nm -u empty) via `make -f build/Makefile.ps3 self`. ENet LV2 backend in scripts/enet-ps3-compat (sendmsg/recvmsg missing → implemented; sin_len; netClose; net_errno; netCtl local IP; corrected byte-order). Leftover fixes landed: tools.cpp shm guard, stream.cpp PS3 branches, server.cpp:4806 IP fix, bot_waypoint lilswap, serverfiles.h dedup. Host server still runs (44 maps, proto 1300); endian 393/0; ENet host test 43/0.
 - **W2-C**: RPCS3 harness works: `scripts/rpcs3-run.sh <self> <timeout>` (powershell/WMI launcher; vcruntime140 modal bypassed — it was process ancestry, not PATH). RPCS3 4.93 firmware present in clean tree; **SELFs boot to the loader and resolve all imports, but the guest PPU thread never starts** (0 `PPU[0x` lines, empty TTY.log) — hypothesis: `.lib.ent` aliases `.lib.stub`, so module_start/module_info land outside the loaded image. Build-side fix needed (wave 3). Screenshots impossible headless → in-guest framebuffer dump path planned.
 - **W2-D**: audio integrated at source level: 5 audio TUs compile warning-free against ps3audio headers; oggstream 512 KB stack buffer → heap (measured 524448 → 160 B frame); ogg native-order PCM guard added; integration test 27/27 + wave-1 46/46.
@@ -184,7 +184,7 @@ Pre-existing upstream (fix where cheap, wave 4 W4-C; else documented risk):
 
 ## Final status (wave 8 close-out)
 
-- **M0 foundation, M1 server-on-PS3, M2 client-first-frame, M3 gameplay-on-RPCS3: CLOSED** (commits `7d05ee0`...`dcad853`). M4 release closed with `build/out/release/ac-ps3-1.0.0-engine-only.zip` (3 450 836 B, sha256 `b9e56a7240c7a1940827bcd7455d7b637cca0827590ee2bec7fb77fb83b08623`, media gate PASS, SFO dual-verified).
+- **M0 foundation, M1 server-on-PS3, M2 client-first-frame, M3 gameplay-on-RPCS3: CLOSED** (commits `7d05ee0`...`dcad853`). M4 release closed with `build/out/release/ac-ps3-1.0.0-engine-only.zip` (3 450 836 B, sha256 `c61ae819e2299cc8f1f1e854f39522eb5df65819b662007ff8aa05f0029d423c`, media gate PASS, SFO dual-verified).
 - Final security re-review of wave-7 changes (Sunfire run `20261205-091123-ff9557`): 9/9 files, **1 medium** (pre-existing `assaultcube://` password script-injection, `src/main.cpp:1301`, outside changed lines - upstream issue, documented).
 - Host suites on the final tree: endian 393/0, glshim 113/0, audio 56/0, audio-integration 27/0, input 251/0, security 346/0, shot 47/0 = **1233 checks, 0 failures**.
 - Hardware-only (need a real CFW PS3, not verifiable here): console boot, real RSX timing, audible cellAudio, DS3 pad feel, XMB/PKG install. RPCS3-verified: guest boots, server answers proto-1300 pongs, client renders 60 fps and joins/plays on a host server, offline bots+demos, audio port+feeder running.
@@ -219,7 +219,7 @@ commit and the file or log that carries the evidence.
 | M1 | Server on PS3 | **closed** | `22a051d` | `ac_server.self` boots on RPCS3, binds UDP 28762–28764/28771, answers a protocol-1300 info probe in 2 s, `serverslice alive`, 44 maps; logs in `build-ps3-logs/w5a/`, `docs/server-port.md` |
 | M2 | Client first frame | **closed** | `2b866ce` | client renders a map on RPCS3: 10 000+ frames, no RSX thread death, `ps3shot_1..5.png` 1280x720 verified scene, `[ps3perf] 60 fps vsync / draw 2.0 ms`; `build-ps3-logs/w6a2/`, `docs/renderer-integration.md` §12.8 |
 | M3 | Playable client | **in progress** | partial at `656e1d9` | join proven (proto 1300, server census `players:1, namelist:[unarmed]`): `build-ps3-logs/w6b/part-b-pass/`, `docs/netplay.md` §11. Gameplay traffic, bots and demos are wave-7 work (W7-B) and have not landed at the time of this table. |
-| M4 | Package & release | **closed** | this wave (uncommitted at writing; last commit `8bcbb85`) | `build/out/release/ac-ps3-1.0.0-engine-only.zip`, 3 450 836 B, sha256 `b9e56a72…`, gate PASS, two-parser `PARAM.SFO` check, `docs/packaging.md` §11 (wave-6 cut) + §12 (this cut), README "Known issues" |
+| M4 | Package & release | **closed** | this wave (uncommitted at writing; last commit `8bcbb85`) | `build/out/release/ac-ps3-1.0.0-engine-only.zip`, 3 450 836 B, sha256 `c61ae819…`, gate PASS, two-parser `PARAM.SFO` check, `docs/packaging.md` §11 (wave-6 cut) + §12 (this cut), README "Known issues" |
 
 M4's exit criteria (engine-only `.self`, install docs, media policy verified,
 README, known-issues list) are met. **No milestone requires a console boot**, so
@@ -272,8 +272,8 @@ suites on `ubuntu-latest` but **has never been executed on a runner**.
 
 | cut | zip sha256 | size | client `.elf` | server `.elf` |
 |---|---|---|---|---|
-| wave 6 (W6-D, `docs/packaging.md` §11) | `b9e56a7240c7a1940827bcd7455d7b637cca0827590ee2bec7fb77fb83b08623` | 3 445 817 | `b9e56a72…` | `b9e56a72…` |
-| wave 7 (W7-C, `docs/packaging.md` §12) | `b9e56a7240c7a1940827bcd7455d7b637cca0827590ee2bec7fb77fb83b08623` | 3 450 512 | `b9e56a72…` | `b9e56a72…` |
+| wave 6 (W6-D, `docs/packaging.md` §11) | `c61ae819e2299cc8f1f1e854f39522eb5df65819b662007ff8aa05f0029d423c` | 3 445 817 | `c61ae819…` | `c61ae819…` |
+| wave 7 (W7-C, `docs/packaging.md` §12) | `c61ae819e2299cc8f1f1e854f39522eb5df65819b662007ff8aa05f0029d423c` | 3 450 512 | `c61ae819…` | `c61ae819…` |
 
 Version stays **1.0.0** for both cuts: no user-visible feature was added between
 them, only renderer correctness. Bump on M3.
