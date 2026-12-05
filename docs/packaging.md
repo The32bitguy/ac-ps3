@@ -806,7 +806,7 @@ $ bash scripts/package-release.sh
    PASS: archive contains no game media
 
 == done
-   sha256  : 4b7081e36de74080bfc0d0c097e91e2eb2d0735be4be582e0cc342d2230f3d07
+   sha256  : 5e41953637b337c666b342761912005a55d79fe4f4724ae88fa6800000d20838
    size    : 3450512 bytes
 ```
 

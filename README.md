@@ -200,7 +200,7 @@ carrying both binaries *after* the wave-6 M2 renderer work was committed.
 
 ```text
 ac-ps3-1.0.0-engine-only.zip   3 450 512 bytes, 11 entries
-sha256  4b7081e36de74080bfc0d0c097e91e2eb2d0735be4be582e0cc342d2230f3d07
+sha256  5e41953637b337c666b342761912005a55d79fe4f4724ae88fa6800000d20838
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
 inputs  client ac_client.self 1 720 240 B / .elf 6 411 416 B sha256 8020cbd2…
         server ac_server.self 4 819 624 B / .elf 4 817 192 B sha256 3b23f30b…

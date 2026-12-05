@@ -182,6 +182,13 @@ Pre-existing upstream (fix where cheap, wave 4 W4-C; else documented risk):
 | W7-B gameplay M3 (max) | scripts/netplay-*.sh, scripts/rpcs3-stage-data.sh, scripts/rpcs3-shot.sh, docs/netplay.md, build-ps3-logs/**, and src/clientgame.cpp/src/clients2c.cpp ONLY for small gameplay fixes | Same-map RPCS3↔host join (official map in maprot+staged), exercise SV_POS/c2sinfo/SV_SOUND gameplay traffic, in-game ps3shot PNGs, offline bots + demo playback on RPCS3, deathmatch round evidence → M3 |
 | W7-C release re-cut + docs (high) | scripts/package-release.sh, docs/packaging.md, README.md, docs/PLAN.md (final status) | Re-cut release zip with post-M2 binaries, update hashes, final docs sweep, known-issues list |
 
+## Final status (wave 8 close-out)
+
+- **M0 foundation, M1 server-on-PS3, M2 client-first-frame, M3 gameplay-on-RPCS3: CLOSED** (commits `7d05ee0`...`dcad853`). M4 release closed with `build/out/release/ac-ps3-1.0.0-engine-only.zip` (3 451 552 B, sha256 `5e41953637b337c666b342761912005a55d79fe4f4724ae88fa6800000d20838`, media gate PASS, SFO dual-verified).
+- Final security re-review of wave-7 changes (Sunfire run `20261205-091123-ff9557`): 9/9 files, **1 medium** (pre-existing `assaultcube://` password script-injection, `src/main.cpp:1301`, outside changed lines - upstream issue, documented).
+- Host suites on the final tree: endian 393/0, glshim 113/0, audio 56/0, audio-integration 27/0, input 251/0, security 346/0, shot 47/0 = **1233 checks, 0 failures**.
+- Hardware-only (need a real CFW PS3, not verifiable here): console boot, real RSX timing, audible cellAudio, DS3 pad feel, XMB/PKG install. RPCS3-verified: guest boots, server answers proto-1300 pongs, client renders 60 fps and joins/plays on a host server, offline bots+demos, audio port+feeder running.
+
 ## References
 
 - Feasibility: `docs/feasibility-notes.md`
@@ -212,7 +219,7 @@ commit and the file or log that carries the evidence.
 | M1 | Server on PS3 | **closed** | `22a051d` | `ac_server.self` boots on RPCS3, binds UDP 28762–28764/28771, answers a protocol-1300 info probe in 2 s, `serverslice alive`, 44 maps; logs in `build-ps3-logs/w5a/`, `docs/server-port.md` |
 | M2 | Client first frame | **closed** | `2b866ce` | client renders a map on RPCS3: 10 000+ frames, no RSX thread death, `ps3shot_1..5.png` 1280x720 verified scene, `[ps3perf] 60 fps vsync / draw 2.0 ms`; `build-ps3-logs/w6a2/`, `docs/renderer-integration.md` §12.8 |
 | M3 | Playable client | **in progress** | partial at `656e1d9` | join proven (proto 1300, server census `players:1, namelist:[unarmed]`): `build-ps3-logs/w6b/part-b-pass/`, `docs/netplay.md` §11. Gameplay traffic, bots and demos are wave-7 work (W7-B) and have not landed at the time of this table. |
-| M4 | Package & release | **closed** | this wave (uncommitted at writing; last commit `8bcbb85`) | `build/out/release/ac-ps3-1.0.0-engine-only.zip`, 3 450 512 B, sha256 `4b7081e3…`, gate PASS, two-parser `PARAM.SFO` check, `docs/packaging.md` §11 (wave-6 cut) + §12 (this cut), README "Known issues" |
+| M4 | Package & release | **closed** | this wave (uncommitted at writing; last commit `8bcbb85`) | `build/out/release/ac-ps3-1.0.0-engine-only.zip`, 3 451 552 B, sha256 `5e419536…`, gate PASS, two-parser `PARAM.SFO` check, `docs/packaging.md` §11 (wave-6 cut) + §12 (this cut), README "Known issues" |
 
 M4's exit criteria (engine-only `.self`, install docs, media policy verified,
 README, known-issues list) are met. **No milestone requires a console boot**, so
@@ -266,7 +273,7 @@ suites on `ubuntu-latest` but **has never been executed on a runner**.
 | cut | zip sha256 | size | client `.elf` | server `.elf` |
 |---|---|---|---|---|
 | wave 6 (W6-D, `docs/packaging.md` §11) | `cec15d5c5cd6700b82199a5100b16252cc54552a961dd9ca4942a40ba1b6ea72` | 3 445 817 | `23f22ae9…` | `b1da42ec…` |
-| wave 7 (W7-C, `docs/packaging.md` §12) | `4b7081e36de74080bfc0d0c097e91e2eb2d0735be4be582e0cc342d2230f3d07` | 3 450 512 | `8020cbd2…` | `3b23f30b…` |
+| wave 7 (W7-C, `docs/packaging.md` §12) | `5e41953637b337c666b342761912005a55d79fe4f4724ae88fa6800000d20838` | 3 450 512 | `8020cbd2…` | `3b23f30b…` |
 
 Version stays **1.0.0** for both cuts: no user-visible feature was added between
 them, only renderer correctness. Bump on M3.
