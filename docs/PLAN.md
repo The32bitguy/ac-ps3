@@ -167,6 +167,21 @@ Pre-existing upstream (fix where cheap, wave 4 W4-C; else documented risk):
 | W6-C render polish/perf (high) | src/rendergl.cpp, rendercubes.cpp, renderhud.cpp, rendertext.cpp, renderparticles.cpp, rendermodel.cpp, shadow.cpp, src/menus.cpp, docs/renderer-integration.md (append) | dynshadow default decision, water reflection + fog verification, LARGEST_FACTOR cap (T01 open item), frame-time measurement on RPCS3 vs host; fix visual diffs found via ps3shot PNGs |
 | W6-D release + CI (high) | scripts/package-release.sh, scripts/make-sfo.py, .github/workflows/**, README.md, docs/packaging.md, docs/build-ps3.md (append CI), .gitignore | Real release zip (client+server SELFs + SFO + icons + README) with media gate; GitHub Actions CI building host tests + PS3 SELFs; final docs; install guide |
 
+## Wave-6 results (committed as 2b866ce)
+
+- **W6-A2 — M2 CLOSED**: client renders on RPCS3 — 10 000+ frames, no RSX thread death, `ps3shot_1..5.png` (1280x720, 373 colours, mean luminance 64 → verified rendered scene), `[ps3perf] 60 fps vsync-capped, draw avg 2.0 ms`. Four root causes fixed in ps3gl: FIFO ring wrap byte-vs-word unit bug (`ps3gl_fifo_wrap` + jump command, `rsxAddressToOffset`), viewport scale/offset identity → black frame, R11 readback via `gcmMapMainMemory`+`rsxSetTransferImage` staging, R13 water gate init order. glshim 106/0 + ASan clean. Open: flat lighting (world batches fall back to `modulate`, sig `00000000aa42c1a1`), water reflect full-frame transfer cost, FIFO 28 KiB → 2-4 wraps/frame (needs `gcmSetDefaultCommandBufferAndSegmentWordSize` before SDL_Init in main.cpp).
+- **W6-B**: RPCS3 client JOINS a host server (proto 1300, server census `players:1, namelist:[unarmed]`, sleep fired) — `scripts/netplay-rpcs3-test.sh --only b` PASS. ENet redirect list ported to client build; lv2 UDP needs explicit bind+connect. Open: map agreement (server map must be staged), gameplay traffic unexercised.
+- **W6-C**: dynshadow PS3 default 0, readdepth raycast (no GL_DEPTH readback), LARGEST_FACTOR cap 9 on PS3 (5.36 MiB vs 85.8 MiB sqr array), PS3_FRAMESTATS instrumentation, host smoke PASS (52 319 colours).
+- **W6-D**: release zip `ac-ps3-1.0.0-engine-only.zip` (3.4 MB, deterministic sha256, media gate PASS both rules, self-test), PARAM.SFO verified by two parsers, `.github/workflows/ci.yml` (host/ps3/release jobs, YAML+bash-validated), README rewritten.
+
+## Wave-7 dispatch
+
+| Task | Owns | Goal |
+|------|------|------|
+| W7-A lighting/water/perf (max) | src/ps3gl/**, src/ps3video.*, src/main.cpp (FIFO segment size call only), docs/renderer-integration.md | Fix flat-lighting modulate fallback (implement the correct texenv/shader path for AC's per-vertex lighting, sig 00000000aa42c1a1); evaluate water reflection cost (reflectsize/transfer); enlarge FIFO command buffer (gcmSetDefaultCommandBufferAndSegmentWordSize before SDL_Init) to kill 2-4 wraps/frame; re-measure ps3perf; capture before/after PNGs → visual quality gate |
+| W7-B gameplay M3 (max) | scripts/netplay-*.sh, scripts/rpcs3-stage-data.sh, scripts/rpcs3-shot.sh, docs/netplay.md, build-ps3-logs/**, and src/clientgame.cpp/src/clients2c.cpp ONLY for small gameplay fixes | Same-map RPCS3↔host join (official map in maprot+staged), exercise SV_POS/c2sinfo/SV_SOUND gameplay traffic, in-game ps3shot PNGs, offline bots + demo playback on RPCS3, deathmatch round evidence → M3 |
+| W7-C release re-cut + docs (high) | scripts/package-release.sh, docs/packaging.md, README.md, docs/PLAN.md (final status) | Re-cut release zip with post-M2 binaries, update hashes, final docs sweep, known-issues list |
+
 ## References
 
 - Feasibility: `docs/feasibility-notes.md`
