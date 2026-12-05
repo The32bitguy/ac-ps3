@@ -964,3 +964,48 @@ whose two SELFs are known to boot and run under RPCS3; it is not a promise of
 CFW/HEN acceptance. The rendering gaps (fog, water reflection, shadows, flat
 lighting) and M3's gameplay work are listed in the README's "Known issues" and
 tracked in `docs/PLAN.md` "Project status".
+
+## 13. Wave-8 PKG fix: why the XMB showed "Corrupted data" / 0x80029563 (2026-12-05)
+
+Hardware feedback on the W7-C PKGs: install showed a "Corrupted data" XMB
+entry, and after the Type-field patch the installer returned error
+`0x80029563`; booting `USRDIR/EBOOT.BIN` directly soft-launched back to the
+XMB. Root causes found by diffing against the known-good
+`ioquake3_ps3.pkg` (Mayo1970/IoQuake3-PS3 release 2.0):
+
+1. **Leading slash in entry names.** `pkg` was invoked as
+   `pkg --contentid=… <dir> out.pkg` (no trailing slash), so entry names
+   were stored as `/ICON0.PNG`, `/USRDIR/EBOOT.BIN`. The SDK's `pkg`
+   (PSL1GHT `tools/sfo_pkg/pkg.c`) classifies a file as `TYPE_NPDRMSELF`
+   with `strcmp(newpath, "USRDIR/EBOOT.BIN") == 0` — the leading slash makes
+   that fail, so our EBOOT was packed as **raw data** while ioquake3's is
+   **NPDRM SELF**. An EBOOT that is not an NPDRM SELF entry is exactly what
+   the installer rejects. Fix: invoke `pkg` with a trailing slash
+   (`"$REL_DIR/$title/"`); verified: `pkg -l` then shows
+   `NPDRM SELF:+ … USRDIR/EBOOT.BIN` and no leading slashes.
+2. **Type patch order.** `package_finalize` rewrites the PKG header Type at
+   offset 4 back to `0x80000001`; patching it before finalize (as the W7-C
+   script did) is undone. The `0x80000001` → `0x00000001` patch now runs
+   **after** `package_finalize` (both PKGs verified `Type: 00000001`, same
+   as ioquake3's).
+
+Also confirmed on this cut: `PARAM.SFO` has no `CONTENT_ID` key (matches
+ioquake3), `CATEGORY=HG`, `BOOTABLE=1`, `TITLE_ID=ACPS30001/ACPS30002`; both
+`EBOOT.BIN`s are retail-signed SELFs (`SCE\0` magic, non-zero ECDSA sig,
+byte-identical to `build/out/ps3client/ac_client.self` and
+`build/out/ps3/ac_server.self`); PKG headers are field-identical to
+ioquake3's over `0x00..0xC0` except item count (5 vs 4: we also ship
+`PIC1.PNG`), sizes, the content-id string and the digest/signature region.
+
+```text
+ac-ps3-1.0.0-engine-only.zip   2 253 918 bytes, 11 entries
+sha256  22f6dde7152f793e02bb1c5b4869e34aaac390441d1d143ca3239bbe610e3ac9
+ACPS30001.pkg 1 737 264 B  sha256 8dc11d326b8e39543897a747dbaf462c01b34f185d52831569f75a13047ae711
+ACPS30002.pkg   538 112 B  sha256 fd8ecc2b2f6b325fffcf0441edbae3d7a9b06c08772d0175f8ed97d971f191cf
+```
+
+Not verified: actual install/boot on CFW/HEN hardware (no console in the
+build environment). If the XMB still refuses the PKG, the fallback is the
+plain folder route — unzip and copy `ACPS30001/` to `/dev_hdd0/game/`, then
+launch `USRDIR/EBOOT.BIN` from multiMan/webMAN; the engine's default root is
+the flat `/dev_hdd0/game/ACPS30001/USRDIR` layout.

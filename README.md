@@ -195,22 +195,29 @@ The 11-entry zip carries `README.txt` (install steps), `NOTICE.txt` (licenses),
 `USRDIR/EBOOT.BIN`. Publish the sha256 the script prints; `.self` files are not
 bit-reproducible (`make_self`/`fself` padding), the `.elf` is.
 
-**Current cut (W7-C, `HEAD = 8bcbb85`, 2026-12-05 05:15 UTC):** the first zip
-carrying both binaries *after* the wave-6 M2 renderer work was committed.
+**Current cut (wave 8, 2026-12-05 19:05 UTC):** re-cut after fixing two PKG
+defects that made the XMB show "Corrupted data" / install error `0x80029563`:
+(1) `pkg` was invoked without a trailing slash on the source dir, so entry
+names were stored as `/USRDIR/EBOOT.BIN` — the tool's `strcmp` against
+`USRDIR/EBOOT.BIN` then failed and the EBOOT was packed as *raw data* instead
+of *NPDRM SELF*; (2) the Type field patch (`0x80000001` → `0x00000001`) ran
+*before* `package_finalize`, which rewrites it back — it now runs after.
+Both PKGs verified against the known-good `ioquake3_ps3.pkg`: same header
+layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   3 450 512 bytes, 11 entries
-sha256  c61ae819e2299cc8f1f1e854f39522eb5df65819b662007ff8aa05f0029d423c
+ac-ps3-1.0.0-engine-only.zip   2 253 918 bytes, 11 entries
+sha256  22f6dde7152f793e02bb1c5b4869e34aaac390441d1d143ca3239bbe610e3ac9
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-inputs  client ac_client.self 1 720 240 B / .elf 6 411 416 B sha256 c61ae819…
-        server ac_server.self 4 819 624 B / .elf 4 817 192 B sha256 c61ae819…
+pkgs    ACPS30001.pkg 1 737 264 B  sha256 8dc11d326b8e39543897a747dbaf462c01b34f185d52831569f75a13047ae711
+        ACPS30002.pkg   538 112 B  sha256 fd8ecc2b2f6b325fffcf0441edbae3d7a9b06c08772d0175f8ed97d971f191cf
+inputs  client ac_client.self 1 721 280 B (retail-signed) sha256 127ea567…
+        server ac_server.self   522 128 B (retail-signed) sha256 135c1137…
 ```
 
-Two consecutive runs printed the same hash. The superseded wave-6 cut was
-`c61ae819…` (3 445 817 B): the client `.elf` changed
-(`c61ae819…` → `c61ae819…`) because wave 6 landed renderer fixes after that
-snapshot. Inputs, gate log and per-file sums:
-[docs/packaging.md](docs/packaging.md) §11 (wave-6 cut) and §12 (this cut).
+Superseded cuts: W7-C `c61ae819…` (3 450 512 B), wave-6 `c61ae819…`
+(3 445 817 B). Inputs, gate log and per-file sums:
+[docs/packaging.md](docs/packaging.md) §11 (wave-6 cut), §12 (W7-C cut) and §13 (this cut).
 
 Version policy: the zip stays **1.0.0**. Nothing user-visible has been added
 since the wave-6 cut — wave 7 is visual/perf and gameplay work on the same
