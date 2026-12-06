@@ -179,6 +179,18 @@ ifeq ($(PS3_CLIENT_BRINGUP_DEBUG),1)
     DEFINES += -DACPS3_CLIENT_LOOP_DEBUG
 endif
 
+# UDP boot-log target (src/ps3platform.cpp acps3_bootlog()).  The console sends
+# its boot trace FROM itself TO this address, so it must be the *PC* running
+# the listener, not the console.  Override on the make command line:
+#   make -f build/Makefile.ps3client ACPS3_UDPLOG_IP=192.168.0.3 all
+# ACPS3_UDPLOG_PORT likewise (default 18194).  "0" disables the UDP logger.
+ifdef ACPS3_UDPLOG_IP
+    DEFINES += -DACPS3_UDPLOG_IP=\"$(ACPS3_UDPLOG_IP)\"
+endif
+ifdef ACPS3_UDPLOG_PORT
+    DEFINES += -DACPS3_UDPLOG_PORT=$(ACPS3_UDPLOG_PORT)
+endif
+
 # Two symbols src/ps3platform.cpp (wave-2 W2-B, not this task's file) reaches for
 # that PSL1GHT does not declare under that name.  They are shimmed here rather
 # than edited there, so the two waves do not collide:
