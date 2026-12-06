@@ -127,7 +127,7 @@ echo "Compiling fragment programs..."
 # ac_fp_*  : the AC-specific programs authored in wave 2
 #            (docs/renderer-integration.md, "shader gap resolution")
 for fp in q3_fp_coloronly q3_fp_modulate q3_fp_replace q3_fp_decal q3_fp_add \
-          q3_fp_blend q3_fp_modulate2 ac_fp_overbright ac_fp_mod_alpha4 \
+          q3_fp_blend q3_fp_modulate2 ac_fp_overbright2x ac_fp_mod_alpha4 \
           ac_fp_interp_const ac_fp_interp_refl ac_fp_interp_const_t0 \
           ac_fp_interp_refl_t0; do
     compile_fp ${fp}.fcg ${fp}.fpo
@@ -149,7 +149,7 @@ files = [
     ("q3_fp_add.fpo",        "shader_fp_add_data"),
     ("q3_fp_blend.fpo",      "shader_fp_blend_data"),
     ("q3_fp_modulate2.fpo",  "shader_fp_modulate2_data"),
-    ("ac_fp_overbright.fpo",  "shader_fp_overbright_data"),
+    ("ac_fp_overbright2x.fpo", "shader_fp_overbright_data"),
     ("ac_fp_mod_alpha4.fpo",  "shader_fp_mod_alpha4_data"),
     ("ac_fp_interp_const.fpo","shader_fp_interp_const_data"),
     ("ac_fp_interp_refl.fpo", "shader_fp_interp_refl_data"),

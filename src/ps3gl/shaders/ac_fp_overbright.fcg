@@ -6,6 +6,11 @@
  * MODULATE(TEXTURE, PREVIOUS) with GL_RGB_SCALE_ARB = 2.  The scale is passed
  * as a uniform so one program covers x1, x2 and x4 (AC only uses 1 and 2).
  *
+ * NOT COMPILED SINCE W8-O: the `scale` uniform never reached the RSX (see
+ * ac_fp_overbright2x.fcg), so the slot now runs that program, which bakes the
+ * factor as a literal.  This file is kept as the record of the uniform variant
+ * and as the starting point if a *runtime* scale is ever needed again.
+ *
  * SLOT: PS3GL_PROG_MODULATE2X ("overbright2x").  When this program is available
  * ps3gl stops folding the scale into the vertex colour (ps3gl_rs_scale_rgb()
  * returns 1.0f), so the multiply happens once, in HDR, before the blend -- which

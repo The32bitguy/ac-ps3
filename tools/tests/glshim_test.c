@@ -229,16 +229,23 @@ static unsigned char *level_source(int w, int h, int level)
     return src;
 }
 
-/* The word a texture level's first texel must hold, built with the packer the
- * upload path actually uses (ps3gl_pack_color_ub: bytes R,G,B,A).  W7-A switched
- * convert_level() to an A8R8G8B8 "texel order" packer (ps3gl_pack_texel, bytes
- * A,R,G,B) on the theory that the RSX wants that; on the console it makes every
- * presented frame black, and reverting it brings ac_desert back on the very same
- * build (docs/renderer-integration.md 13.2).  The expectation therefore stays on
- * the order that renders. */
+/* The word a texture level's first texel must hold: the RSX A8R8G8B8 *texel*
+ * order, which is the colour-surface order -- bytes A,R,G,B, i.e. 0xAARRGGBB --
+ * and NOT the vertex-attribute order ps3gl_pack_color_ub() produces.
+ *
+ * W8-O settled this with the known-colour texture leg of `ps3glprobe 2` (a 64x64
+ * texture with pure red/green/blue/white columns over the finished frame, dumped
+ * by ps3shot): with the attribute order the sampler returned #0000ff / #ff00ff /
+ * #00ffff for red / green / blue, i.e. it decoded byte 0 as *alpha*, so an
+ * opaque texel's alpha byte became the blue output.  That is the whole "world is
+ * 2-3x bright and blue-weighted" symptom (ac_desert 79.7/83.8/197.1).  With this
+ * order the same probe reads #ff0000 / #00ff00 / #0000ff.  W7-A's revert blamed
+ * a black-frame measurement from a wave in which the world drew no pixels at
+ * all.  build-ps3-logs/w8o/REPORT.md. */
 static uint32_t level_texel(int level)
 {
-    return ps3gl_pack_color_ub((uint8_t)level, (uint8_t)level, (uint8_t)level, 255);
+    return ((uint32_t)255u << 24) | ((uint32_t)(uint8_t)level << 16) |
+           ((uint32_t)(uint8_t)level << 8) | (uint32_t)(uint8_t)level;
 }
 
 /* Upload level 0 plus the rest of the chain of a w x h image, one glTexImage2D
@@ -461,7 +468,15 @@ int main(void)
     quad(0.0f, 0.0f, 32.0f, 32.0f);
     check(!strcmp(ps3gl_shader_name_current(), "overbright2x"),
           "AC setuptmu(0,\"T * P x 2\") resolved to overbright2x");
-    checkf("rgb scale 2 is live", ps3gl_rs_scale_rgb(), 2.0f, 1e-6f);
+    /* W8-O: the x2 lives in the program (ac_fp_overbright2x bakes it as a
+     * literal), so the CPU must NOT fold it into the vertex colour as well --
+     * that would double the factor, and folding it into an 8-bit attribute also
+     * clamps at 1.0 before the texture multiply.  ps3gl_rs_scale_rgb() therefore
+     * answers 1.0 while the overbright program is available. */
+    checkf("no CPU fold when the program bakes the x2", ps3gl_rs_scale_rgb(),
+           1.0f, 1e-6f);
+    check(ps3gl.overbright_in_shader == 1,
+          "ac_fp_overbright2x is the loaded overbright program");
     glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 
@@ -670,10 +685,14 @@ int main(void)
         quad(0.0f, 0.0f, 8.0f, 8.0f);
         ov = (const ps3gl_vertex_t *)(ps3gl.vring.base +
              (size_t)ps3gl.vring.cur_seg * ps3gl.vring.seg_capacity + next_off);
+        /* 0x404040ff, not 0x808080ff: the vertex colour is emitted unmodified
+         * and the bound program multiplies by 2 in the fragment (W8-O).  The
+         * old expectation pinned the CPU fold, which darkened every vertex
+         * colour above 0.5 relative to desktop GL. */
         snprintf(buf, sizeof(buf),
-                 "overbright folded into vertex color (0x%08x, want 0x808080ff)",
-                 ov->color);
-        check(ov->color == 0x808080FFu, buf);
+                 "vertex color is emitted unscaled for overbright2x "
+                 "(0x%08x, want 0x404040ff)", ov->color);
+        check(ov->color == 0x404040FFu, buf);
     }
     check(ps3gl_stats()->texenv_unknown == 0, "no texenv fallbacks in this frame");
     glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE_ARB, 1);
@@ -972,17 +991,25 @@ int main(void)
     /* ------------------------------------------------------------ */
     /* 13d. texel byte order: measured on the console, not assumed */
     /* ------------------------------------------------------------ */
-    /* The upload path packs a level's texels with the vertex/attribute order
-     * (bytes R,G,B,A -> 0xRRGGBBAA).  W7-A's counter-theory -- that the RSX's
-     * A8R8G8B8 surfaces want bytes A,R,G,B -- is what ps3gl_pack_texel() encoded,
-     * and on RPCS3 it is wrong: with convert_level() using it every presented
-     * frame is black (ps3shot 2.8-17 KB, 98.8-99.3 % pure black, mean luminance
-     * 1.2/255), while the same build with this order draws ac_desert (1.31 MB,
-     * 505 distinct colours, 60 fps).  See docs/renderer-integration.md 13.2.
-     * The checks below pin the shipping order, so a future "fix" has to change
-     * them on purpose. */
+    /* The upload path packs a level's texels in the RSX A8R8G8B8 *texel* order
+     * (bytes A,R,G,B -> 0xAARRGGBB), which is the colour-surface order and the
+     * one the console renders with.  Pinned on purpose: W7-A and W8-N both
+     * shipped the attribute order (bytes R,G,B,A) here, which the sampler decodes
+     * as alpha-red-green-blue -- an opaque texel then reads back as blue with
+     * the alpha byte as its blue channel.  The known-colour texture leg of
+     * `ps3glprobe 2` is what separates the two (build-ps3-logs/w8o/REPORT.md):
+     *
+     *   packing        red texel  green    blue     white
+     *   attribute      #0000ff    #ff00ff  #00ffff  #ffffff      <- wrong
+     *   texel (this)   #ff0000    #00ff00  #0000ff  #ffffff
+     *
+     * The three checks below pin the texel order for an RGB source, for an RGBA
+     * source with alpha != 255 (so "alpha in the top byte" is observable), and
+     * the vertex-attribute packer, which must keep its own order because the
+     * probe's vertex-colour bars are exact. */
     {
         static const unsigned char px[3] = { 0x11, 0x22, 0x33 };
+        static const unsigned char px4[4] = { 0x11, 0x22, 0x33, 0x44 };
         ps3gl_texture_t *t;
         GLuint probe = 0;
 
@@ -992,10 +1019,18 @@ int main(void)
                      GL_UNSIGNED_BYTE, px);
         t = ps3gl_texture_find(probe);
         check(t != NULL && t->data != NULL, "1x1 RGB probe uploaded");
-        check(t && t->data && ((const uint32_t *)t->data)[0] == 0x112233FFu,
-              "a texel is stored R,G,B,A (the order the RSX path renders with)");
+        check(t && t->data && ((const uint32_t *)t->data)[0] == 0xFF112233u,
+              "a texel is stored A,R,G,B -- the RSX A8R8G8B8 texel order");
         check(ps3gl_pack_color_ub(1, 2, 3, 4) == 0x01020304u,
-              "the texel packer keeps alpha in the least significant byte");
+              "the vertex-colour packer stays R,G,B,A (the attribute order)");
+
+        /* RGBA with a non-opaque alpha, so the two candidate orders differ in
+         * both the top and the bottom byte: attribute 0x11223344 (alpha low)
+         * versus texel 0x44112233 (alpha high). */
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, px4);
+        check(t && t->data && ((const uint32_t *)t->data)[0] == 0x44112233u,
+              "an RGBA texel keeps alpha in the top byte (not in blue)");
         glDeleteTextures(1, &probe);
     }
 

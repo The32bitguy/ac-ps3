@@ -811,8 +811,20 @@ void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
 
     /* One copy per presented frame, however many readers ask: glReadPixels
      * (screenshots, dynshadow) and glCopyTexSubImage2D (water) both come
-     * through here. */
-    if (s_readback_fb != fb || s_readback_frame != s_flip_count) {
+     * through here.
+     *
+     * While a frame is still being built, that de-duplication is wrong: a reader
+     * that asks twice inside one frame wants the second answer to include the
+     * commands it issued in between, and the staged buffer still holds the first
+     * answer.  W8-O measured exactly that through this cache -- the HUD probe's
+     * before/after readback reported "changed 0 of 921600" for a HUD that had
+     * just submitted 1497 more vertices, because the second read was served from
+     * the first read's copy.  (W8-G2's "gl_drawhud() changes none of 921600
+     * pixels" came through the same cache, so treat that number with the same
+     * suspicion.)  Mid-frame reads therefore always re-copy; between frames the
+     * cache still answers "the frame that was presented", which is what a
+     * screenshot wants. */
+    if (s_in_frame || s_readback_fb != fb || s_readback_frame != s_flip_count) {
         static int warned = 0;
 
         rsxSetTransferImage(s_ctx, GCM_TRANSFER_LOCAL_TO_MAIN,

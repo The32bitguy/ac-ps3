@@ -290,10 +290,12 @@ typedef struct {
 static const ps3gl_fp_source_t s_fp_source[PS3GL_PROG_COUNT] = {
     { shader_fp_coloronly_data,  &shader_fp_coloronly_data_size,  "q3_fp_coloronly.fcg" },
     { shader_fp_modulate_data,   &shader_fp_modulate_data_size,   "q3_fp_modulate.fcg" },
-    /* AC overbright: modulate with a `scale` uniform, so the x2 stays in
-     * HDR until the blend, like desktop GL (docs/renderer-integration.md R1).
-     * Falls back to the CPU fold if this blob is ever absent. */
-    { shader_fp_overbright_data, &shader_fp_overbright_data_size, "ac_fp_overbright.fcg" },
+    /* AC overbright: color.rgb * texel.rgb * 2 with the 2 baked into the
+     * microcode, so the x2 stays in HDR until the blend like desktop GL
+     * (docs/renderer-integration.md R1) and no fragment constant has to be
+     * patched (W8-O -- see ac_fp_overbright2x.fcg for why the uniform did not
+     * arrive).  Falls back to the CPU fold if this blob is ever absent. */
+    { shader_fp_overbright_data, &shader_fp_overbright_data_size, "ac_fp_overbright2x.fcg" },
     { shader_fp_replace_data,    &shader_fp_replace_data_size,    "q3_fp_replace.fcg" },
     { shader_fp_decal_data,      &shader_fp_decal_data_size,      "q3_fp_decal.fcg" },
     { shader_fp_add_data,        &shader_fp_add_data_size,        "q3_fp_add.fcg" },
@@ -378,8 +380,19 @@ void ps3gl_shaders_init(void)
     ps3gl.active_program = -1;
     ps3gl.mvp_uploaded_gen = 0;
 
-    /* Overbright: the x2 is folded into the vertex colour, not applied by a
-     * fragment program (W8-N).
+    /* Overbright: the x2 is applied by the fragment program, baked in (W8-O).
+     *
+     * W8-N folded the factor into the vertex colour on the CPU because the
+     * uniform-based ac_fp_overbright never received its patched `scale` (it
+     * stayed at the .fpo's baked 0).  The fold has two problems: it clamps in
+     * an 8-bit attribute *before* the texture multiply, and it is a different
+     * arithmetic from desktop GL (which multiplies in the fragment and clamps
+     * at the blend).  Baking the 2 into a dedicated program (24 bytes of extra
+     * microcode) removes both, keeps the multiply in one place, and needs no
+     * constant upload at all -- which is also what the PS3 wants on principle:
+     * a fragment constant costs a microcode rewrite per change.
+     *
+     * The old comment, kept for the measurement it records:
      *
      * ac_fp_overbright.fcg computes `color.rgb * texel.rgb * scale` with `scale`
      * uploaded through rsxSetFragmentProgramParameter(), which patches the
@@ -393,14 +406,13 @@ void ps3gl_shaders_init(void)
      * fragment program differs) paints the map correctly.  So the multiply is
      * happening against the program's baked scale (0), not the patched one.
      *
-     * The CPU fold gives the identical picture for AC's two scale values (1 and
-     * 2, doc/renderer-architecture.md R1) at the cost of one multiply per
-     * vertex and saturation instead of HDR headroom until the blend.  It stays
-     * until the parameter upload is proven on hardware; the .fpo blobs and
-     * their constant lookup are kept (the water programs upload env0/env1 the
-     * same way), and ps3gl_apply_shader() binds plain modulate for the
-     * overbright key so the factor is not applied twice. */
-    ps3gl.overbright_in_shader = 0;
+     * The CPU fold did give a picture for AC's two scale values (1 and 2,
+     * doc/renderer-architecture.md R1) at the cost of one multiply per vertex
+     * and pre-texture saturation.  W8-O replaced it with the baked-literal
+     * program above; ps3gl_apply_shader() still keeps the "bind plain modulate
+     * instead" path for the case where the blob is missing. */
+    ps3gl.overbright_in_shader =
+        ps3gl.programs[PS3GL_PROG_MODULATE2X].fp ? 1 : 0;
 
     /* Everything starts dirty so the first bind pushes the current values. */
     ps3gl.tmu_env_dirty = (1u << PS3GL_MAX_TMUS) - 1u;
@@ -408,8 +420,8 @@ void ps3gl_shaders_init(void)
     ps3gl.fog_dirty = 1;
 
     ps3gl_log("[ps3gl] overbright: %s; water programs: %s\n",
-              ps3gl.overbright_in_shader ? "scale uniform in ac_fp_overbright"
-                                         : "CPU fold into the vertex colour",
+              ps3gl.overbright_in_shader ? "x2 baked into ac_fp_overbright2x"
+                                         : "CPU fold into the vertex colour (blob missing)",
               ps3gl.programs[PS3GL_PROG_INTERP_CONST].fp ? "loaded" : "missing");
 
     /* One line per representative program saying whether the *constant*
@@ -556,14 +568,13 @@ void ps3gl_apply_shader(void)
     int prog = ps3gl_shader_key();
     int bound = ps3gl.programs[prog].fp ? prog : PS3GL_PROG_MODULATE;
 
-    /* Overbright with the fold on the CPU: the vertex colour already carries
-     * the factor (ps3gl_rs_scale_rgb() returns GL_RGB_SCALE_ARB when
-     * ps3gl.overbright_in_shader is 0), so the batch must not run the program
-     * that multiplies by its own `scale` -- see the block in
-     * ps3gl_shaders_init() for the measurement behind this.  This is the
-     * intended configuration, not a fallback, so it leaves
-     * stats.texenv_unknown alone; the *key* stays overbright2x so the stats and
-     * ps3gl_shader_name_current() still report what AC asked for. */
+    /* Fallback path only (W8-O): if ac_fp_overbright2x's blob is ever absent,
+     * ps3gl_shaders_init() leaves overbright_in_shader at 0, the vertex colour
+     * carries the factor (ps3gl_rs_scale_rgb() returns GL_RGB_SCALE_ARB), and
+     * the batch must not also run a program that multiplies by 2.  This is the
+     * fallback, not the intended configuration, so it leaves
+     * stats.texenv_unknown alone and keeps the *key* at overbright2x so the
+     * stats and ps3gl_shader_name_current() still report what AC asked for. */
     int folded_overbright = 0;
 
     if (!ps3gl.overbright_in_shader && bound == PS3GL_PROG_MODULATE2X) {
@@ -829,16 +840,20 @@ void glTexEnvfv(GLenum target, GLenum pname, const GLfloat *params)
     glTexEnvi(target, pname, (GLint)(params[0] + 0.5f));
 }
 
-/* Overbright: AC's "T * P x 2" wants texel times twice the vertex color. No
- * shipped fragment program can scale, so the factor is folded into the vertex
- * color at emit time (ps3gl_vertices.c / ps3gl_draw.c use this). Documented as
- * an approximation: values above 1.0 saturate instead of staying HDR until the
- * blend. */
+/* Overbright: AC's "T * P x 2" wants texel times twice the vertex color.
+ *
+ * With ac_fp_overbright2x loaded (the shipped configuration since W8-O) the
+ * fragment program multiplies by a baked 2.0f and this returns 1.0: the factor
+ * must not be applied twice, and folding it into an 8-bit vertex colour would
+ * clamp at 1.0 before the texture multiply.  When the blob is missing this
+ * falls back to that fold (ps3gl_vertices.c / ps3gl_draw.c use it), which is
+ * the documented approximation: values above 1.0 saturate instead of staying
+ * HDR until the blend. */
 float ps3gl_rs_scale_rgb(void)
 {
     if (!ps3gl_ptr) return 1.0f;
-    /* ac_fp_overbright multiplies by its `scale` uniform, so the CPU must not
-     * fold the factor in as well. */
+    /* The overbright program applies the factor itself, so the CPU must not
+     * fold it in as well. */
     if (ps3gl.overbright_in_shader)
         return 1.0f;
     if (ps3gl.tmu[0].enabled && ps3gl.tmu[0].env.mode == GL_COMBINE_ARB)

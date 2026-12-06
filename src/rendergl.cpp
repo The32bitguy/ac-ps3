@@ -1309,9 +1309,13 @@ VARP(ps3glclearprobe, 0, 0, 3);
  *                                the same call the HUD, console and scoreboard
  *                                make.
  *                  Read the block centres out of the dump: virtual 640x480 maps
- *                  to the frame, so bar i is at x = (i + 0.5) * w / 8, y = 0.17h,
- *                  texel i at x = (i + 0.5) * w / 4, y = 0.46h, and the text
- *                  occupies y = 0.62h..0.96h on the left.
+ *                  to the frame, so bar i is at x = (i + 0.5) * w / 10,
+ *                  y = 0.17h, texel i at x = (i + 0.5) * w / 4, y = 0.46h, the
+ *                  text occupies y = 0.62h..0.96h on the left, and the 1x1
+ *                  single-texel leg (16,32,64,255) is at x = 0.16w,
+ *                  y = 0.68h -- drawn last, on top of the text backdrop, so a
+ *                  dump can read one texel with no columns, mips or filtering
+ *                  in the way (W8-O).
  *   ps3glprobe 3   both of the above.
  *
  * Off by default; it draws nothing unless the cvar is non-zero.  Measured
@@ -1360,21 +1364,66 @@ static void ps3gl_probe_hud_scan(int pass)
     }
 
     {
-        uint32_t changed = 0;
+        uint32_t changed = 0, changed_bright = 0;
         int pre_bright = 0;
+        int x0 = (int)w, y0 = (int)h, x1 = -1, y1 = -1;
+        int GW = 8, GH = 5;
+        int cell[8 * 5];
+        int cx, cy;
+
+        for(cx = 0; cx < GW * GH; cx++) cell[cx] = 0;
+
         for(i = 0; i < n; i++)
         {
-            if(frame[0][i * 3] != buf[i * 3] ||
-               frame[0][i * 3 + 1] != buf[i * 3 + 1] ||
-               frame[0][i * 3 + 2] != buf[i * 3 + 2]) changed++;
+            int x = (int)(i % w), y = (int)(i / w);
+            int is_bright = buf[i * 3] > 200 || buf[i * 3 + 1] > 200 ||
+                            buf[i * 3 + 2] > 200;
+
             if(frame[0][i * 3] > 200 || frame[0][i * 3 + 1] > 200 ||
                frame[0][i * 3 + 2] > 200) pre_bright++;
+            if(frame[0][i * 3] != buf[i * 3] ||
+               frame[0][i * 3 + 1] != buf[i * 3 + 1] ||
+               frame[0][i * 3 + 2] != buf[i * 3 + 2])
+            {
+                changed++;
+                if(is_bright) changed_bright++;
+                if(x < x0) x0 = x;
+                if(x > x1) x1 = x;
+                if(y < y0) y0 = y;
+                if(y > y1) y1 = y;
+                cx = x * GW / (int)w; if(cx >= GW) cx = GW - 1;
+                cy = y * GH / (int)h; if(cy >= GH) cy = GH - 1;
+                cell[cy * GW + cx]++;
+            }
         }
-        acps3_log("[ps3glprobe] hud post: bright %d/%u (pre %d), changed %u/%u, "
-                  "draws %u verts %u, player %d\n",
-                  bright, n, pre_bright, changed, n,
+        acps3_log("[ps3glprobe] hud post: bright %d/%u (pre %d), changed %u/%u "
+                  "(%u bright), draws %u verts %u, player %d\n",
+                  bright, n, pre_bright, changed, n, changed_bright,
                   (unsigned)st->array_draws, (unsigned)st->verts,
                   player1 ? (int)player1->state : -1);
+        /* The *shape* of what the HUD changed (W8-O): a HUD drawn twice at two
+         * scales shows two clusters, one drawn at half size shows a box half the
+         * surface, one drawn but invisible shows changed pixels with none bright.
+         * Rows print top->bottom; each cell is a % of its own area. */
+        acps3_log("[ps3glprobe] hud bbox: x %d..%d y %d..%d of %ux%u, virt %dx%d, "
+                  "rows top->bottom\n",
+                  x0, x1, y0, y1, w, h, (int)VIRTW, (int)VIRTH);
+        for(cy = GH - 1; cy >= 0; cy--)
+        {
+            char row[8 * 4 + 8];
+            int k = 0;
+            for(cx = 0; cx < GW; cx++)
+            {
+                int cw = (int)(w * (uint32_t)(cx + 1) / GW) - (int)(w * (uint32_t)cx / GW);
+                int ch = (int)(h * (uint32_t)(cy + 1) / GH) - (int)(h * (uint32_t)cy / GH);
+                int total = cw * ch;
+                int pct = total ? (100 * cell[cy * GW + cx] + total / 2) / total : 0;
+                row[k++] = pct >= 100 ? '#' : pct >= 60 ? '*' : pct >= 25 ? '+' :
+                           pct >= 10 ? ':' : pct > 0 ? '.' : ' ';
+            }
+            row[k] = 0;
+            acps3_log("[ps3glprobe] hud |%s|\n", row);
+        }
     }
 }
 
@@ -1638,32 +1687,6 @@ static void ps3gl_probe_overlay()
     glTexCoord2f(0.02f, 0.5f); glVertex2f(0,   280);
     glEnd();
 
-    /* --- 1x1 solid-colour leg --------------------------------------------
-     * A single texel of a known, deliberately non-grey colour: whatever the
-     * sampler returns for it IS the channel mapping, with no columns, no mips
-     * and no filtering to argue about. */
-    {
-        static uchar one[4] = { 16, 32, 64, 255 };
-        static GLuint one_tex = 0;
-        if(!one_tex)
-        {
-            glGenTextures(1, &one_tex);
-            glBindTexture(GL_TEXTURE_2D, one_tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
-        }
-        glBindTexture(GL_TEXTURE_2D, one_tex);
-        glColor3ub(255, 255, 255);
-        glBegin(GL_QUADS);
-        glTexCoord2f(0.5f, 0.5f); glVertex2f(0,   296);
-        glTexCoord2f(0.5f, 0.5f); glVertex2f(200, 296);
-        glTexCoord2f(0.5f, 0.5f); glVertex2f(200, 360);
-        glTexCoord2f(0.5f, 0.5f); glVertex2f(0,   360);
-        glEnd();
-        acps3_log("[ps3glprobe] 1x1 leg: texel 16/32/64/255 drawn at y 296..360\n");
-    }
-
     /* --- text leg -------------------------------------------------------- */
     glDisable(GL_TEXTURE_2D);
     glColor3ub(0, 0, 0);
@@ -1693,7 +1716,85 @@ static void ps3gl_probe_overlay()
         glPopMatrix();
     }
 
+    /* --- 1x1 solid-colour leg --------------------------------------------
+     * A single texel of a known, deliberately non-grey colour: whatever the
+     * sampler returns for it IS the channel mapping, with no columns, no mips
+     * and no filtering to argue about.
+     *
+     * Drawn *after* the text leg: this block used to sit between the 4-column
+     * block and the text backdrop, so the backdrop's black quad (y 300..460,
+     * full width) painted over it -- the one leg that answers the channel-order
+     * question in a single pixel could never be read out of a dump (W8-O). */
+    {
+        static uchar one[4] = { 16, 32, 64, 255 };
+        static GLuint one_tex = 0;
+        if(!one_tex)
+        {
+            glGenTextures(1, &one_tex);
+            glBindTexture(GL_TEXTURE_2D, one_tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+        }
+        glBindTexture(GL_TEXTURE_2D, one_tex);
+        glColor3ub(255, 255, 255);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(0,   296);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(200, 296);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(200, 360);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(0,   360);
+        glEnd();
+        acps3_log("[ps3glprobe] 1x1 leg: texel 16/32/64/255 drawn at y 296..360\n");
+    }
+
+    /* --- overbright leg (W8-O) -------------------------------------------
+     * The one arithmetic the world pass adds on top of MODULATE, measured
+     * instead of argued about: the same 1x1 texel (16,32,64) drawn inside AC's
+     * own world texenv -- setuptmu(0,"T * P x 2") with a vertex colour of
+     * 200/255 -- against what desktop GL computes:
+     *
+     *   2 * (200/255) * (16,32,64) = (25.1, 50.2, 100.4) -> (25,50,100)
+     *
+     * A build that instead folds the x2 into the 8-bit vertex colour clamps
+     * 2*200/255 to 1.0 and reads back the texel unchanged, (16,32,64).  So this
+     * pixel separates "the factor is applied in the fragment" from "the factor
+     * was applied on the CPU before the texture multiply", which the frame
+     * means cannot do. */
+    {
+        /* The same 1x1 image, rebuilt locally: the leg above owns its texture id,
+         * and reaching into that block would tie two probes together. */
+        setuptmu(0, "T * P x 2");
+        {
+            static uchar ob[4] = { 16, 32, 64, 255 };
+            static GLuint ob_tex = 0;
+            if(!ob_tex)
+            {
+                glGenTextures(1, &ob_tex);
+                glBindTexture(GL_TEXTURE_2D, ob_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, ob);
+            }
+            glBindTexture(GL_TEXTURE_2D, ob_tex);
+        }
+        glColor3ub(200, 200, 200);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(480, 296);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(636, 296);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(636, 360);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(480, 360);
+        glEnd();
+        acps3_log("[ps3glprobe] overbright leg: texel 16/32/64/255 * colour "
+                  "200/255 * 2 at x 480..636 y 296..360, want 25/50/100 "
+                  "(a CPU fold reads 16/32/64)\n");
+        resettmu(0);
+        glColor3ub(255, 255, 255);
+    }
+
+
     glDisable(GL_BLEND);
+    glEnable(GL_TEXTURE_2D);
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);

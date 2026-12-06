@@ -1,0 +1,42 @@
+/*
+ * ac_fp_overbright2x.fcg -- Fragment program: color * texture0 * 2
+ *
+ * AC's world pass: rendergl.cpp:771,904,1860 set, per TMU0,
+ * setuptmu(0,"T * P x 2") = MODULATE(TEXTURE, PREVIOUS) with
+ * GL_RGB_SCALE_ARB = 2.  Desktop GL multiplies the *fragment* result by 2 and
+ * clamps only when the blend stage writes the 8-bit surface.
+ *
+ * Why the 2 is a literal and not a uniform: on this stack, a patched fragment
+ * constant does not reach the RSX.  rsxSetFragmentProgramParameter() rewrites
+ * the microcode image in RSX memory, and RPCS3 keys its translated program on
+ * that image's address/size, so it keeps running the shader it compiled from
+ * the .fpo's *baked* values (W8-N measured exactly that: with ac_fp_overbright
+ * bound and `scale` patched to 2, every world fragment stayed RGB 0 -- the
+ * baked scale of that program).  Baking the factor is also what the PS3 wants
+ * on principle: fragment constants cost a microcode rewrite per change.
+ *
+ * The previous workaround folded the x2 into the *vertex colour* on the CPU.
+ * That clamps at 1.0 in an 8-bit attribute, so every vertex colour above 0.5
+ * was pre-clipped and the world came out darker than the control wherever the
+ * fragment product would still have been below 1.0.  W8-O replaces it with this
+ * program: one multiply in HDR, before the blend, exactly like desktop GL.
+ *
+ * SLOT: PS3GL_PROG_MODULATE2X ("overbright2x"), registry row "ac.overbright2x".
+ *
+ * Compiled with: cgcomp -f ac_fp_overbright2x.fcg ac_fp_overbright2x.fpo
+ */
+
+void main(
+    float4 color : COLOR0,
+    float2 tc0   : TEXCOORD0,
+
+    uniform sampler2D tex0,
+
+    out float4 oColor : COLOR
+)
+{
+    float4 t = tex2D(tex0, tc0);
+
+    /* GL_RGB_SCALE_ARB touches RGB only; alpha is the plain MODULATE. */
+    oColor = float4(color.rgb * t.rgb * 2.0f, color.a * t.a);
+}

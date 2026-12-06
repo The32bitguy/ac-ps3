@@ -174,9 +174,47 @@ static uint16_t gcm_wrap(GLenum w)
                                                    : GCM_TEXTURE_REPEAT;
 }
 
+/* The RSX texel word.  THIS is the A8R8G8B8 byte order, and it is *not* the
+ * vertex-attribute order ps3gl_pack_color_ub() produces.
+ *
+ * An A8R8G8B8 texel lives in memory as bytes A,R,G,B -- the same word the RSX
+ * colour *surface* holds (ps3gl_glapi.c:glReadPixels reads a surface pixel as
+ * 0xAARRGGBB with r = word >> 16, ps3gl_states.c:ps3gl_pack_clear_color feeds
+ * rsxSetClearColor() exactly that word, and both are proven correct by the
+ * clear probe).  So a texel word is 0xAARRGGBB too: alpha in the top byte.
+ *
+ * W7-A had this right and reverted it on a black-frame measurement that came
+ * from something else entirely (the world drew no pixels at all in that wave).
+ * The measurement that settles it is the known-colour texture leg of
+ * `ps3glprobe 2`, which lays a 64x64 texture with pure red/green/blue/white
+ * columns over the finished frame and lets a ps3shot dump be read numerically
+ * (build-ps3-logs/w8o/, run w8o-probe1):
+ *
+ *   packing                      red texel   green     blue      white
+ *   ps3gl_pack_color_ub (W7-A..) #0000ff     #ff00ff   #00ffff   #ffffff
+ *   ps3gl_pack_texel   (this)    #ff0000     #00ff00   #0000ff   #ffffff
+ *
+ * The first row is the (A,R,G,B) decode: the sampler takes byte 0 as alpha, so
+ * an opaque texel's *alpha* byte became the blue output -- every world surface
+ * came out blue-weighted and bright (mean RGB 79.7/83.8/197.1 on ac_desert with
+ * b == alpha == 255 wherever the texture was opaque).  With this order the same
+ * probe reads back the texel colours (build-ps3-logs/w8o/REPORT.md, per-map
+ * before/after tables).
+ *
+ * The vertex colour is unaffected: COLOR0 is a 4 x U8 *attribute* stream, which
+ * the RSX reads as x,y,z,w in memory order, i.e. R,G,B,A -- that is what
+ * ps3gl_pack_color_ub() is for and why the probe's vertex-colour bars are
+ * exact.  Two different conventions, two different packers, on purpose. */
+static inline uint32_t ps3gl_pack_texel(uint32_t r, uint32_t g, uint32_t b,
+                                        uint32_t a)
+{
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
 /* Convert one source row-range into A8R8G8B8. */
 static void convert_level(uint8_t *dst, const uint8_t *src, int w, int h,
-                          int components, int has_alpha, int luminance)
+                          int components, int has_alpha, int luminance,
+                          int bgra)
 {
     int x, y;
     for (y = 0; y < h; y++) {
@@ -188,7 +226,12 @@ static void convert_level(uint8_t *dst, const uint8_t *src, int w, int h,
                 r = g = b = srow[0];
                 a = has_alpha ? srow[1] : 255;
             } else if (components == 4) {
-                r = srow[0]; g = srow[1]; b = srow[2]; a = srow[3];
+                /* GL_BGRA and GL_RGBA differ only in the first/last byte order;
+                 * desktop GL swaps BGRA, and until W8-O this shim did not, so a
+                 * BGRA upload would have differed from the control. */
+                if (bgra) { r = srow[2]; g = srow[1]; b = srow[0]; }
+                else      { r = srow[0]; g = srow[1]; b = srow[2]; }
+                a = srow[3];
             } else if (components == 3) {
                 r = srow[0]; g = srow[1]; b = srow[2]; a = 255;
             } else if (components == 1) {
@@ -196,11 +239,7 @@ static void convert_level(uint8_t *dst, const uint8_t *src, int w, int h,
             } else {
                 r = g = b = 0; a = 255;
             }
-            /* Vertex order, not the A8R8G8B8 texel order: see the switch
-             * above convert_level().  Measured on RPCS3, using
-             * ps3gl_pack_texel() here makes every presented frame black
-             * (build-ps3-logs/w7a2/, §13.2). */
-            drow[x] = ps3gl_pack_color_ub(r, g, b, a);
+            drow[x] = ps3gl_pack_texel(r, g, b, a);
             srow += components;
         }
     }
@@ -386,7 +425,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
                   GLenum format, GLenum type, const void *pixels)
 {
     ps3gl_texture_t *t;
-    int components, luminance, has_alpha, levels;
+    int components, luminance, has_alpha, bgra, levels;
     uint8_t *block;
     uint8_t *dst;
     uint64_t chain = 0, off = 0;
@@ -409,12 +448,12 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     if (!t) return;
 
     switch (format) {
-    case GL_RGBA:            components = 4; has_alpha = 1; luminance = 0; break;
-    case GL_RGB:             components = 3; has_alpha = 0; luminance = 0; break;
-    case GL_BGRA:            components = 4; has_alpha = 1; luminance = 0; break;
-    case GL_LUMINANCE_ALPHA: components = 2; has_alpha = 1; luminance = 1; break;
-    case GL_LUMINANCE:       components = 1; has_alpha = 0; luminance = 1; break;
-    case GL_ALPHA:           components = 1; has_alpha = 1; luminance = 1; break;
+    case GL_RGBA:            components = 4; has_alpha = 1; luminance = 0; bgra = 0; break;
+    case GL_RGB:             components = 3; has_alpha = 0; luminance = 0; bgra = 0; break;
+    case GL_BGRA:            components = 4; has_alpha = 1; luminance = 0; bgra = 1; break;
+    case GL_LUMINANCE_ALPHA: components = 2; has_alpha = 1; luminance = 1; bgra = 0; break;
+    case GL_LUMINANCE:       components = 1; has_alpha = 0; luminance = 1; bgra = 0; break;
+    case GL_ALPHA:           components = 1; has_alpha = 1; luminance = 1; bgra = 0; break;
     default:
         ps3gl_log("[ps3gl] WARNING: glTexImage2D format 0x%x unsupported\n",
                   (unsigned)format);
@@ -514,7 +553,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     dst = t->data + off;
 
     convert_level(dst, (const uint8_t *)pixels, width, height,
-                  components, has_alpha, luminance);
+                  components, has_alpha, luminance, bgra);
 
     ps3gl.tmu[ps3gl.active_tmu].dirty = 1;
 }
@@ -524,7 +563,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
                      const void *pixels)
 {
     ps3gl_texture_t *t;
-    int components, luminance, has_alpha;
+    int components, luminance, has_alpha, bgra;
     int y;
 
     if (!ps3gl_ptr || !pixels || target != GL_TEXTURE_2D) return;
@@ -533,10 +572,11 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
     if (!t || !t->data || level != 0) return;
 
     switch (format) {
-    case GL_RGBA:            components = 4; has_alpha = 1; luminance = 0; break;
-    case GL_RGB:             components = 3; has_alpha = 0; luminance = 0; break;
-    case GL_LUMINANCE:       components = 1; has_alpha = 0; luminance = 1; break;
-    case GL_LUMINANCE_ALPHA: components = 2; has_alpha = 1; luminance = 1; break;
+    case GL_RGBA:            components = 4; has_alpha = 1; luminance = 0; bgra = 0; break;
+    case GL_BGRA:            components = 4; has_alpha = 1; luminance = 0; bgra = 1; break;
+    case GL_RGB:             components = 3; has_alpha = 0; luminance = 0; bgra = 0; break;
+    case GL_LUMINANCE:       components = 1; has_alpha = 0; luminance = 1; bgra = 0; break;
+    case GL_LUMINANCE_ALPHA: components = 2; has_alpha = 1; luminance = 1; bgra = 0; break;
     default: return;
     }
     (void)type;
@@ -560,7 +600,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
         const uint8_t *srow = (const uint8_t *)pixels + (size_t)y * w * components;
         /* Reuse the level converter row by row: convert_level writes whole rows
          * of a w-wide image, which is exactly one sub-rectangle row here. */
-        convert_level(drow, srow, w, 1, components, has_alpha, luminance);
+        convert_level(drow, srow, w, 1, components, has_alpha, luminance, bgra);
     }
 
     t->content_dirty = 1;
