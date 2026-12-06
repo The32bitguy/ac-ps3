@@ -31,6 +31,21 @@ void ps3gl_vring_init(void)
     rsxAddressToOffset(ps3gl.vring.base, &ps3gl.vring.base_off);
     ps3gl.vring.head = 0;
     ps3gl.vring.cur_seg = 0;
+    ps3gl.vring.drops = 0;
+    ps3gl.vring.overflow = 0;
+    ps3gl.vring.carves = 0;
+    ps3gl.vring.misaligned = 0;
+
+    /* Every carve is self-aligned to 128 bytes (skill: vertex streams 16 B,
+     * index data 128 B), which only holds if the segment base is aligned in RSX
+     * address space too -- the CPU pointer being 128-aligned says nothing about
+     * the offset the RSX fetches from.  Reported once at init, and counted per
+     * carve below, because a misaligned float attribute offset wedges the RSX
+     * vertex fetch on hardware and silently reads the wrong bytes on RPCS3. */
+    if (ps3gl.vring.base_off & 127u)
+        ps3gl_log("[ps3gl] WARNING: vertex ring base offset 0x%x is not "
+                  "128-aligned: every carve inherits the misalignment\n",
+                  (unsigned)ps3gl.vring.base_off);
 
     /* One backend label per segment. begin_frame waits for the label written by
      * the frame that used this segment two frames ago before reusing it. */
@@ -42,9 +57,11 @@ void ps3gl_vring_init(void)
             *ps3gl.vring.fence_label[i] = 0;
     }
 
-    ps3gl_log("[ps3gl] vertex ring: %u bytes (%d x %u)\n",
+    ps3gl_log("[ps3gl] vertex ring: %u bytes (%d x %u) at RSX offset 0x%x%s\n",
               (unsigned)PS3GL_VRING_SIZE, PS3GL_VRING_SEGMENTS,
-              (unsigned)ps3gl.vring.seg_capacity);
+              (unsigned)ps3gl.vring.seg_capacity,
+              (unsigned)ps3gl.vring.base_off,
+              (ps3gl.vring.base_off & 127u) ? " MISALIGNED" : "");
 }
 
 void ps3gl_vring_shutdown(void)
@@ -71,16 +88,23 @@ void *ps3gl_vring_alloc_raw(uint32_t bytes, uint32_t *out_offset)
         /* Never wrap mid-frame: a segment holds a whole frame, and a short one
          * loses this draw (counted) instead of overwriting in-flight data. */
         ps3gl.vring.drops++;
+        ps3gl.vring.overflow++;
         return NULL;
     }
 
     ps3gl.vring.head = (head + bytes + 127u) & ~127u;
     ps3gl.stats.vring_bytes += bytes;
+    ps3gl.vring.carves++;
 
-    if (out_offset)
+    if (out_offset) {
         *out_offset = ps3gl.vring.base_off
                     + (uint32_t)ps3gl.vring.cur_seg * ps3gl.vring.seg_capacity
                     + head;
+        /* The invariant the RSX vertex fetch depends on: 128-byte aligned start,
+         * 4-byte aligned attribute offsets inside the vertex. */
+        if (*out_offset & 127u)
+            ps3gl.vring.misaligned++;
+    }
     return ps3gl.vring.base
          + (uint32_t)ps3gl.vring.cur_seg * ps3gl.vring.seg_capacity
          + head;

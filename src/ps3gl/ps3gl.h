@@ -285,6 +285,7 @@ typedef struct {
     uint32_t max_batch_verts;  /* high-water mark of one batch */
     uint32_t vring_bytes;      /* ring bytes consumed this frame */
     uint32_t texenv_unknown;   /* draws whose texenv had no program */
+    uint32_t array_rejects;    /* client-array draws refused (no batch emitted) */
     uint32_t texenv_keys[PS3GL_MAX_PROGRAMS];
 } ps3gl_stats_t;
 
@@ -375,10 +376,13 @@ typedef struct {
         uint32_t seg_capacity;
         uint32_t head;
         int      cur_seg;
-        uint32_t peak_head;
+        uint32_t peak_head;        /* per frame: high-water of `head` (W8-L) */
         uint32_t *fence_label[PS3GL_VRING_SEGMENTS];
         uint32_t  fence_val[PS3GL_VRING_SEGMENTS];
-        uint32_t  drops;
+        uint32_t  drops;           /* carves refused (count or size) */
+        uint32_t  overflow;        /* carves refused because the segment is full */
+        uint32_t  carves;          /* successful carves, cumulative */
+        uint32_t  misaligned;      /* carves whose RSX offset was not 128-aligned */
     } vring;
 
     ps3gl_texture_t textures[PS3GL_MAX_TEXTURES];
@@ -423,6 +427,46 @@ typedef struct {
 
     ps3gl_stats_t stats;
 
+    /* Per-frame draw trace (W8-L).  `trace_frame` is 1 for a frame the
+     * ps3gl_fifo_report() schedule will print, so the vertex scan in
+     * ps3gl_submit() only runs on frames whose numbers are actually logged: it
+     * is what tells a world pass that stopped being *submitted* (draw count and
+     * bbox fall away) from one that is submitted and does not land (bbox still
+     * spans the map). */
+    int trace_frame;
+    struct {
+        float    min[3], max[3];   /* bbox of the vertices submitted this frame */
+        float    wmin[3], wmax[3]; /* ... and of the big (world) batches only */
+        uint32_t wverts;           /* vertices in those batches */
+        /* The transform the world pass itself was drawn with, taken at its
+         * first batch: the perspective MVP, not whatever 2D pass happened to
+         * come first in the frame. */
+        float    wmvp[4];          /* mvp [0],[5],[10],[15] at that batch */
+        float    pj[6];            /* proj[0],[5],[10],[11],[14],[15] then */
+        uint32_t wmvp_gen;         /* mvp generation at that batch */
+        int      have_w;           /* the fields above are valid */
+        uint32_t verts;            /* vertices scanned */
+        uint32_t nonfinite;        /* x/y/z that were NaN or Inf */
+        int      mvdepth;          /* model-view stack depth at the first batch */
+        float    mv_t[3];          /* ... and its translation (the camera) */
+        float    eye[3];           /* eye position that matrix draws from */
+        float    pitch, yaw, fovy; /* camera orientation + vertical fov (deg) */
+        float    mvp[4];           /* mvp uniforms [0],[5],[10],[15] as uploaded */
+        uint32_t mvp_gen;          /* mvp generation vs the uploaded one */
+        uint32_t batches3d;        /* batches emitted with a perspective proj */
+        uint32_t batches_tex;      /* ... of those, ones drawn with TMU0 textured */
+        int      active_tmu;       /* ps3gl.active_tmu at the last batch */
+        int      have;             /* the 3D state snapshot below is valid */
+        /* Raster state as the first batch of the frame saw it, and the frame's
+         * pixels as the shim left them: a frame that submits the world and comes
+         * out the clear colour is a state problem, and this says which state. */
+        int      tmu0_enabled, tmu0_tex, prog, depth_test, depth_mask, blend, cull;
+        uint32_t depth_func, clear_color;
+        float    proj_zz;          /* proj[10]: 0 for an ortho pass */
+        uint32_t px_end[3];        /* RGB at centre / near-top / near-bottom */
+        int      px_ok;
+    } trace;
+
     /* Command buffer accounting and diagnostics (ps3gl_main.c). See the
      * PS3GL_FIFO_DUMP block above and docs/renderer-integration.md §11.5. */
     struct {
@@ -437,6 +481,8 @@ typedef struct {
         uint32_t wraps;           /* times the buffer went back to the start */
         uint32_t bad;             /* validator rejections (R12 forensics) */
         uint32_t serial;          /* front-end command label value */
+        uint32_t batches;         /* ps3gl_submit() calls this frame (W8-L) */
+        uint32_t wrap_fail;       /* wraps that could not complete this frame */
         uint32_t validated;       /* words already walked by the validator */
         const char *emitter;      /* tag of the group being emitted */
         char        history[4][16]; /* last four emitter tags, freeze lineage */

@@ -14,10 +14,26 @@
  */
 
 #include "ps3gl.h"
+#include <math.h>
 
 /* ---------------------------------------------------------------- */
 /* Emitter                                                          */
 /* ---------------------------------------------------------------- */
+
+/* W8-L: local, self-contained products so the trace can say which order the
+ * MVP actually came out in.  Column-major, out = a * b (standard GL layout). */
+static void w8l_mul(float *out, const float *a, const float *b)
+{
+    float t[16];
+    int c, r;
+    for (c = 0; c < 4; c++)
+        for (r = 0; r < 4; r++)
+            t[c * 4 + r] = a[0 * 4 + r] * b[c * 4 + 0]
+                         + a[1 * 4 + r] * b[c * 4 + 1]
+                         + a[2 * 4 + r] * b[c * 4 + 2]
+                         + a[3 * 4 + r] * b[c * 4 + 3];
+    for (r = 0; r < 16; r++) out[r] = t[r];
+}
 
 /* verts already live in the ring at `offset`; just bind, state, draw. */
 void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenum prim)
@@ -30,6 +46,158 @@ void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenu
 
     if (count <= 0)
         return;
+
+    /* Per-frame submission accounting (W8-L).  ps3gl.fifo.batches is the number
+     * of batches this frame actually handed the RSX; it is printed beside the
+     * client's own draw counters by ps3gl_fifo_report(), so "the world stopped"
+     * can be attributed to the client (fewer batches) or to the ring/FIFO
+     * (drops, wraps, failures) from one line of log. */
+    ps3gl.fifo.batches++;
+
+    /* Frames the report prints also get a bbox of what was submitted: a world
+     * pass that is still being handed to the RSX but no longer covers the map
+     * (or contains NaN) is visible there and nowhere else. */
+    if (ps3gl.trace_frame && verts) {
+        int i;
+        int persp = ps3gl.proj.stack[ps3gl.proj.depth][15] == 0.0f;
+
+        if (persp) ps3gl.trace.batches3d++;
+        if (persp && ps3gl.tmu[0].enabled && ps3gl.tmu[0].bound)
+            ps3gl.trace.batches_tex++;
+        ps3gl.trace.active_tmu = ps3gl.active_tmu;
+        if (!ps3gl.trace.have && persp) {
+            const float *mv = ps3gl.mv.stack[ps3gl.mv.depth];
+
+            ps3gl.trace.have = 1;
+            ps3gl.trace.mvdepth = ps3gl.mv.depth;
+            ps3gl.trace.mv_t[0] = mv[12];
+            ps3gl.trace.mv_t[1] = mv[13];
+            ps3gl.trace.mv_t[2] = mv[14];
+            /* The eye position the client is drawing from: the model-view is
+             * R * T(-eye), so eye = -R^T * t.  AC's world culling runs on
+             * camera1->o, not on the matrix, so this is the coordinate to check
+             * against the map's floors -- an eye below the floor or inside a
+             * solid square makes computeraytable() declare a wall 2 units away
+             * in every direction and the whole world is culled. */
+            {
+                int a, b;
+                for (a = 0; a < 3; a++) {
+                    float s = 0.0f;
+
+                    for (b = 0; b < 3; b++)
+                        s += mv[a * 4 + b] * mv[12 + b];
+                    ps3gl.trace.eye[a] = -s;
+                }
+            }
+            /* Camera orientation and field of view as the client's own matrices
+             * express them: AC gates the floor/ceiling passes on `pitch`, and its
+             * LOD ladder on `yaw` and `fov` (worldrender.cpp:render_world), so a
+             * camera that ends up looking straight down draws no floors at all
+             * (and everything else goes with it).  pitch = asin(-R21),
+             * yaw = atan2(R02, R22) for R = Rx(-pitch) * Ry(yaw); the vertical
+             * field of view is 2*atan(1/proj[5]). */
+            {
+                const float *pj = ps3gl.proj.stack[ps3gl.proj.depth];
+                float s = -mv[6];
+
+                if (s > 1.0f) s = 1.0f;
+                if (s < -1.0f) s = -1.0f;
+                ps3gl.trace.pitch = (float)(asinf(s) * (180.0 / 3.14159265358979));
+                ps3gl.trace.yaw = (float)(atan2f(mv[8], mv[10]) * (180.0 / 3.14159265358979));
+                ps3gl.trace.fovy = pj[5] > 0.0001f
+                    ? (float)(2.0 * atan2(1.0, (double)pj[5]) * (180.0 / 3.14159265358979))
+                    : 0.0f;
+            }
+            ps3gl.trace.min[0] = ps3gl.trace.max[0] = verts[0].x;
+            ps3gl.trace.min[1] = ps3gl.trace.max[1] = verts[0].y;
+            ps3gl.trace.min[2] = ps3gl.trace.max[2] = verts[0].z;
+            /* The raster/environment state the frame's first batch draws with.
+             * Sampled once, before any state change of this frame is applied, so
+             * it describes what the client left set at the frame boundary. */
+            ps3gl.trace.tmu0_enabled = ps3gl.tmu[0].enabled;
+            ps3gl.trace.tmu0_tex = ps3gl.tmu[0].bound ? ps3gl.tmu[0].bound->glname : -1;
+            ps3gl.trace.prog = ps3gl.active_program;
+            ps3gl.trace.depth_test = ps3gl.rs.depth_test_enable;
+            ps3gl.trace.depth_mask = ps3gl.rs.depth_mask;
+            ps3gl.trace.depth_func = ps3gl.rs.depth_func;
+            ps3gl.trace.blend = ps3gl.rs.blend_enable;
+            ps3gl.trace.cull = ps3gl.rs.cull_enable;
+            ps3gl.trace.clear_color = ps3gl.rs.clear_color;
+            ps3gl.trace.proj_zz = ps3gl.proj.stack[ps3gl.proj.depth][10];
+        }
+        for (i = 0; i < count; i++) {
+            const float v[3] = { verts[i].x, verts[i].y, verts[i].z };
+            int a;
+
+            for (a = 0; a < 3; a++) {
+                if (v[a] != v[a] || v[a] > 3.0e38f || v[a] < -3.0e38f) {
+                    ps3gl.trace.nonfinite++;
+                    continue;
+                }
+                if (v[a] < ps3gl.trace.min[a]) ps3gl.trace.min[a] = v[a];
+                if (v[a] > ps3gl.trace.max[a]) ps3gl.trace.max[a] = v[a];
+            }
+        }
+        ps3gl.trace.verts += (uint32_t)count;
+
+        /* The sky box (draw_envbox) and the HUD are tiny batches, and the box
+         * alone spans +-fog*4/3, so the frame bbox hides the world's extent.
+         * Track the big batches separately: they are the world pass, and their
+         * extent says whether the geometry handed to the RSX is still the map or
+         * has collapsed (or gone NaN). */
+        if (count >= 8) {
+            if (!ps3gl.trace.have_w) {
+                const float *m = ps3gl_get_mvp();
+                const float *pj = ps3gl.proj.stack[ps3gl.proj.depth];
+
+                ps3gl.trace.wmvp[0] = m[0];
+                ps3gl.trace.wmvp[1] = m[5];
+                ps3gl.trace.wmvp[2] = m[10];
+                ps3gl.trace.wmvp[3] = m[15];
+                ps3gl.trace.pj[0] = pj[0];
+                ps3gl.trace.pj[1] = pj[5];
+                ps3gl.trace.pj[2] = pj[10];
+                ps3gl.trace.pj[3] = pj[11];
+                ps3gl.trace.pj[4] = pj[14];
+                ps3gl.trace.pj[5] = pj[15];
+                ps3gl.trace.wmvp_gen = ps3gl_get_mvp_generation();
+                {
+                    const float *mvp = ps3gl_get_mvp();
+                    float pm[16], mp[16];
+
+                    w8l_mul(pm, pj, ps3gl.mv.stack[ps3gl.mv.depth]);
+                    w8l_mul(mp, ps3gl.mv.stack[ps3gl.mv.depth], pj);
+                    ps3gl_log("[ps3gl] world mvp check: stored %.5f %.5f %.5f %.5f"
+                              " | proj*mv %.5f %.5f %.5f %.5f"
+                              " | mv*proj %.5f %.5f %.5f %.5f\n",
+                              (double)mvp[0], (double)mvp[5], (double)mvp[10],
+                              (double)mvp[15],
+                              (double)pm[0], (double)pm[5], (double)pm[10],
+                              (double)pm[15],
+                              (double)mp[0], (double)mp[5], (double)mp[10],
+                              (double)mp[15]);
+                }
+                ps3gl.trace.have_w = 1;
+            }
+            if (!ps3gl.trace.wverts) {
+                ps3gl.trace.wmin[0] = ps3gl.trace.wmax[0] = verts[0].x;
+                ps3gl.trace.wmin[1] = ps3gl.trace.wmax[1] = verts[0].y;
+                ps3gl.trace.wmin[2] = ps3gl.trace.wmax[2] = verts[0].z;
+            }
+            for (i = 0; i < count; i++) {
+                const float w[3] = { verts[i].x, verts[i].y, verts[i].z };
+                int a;
+
+                for (a = 0; a < 3; a++) {
+                    if (w[a] != w[a] || w[a] > 3.0e38f || w[a] < -3.0e38f)
+                        continue;
+                    if (w[a] < ps3gl.trace.wmin[a]) ps3gl.trace.wmin[a] = w[a];
+                    if (w[a] > ps3gl.trace.wmax[a]) ps3gl.trace.wmax[a] = w[a];
+                }
+            }
+            ps3gl.trace.wverts += (uint32_t)count;
+        }
+    }
 
     /* Budget first: a group (state + matrices + textures + program + the draw
      * itself) must fit inside the command buffer, or librsx drops whichever
@@ -45,6 +213,22 @@ void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenu
     ps3gl_apply_matrices();
     ps3gl_apply_textures();
     ps3gl_apply_shader();
+
+    /* The MVP this batch is actually drawn with, taken *after* the applies above
+     * (before them it is still the previous pass's value).  World-space vertices
+     * pushed through an orthographic matrix land in a corner of the frame, which
+     * is the shape this wave measured, so this is the number that names that
+     * failure. */
+    if (ps3gl.trace_frame && !ps3gl.trace.mvp_gen
+        && ps3gl.proj.stack[ps3gl.proj.depth][15] == 0.0f) {
+        const float *m = ps3gl_get_mvp();
+
+        ps3gl.trace.mvp[0] = m[0];
+        ps3gl.trace.mvp[1] = m[5];
+        ps3gl.trace.mvp[2] = m[10];
+        ps3gl.trace.mvp[3] = m[15];
+        ps3gl.trace.mvp_gen = ps3gl_get_mvp_generation();
+    }
 
     ps3gl.stats.verts += (uint32_t)count;
     if ((uint32_t)count > ps3gl.stats.max_batch_verts)
@@ -376,6 +560,7 @@ static void draw_client_geometry(GLenum mode, GLsizei count, GLenum type,
         /* expand_client_arrays() logs the specific reason (index or base vertex
          * outside the array, unsupported index type); this keeps the batch
          * counters honest by simply not submitting anything. */
+        ps3gl.stats.array_rejects++;
         ps3gl_log("[ps3gl] WARNING: client-array draw rejected, nothing submitted\n");
         return;
     }
@@ -425,3 +610,4 @@ void glMultiDrawElementsEXT(GLenum mode, const GLsizei *count, GLenum type,
 
 /* AC never enables these; kept for link completeness (varray.h references
  * GL_NORMAL_ARRAY on some paths). */
+

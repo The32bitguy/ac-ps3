@@ -261,28 +261,68 @@ void ps3gl_stats_reset_frame(void)
     ps3gl.stats.max_batch_verts = 0;
     ps3gl.stats.vring_bytes = 0;
     ps3gl.stats.texenv_unknown = 0;
+    ps3gl.stats.array_rejects = 0;
     memset(ps3gl.stats.texenv_keys, 0, sizeof(ps3gl.stats.texenv_keys));
 }
 
 /* A frame starts by taking the *other* vring segment: the fence written at the
  * end of the frame that used it two frames ago has long fired, and the one from
  * last frame does not need to be waited on at all. */
+static int report_wanted(uint32_t frame);
+
 void ps3gl_begin_frame(void)
 {
     if (!ps3gl_ptr) return;
 
-    s_frame_index++;
-    ps3gl.stats.frame = s_frame_index;
-
     ps3gl_flush_imm();
     ps3gl_wait_idle(ps3gl.ctx);
     ps3gl_flush_deferred_texture_frees();
-    ps3gl_stats_reset_frame();
 
-    /* Say what the previous frame put in the command buffer before resetting the
-     * per-frame counters: capacity, high-water mark, drains, wraps, and how far
-     * the RSX got through the front-end labels (R12 forensics). */
+    /* Say what the frame that just finished put in the command buffer, in the
+     * vertex ring and on the way to the RSX, *before* its counters are reset.
+     * The order matters: ps3gl_fifo_report() now names a frame and prints that
+     * frame's own draw/vertex/ring numbers, which are gone after
+     * ps3gl_stats_reset_frame() and ps3gl.vring.head = 0. */
     ps3gl_fifo_report();
+    ps3gl_stats_reset_frame();
+    ps3gl.vring.peak_head = 0;
+
+    s_frame_index++;
+    ps3gl.stats.frame = s_frame_index;
+
+    /* Arm the per-frame draw trace for the frames the report will print (see
+     * report_wanted); ps3gl_submit() reads this flag and records the model-view
+     * it sees on the frame's first batch, which is the world pass's camera. */
+    ps3gl.trace_frame = report_wanted(s_frame_index);
+    ps3gl.trace.have = 0;
+    ps3gl.trace.batches3d = 0;
+    ps3gl.trace.batches_tex = 0;
+    ps3gl.trace.active_tmu = 0;
+    ps3gl.trace.verts = 0;
+    ps3gl.trace.wverts = 0;
+    ps3gl.trace.have_w = 0;
+    ps3gl.trace.wmvp_gen = 0;
+    ps3gl.trace.nonfinite = 0;
+    ps3gl.trace.px_ok = 0;
+    ps3gl.trace.mvdepth = ps3gl.mv.depth;
+    ps3gl.trace.mv_t[0] = ps3gl.trace.mv_t[1] = ps3gl.trace.mv_t[2] = 0.0f;
+    /* W8-L: without this reset the "mvp" line printed frame 1's snapshot for
+     * every later frame, which reads exactly like a frozen MVP (and is not). */
+    ps3gl.trace.mvp_gen = 0;
+    ps3gl.trace.mvp[0] = ps3gl.trace.mvp[1] = 0.0f;
+    ps3gl.trace.mvp[2] = ps3gl.trace.mvp[3] = 0.0f;
+
+    /* A frame must never be transformed by a matrix left over from an earlier
+     * one.  AC rebuilds the projection and model-view through many passes per
+     * frame and ps3gl_apply_matrices() only recomputes the MVP when one of the
+     * stacks is dirty, so an entry point that writes a stack without touching
+     * the flag leaves the RSX vertex program with a stale MVP -- which reads on
+     * screen exactly like the failure this wave chased: every batch submitted,
+     * nothing landing (or the world squeezed into a corner).  Marking both
+     * stacks dirty here guarantees at least one honest rebuild per frame from
+     * whatever the client then loads. */
+    ps3gl.mv.dirty = 1;
+    ps3gl.proj.dirty = 1;
 
     ps3gl.vring.cur_seg ^= 1;
     ps3gl.vring.head = 0;
@@ -315,6 +355,34 @@ void ps3gl_end_frame(void)
 
     if (ps3gl.vring.head > ps3gl.vring.peak_head)
         ps3gl.vring.peak_head = ps3gl.vring.head;
+
+    /* What did this frame leave in the colour buffer?  Three one-pixel
+     * readbacks (centre, near the top, near the bottom) on the frames the
+     * report prints; glReadPixels() drains the FIFO first, so the answer is the
+     * frame as the RSX drew it, not a guess from the draw counts.  A frame that
+     * submits the world and reads back the clear colour is a state problem; one
+     * that reads back world pixels and still looks wrong is a capture problem.
+     * The vertex ring is fenced after this, so nothing is overwritten early. */
+    if (ps3gl.trace_frame && ps3gl.screen_w && ps3gl.screen_h) {
+        /* GL rows run bottom-up: 1/2, 7/8 and 1/8 of the height are the middle,
+         * the top band (where the sky is) and the bottom band (where the floor
+         * is). */
+        static const int probe_y[3] = { 1, 7, 1 };   /* of 2, 8, 8 */
+        static const int probe_d[3] = { 2, 8, 8 };
+        uint32_t i;
+
+        for (i = 0; i < 3; i++) {
+            GLubyte px[3] = { 0, 0, 0 };
+
+            glReadPixels((GLint)(ps3gl.screen_w / 2u),
+                         (GLint)((uint32_t)ps3gl.screen_h * (uint32_t)probe_y[i]
+                                 / (uint32_t)probe_d[i]),
+                         1, 1, GL_RGB, GL_UNSIGNED_BYTE, px);
+            ps3gl.trace.px_end[i] = ((uint32_t)px[0] << 16)
+                                  | ((uint32_t)px[1] << 8) | (uint32_t)px[2];
+        }
+        ps3gl.trace.px_ok = 1;
+    }
 
     /* Room for the fence label below: five words (one JUMP + a label write),
      * the same guarantee every other group gets. */
@@ -587,7 +655,10 @@ void ps3gl_fifo_wrap(void)
     if (!fifo_wait_get(s_ring_base, "wrap")) {
         /* The RSX never took the JUMP: leave `current` alone (it still has the
          * JUMP word in front of it) and let the caller continue; the next guard
-         * will try again. */
+         * will try again.  Counted, because a wrap that does not complete leaves
+         * `current` near `end` and every later group is then refused by librsx
+         * (the R12 desync) -- W8-L needs that number next to the draw counts. */
+        ps3gl.fifo.wrap_fail++;
         return;
     }
 
@@ -714,38 +785,185 @@ void ps3gl_fifo_guard(const char *emitter)
 #endif
 }
 
+/* Does the per-frame report print this frame?  The first two dozen frames are
+ * the ones a map load goes through, and a vanish happens in them; after that a
+ * sample every 60 frames is enough to show the steady state is still drawing.
+ * ps3gl_submit() uses the same predicate to decide whether to collect the
+ * vertex bbox, so the scan costs nothing on the frames nobody reads. */
+static int report_wanted(uint32_t frame)
+{
+    return frame <= 24u || (frame % 60u) == 0u;
+}
+
 void ps3gl_fifo_report(void)
 {
+    static uint32_t last_batches;
+    uint32_t frame, batches;
+    int say;
+
     if (!ps3gl_ptr || !ps3gl.ctx) return;
 
-#if PS3GL_FIFO_DUMP
-    {
+    frame = ps3gl.stats.frame;
+    batches = ps3gl.fifo.batches;
+
+    /* A world pass that stops being emitted is silent: the log keeps saying
+     * "60 fps" while the frame is the clear colour.  So a frame whose batch
+     * volume falls by more than a quarter is printed too. */
+    say = report_wanted(frame)
+       || (frame > 4u && (uint64_t)batches * 4u < (uint64_t)last_batches * 3u);
+
+    if (say) {
         gcmControlRegister *ctrl = gcmGetControlRegister();
-        ps3gl_log("[ps3gl] FIFO frame %u: used %u/%u words peak, est %u/batch, "
-                  "%u flushes, %u drains, %u wraps, %u bad, label %u; "
-                  "put=%u get=%u ref=0x%08x\n",
-                  (unsigned)ps3gl.stats.frame,
-                  (unsigned)ps3gl.fifo.peak_used, (unsigned)ps3gl.fifo.capacity,
-                  (unsigned)ps3gl.fifo.est_batch, (unsigned)ps3gl.fifo.flushes,
-                  (unsigned)ps3gl.fifo.drains, (unsigned)ps3gl.fifo.wraps,
-                  (unsigned)ps3gl.fifo.bad,
-                  (unsigned)*(volatile uint32_t *)gcmGetLabelAddress(PS3GL_LABEL_CMD_SERIAL),
-                  ctrl ? (unsigned)ctrl->put : 0u,
-                  ctrl ? (unsigned)ctrl->get : 0u,
-                  ctrl ? (unsigned)ctrl->ref : 0u);
-    }
+
+        ps3gl_log("[ps3gl] frame %u: draws %u (array %u imm %u list %u rej %u) "
+                  "verts %u max %u | batches %u serial %u | "
+                  "ring head %u/%u peak %u carves %u drops %u ovf %u bad %u | "
+                  "fifo used %u/%u peak %u flush %u drain %u wrap %u fail %u est %u",
+                  (unsigned)frame,
+                  (unsigned)(ps3gl.stats.array_draws + ps3gl.stats.flushes
+                             + ps3gl.stats.list_draws),
+                  (unsigned)ps3gl.stats.array_draws, (unsigned)ps3gl.stats.flushes,
+                  (unsigned)ps3gl.stats.list_draws,
+                  (unsigned)ps3gl.stats.array_rejects,
+                  (unsigned)ps3gl.stats.verts,
+                  (unsigned)ps3gl.stats.max_batch_verts,
+                  (unsigned)batches, (unsigned)ps3gl.fifo.serial,
+                  (unsigned)ps3gl.vring.head, (unsigned)ps3gl.vring.seg_capacity,
+                  (unsigned)ps3gl.vring.peak_head,
+                  (unsigned)ps3gl.vring.carves, (unsigned)ps3gl.vring.drops,
+                  (unsigned)ps3gl.vring.overflow,
+                  (unsigned)ps3gl.vring.misaligned,
+                  (unsigned)ps3gl_fifo_used(),
+                  (unsigned)ps3gl.fifo.capacity,
+                  (unsigned)ps3gl.fifo.peak_used,
+                  (unsigned)ps3gl.fifo.flushes, (unsigned)ps3gl.fifo.drains,
+                  (unsigned)ps3gl.fifo.wraps, (unsigned)ps3gl.fifo.wrap_fail,
+                  (unsigned)ps3gl.fifo.est_batch);
+#if PS3GL_FIFO_DUMP
+        if (ctrl)
+            ps3gl_log(" put %u get %u ref 0x%08x label %u",
+                      (unsigned)ctrl->put, (unsigned)ctrl->get,
+                      (unsigned)ctrl->ref,
+                      (unsigned)*(volatile uint32_t *)
+                          gcmGetLabelAddress(PS3GL_LABEL_CMD_SERIAL));
 #else
-    ps3gl_log("[ps3gl] FIFO frame %u: used %u/%u words peak, est %u/batch, "
-              "%u drains\n",
-              (unsigned)ps3gl.stats.frame, (unsigned)ps3gl.fifo.peak_used,
-              (unsigned)ps3gl.fifo.capacity, (unsigned)ps3gl.fifo.est_batch,
-              (unsigned)ps3gl.fifo.drains);
+        (void)ctrl;
 #endif
+        ps3gl_log("\n");
+
+#ifdef PS3
+        /* TEMPORARY (W8-L diagnosis): the engine's own cull inputs.  AC removes
+         * the whole world when `odist` (= fog * 1.5) is small or when the ray
+         * table says a wall is 2 cells away in every direction
+         * (src/worldocull.cpp).  Remove this block once the cause is fixed. */
+        {
+            extern int   fog;          /* rendergl.cpp: VARF(fog, ...) */
+            extern float odist;        /* worldocull.cpp */
+            extern float rdist[];      /* worldocull.cpp: [512] */
+            extern unsigned char ocull;
+            extern int   stats[];      /* worldrender.cpp: cubes drawn per mip */
+            extern void *world;        /* world.cpp: sqr *world, the map data */
+            extern void *wmip[];       /* world.cpp: sqr *wmip[], mips of it */
+            extern int   lod;          /* worldrender.cpp: dynamic LOD */
+            float lo = 1e30f, hi = -1e30f;
+            int wall2 = 0, i;
+
+            for (i = 0; i < 512; i++) {
+                if (rdist[i] < lo) lo = rdist[i];
+                if (rdist[i] > hi) hi = rdist[i];
+                if (rdist[i] <= 2.0f) wall2++;
+            }
+            ps3gl_log("[ps3gl] frame %u: 3D batches %u (textured %u, active_tmu %d) | "
+                      "ac fog %d odist %.1f ocull %d lod %d "
+                      "rdist[%.1f .. %.1f] near2 %d/512 | world cubes %d %d %d %d | "
+                      "world 0x%x wmip0 0x%x ring 0x%x..0x%x\n",
+                      (unsigned)frame, (unsigned)ps3gl.trace.batches3d,
+                      (unsigned)ps3gl.trace.batches_tex, ps3gl.trace.active_tmu,
+                      fog, (double)odist, (int)ocull, lod, (double)lo, (double)hi, wall2,
+                      stats[0], stats[1], stats[2], stats[3],
+                      (unsigned)(uintptr_t)world, (unsigned)(uintptr_t)wmip[0],
+                      (unsigned)(uintptr_t)ps3gl.vring.base,
+                      (unsigned)((uintptr_t)ps3gl.vring.base + PS3GL_VRING_SIZE));
+        }
+#endif
+
+        /* What the frame actually asked the RSX to fetch, and from where.  A
+         * bbox that no longer spans the map is a client that stopped submitting
+         * the world; a bbox that does span it, with nothing on screen, is a
+         * state/program problem instead.  `nonfinite` catches a camera or a
+         * model that went NaN. */
+        if (ps3gl.trace.have && ps3gl.trace.verts) {
+            ps3gl_log("[ps3gl] frame %u: bbox (%.1f %.1f %.1f)..(%.1f %.1f %.1f) "
+                      "verts %u nonfinite %u | mv depth %d translate %.1f %.1f %.1f "
+                      "eye %.1f %.1f %.1f pitch %.1f yaw %.1f fovy %.1f | "
+                      "tmu0 %s tex %d prog %d depth %s mask %d func 0x%x blend %d "
+                      "cull %d projzz %.3f clear 0x%08x\n"
+                      "[ps3gl] frame %u: world bbox (%.0f %.0f %.0f)..(%.0f %.0f %.0f) "
+                      "verts %u of %u\n",
+                      (unsigned)frame,
+                      (double)ps3gl.trace.min[0], (double)ps3gl.trace.min[1],
+                      (double)ps3gl.trace.min[2],
+                      (double)ps3gl.trace.max[0], (double)ps3gl.trace.max[1],
+                      (double)ps3gl.trace.max[2],
+                      (unsigned)ps3gl.trace.verts,
+                      (unsigned)ps3gl.trace.nonfinite,
+                      ps3gl.trace.mvdepth,
+                      (double)ps3gl.trace.mv_t[0], (double)ps3gl.trace.mv_t[1],
+                      (double)ps3gl.trace.mv_t[2],
+                      (double)ps3gl.trace.eye[0], (double)ps3gl.trace.eye[1],
+                      (double)ps3gl.trace.eye[2],
+                      (double)ps3gl.trace.pitch, (double)ps3gl.trace.yaw,
+                      (double)ps3gl.trace.fovy,
+                      ps3gl.trace.tmu0_enabled ? "on" : "off",
+                      ps3gl.trace.tmu0_tex, ps3gl.trace.prog,
+                      ps3gl.trace.depth_test ? "on" : "off",
+                      ps3gl.trace.depth_mask, (unsigned)ps3gl.trace.depth_func,
+                      ps3gl.trace.blend, ps3gl.trace.cull,
+                      (double)ps3gl.trace.proj_zz,
+                      (unsigned)ps3gl.trace.clear_color,
+                      (unsigned)frame,
+                      (double)ps3gl.trace.wmin[0], (double)ps3gl.trace.wmin[1],
+                      (double)ps3gl.trace.wmin[2],
+                      (double)ps3gl.trace.wmax[0], (double)ps3gl.trace.wmax[1],
+                      (double)ps3gl.trace.wmax[2],
+                      (unsigned)ps3gl.trace.wverts,
+                      (unsigned)ps3gl.trace.verts);
+            ps3gl_log("[ps3gl] frame %u: world mvp %.5f %.5f %.5f %.5f gen %u "
+                      "proj %.5f %.5f %.5f %.5f %.5f %.5f\n",
+                      (unsigned)frame,
+                      (double)ps3gl.trace.wmvp[0], (double)ps3gl.trace.wmvp[1],
+                      (double)ps3gl.trace.wmvp[2], (double)ps3gl.trace.wmvp[3],
+                      (unsigned)ps3gl.trace.wmvp_gen,
+                      (double)ps3gl.trace.pj[0], (double)ps3gl.trace.pj[1],
+                      (double)ps3gl.trace.pj[2], (double)ps3gl.trace.pj[3],
+                      (double)ps3gl.trace.pj[4], (double)ps3gl.trace.pj[5]);
+            ps3gl_log("[ps3gl] frame %u: mvp %.5f %.5f %.5f %.5f gen %u | "
+                      "stacks mv %d proj %d tex %d dirty %d/%d/%d\n",
+                      (unsigned)frame,
+                      (double)ps3gl.trace.mvp[0], (double)ps3gl.trace.mvp[1],
+                      (double)ps3gl.trace.mvp[2], (double)ps3gl.trace.mvp[3],
+                      (unsigned)ps3gl.trace.mvp_gen,
+                      ps3gl.mv.depth, ps3gl.proj.depth, ps3gl.tex[0].depth,
+                      (int)ps3gl.mv.dirty, (int)ps3gl.proj.dirty,
+                      (int)ps3gl.tex[0].dirty);
+            if (ps3gl.trace.px_ok)
+                ps3gl_log("[ps3gl] frame %u: pixels mid %06x top %06x bottom %06x "
+                          "(AC readback, GL bottom-up)\n",
+                          (unsigned)frame,
+                          (unsigned)ps3gl.trace.px_end[0],
+                          (unsigned)ps3gl.trace.px_end[1],
+                          (unsigned)ps3gl.trace.px_end[2]);
+        }
+    }
+    last_batches = batches;
 
     ps3gl.fifo.peak_used = ps3gl_fifo_used();
     ps3gl.fifo.flushes = 0;
     ps3gl.fifo.drains = 0;
     ps3gl.fifo.wraps = 0;
+    ps3gl.fifo.wrap_fail = 0;
+    ps3gl.fifo.batches = 0;
+    ps3gl.stats.array_rejects = 0;
     /* Keep a few lines of per-batch trace for the first frames: a freeze shows
      * nothing after the fact, so the last emitter has to be printed before it
      * happens.  Anomalies and wraps are always printed. */
