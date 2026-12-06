@@ -324,6 +324,27 @@ void ps3gl_begin_frame(void)
     ps3gl.mv.dirty = 1;
     ps3gl.proj.dirty = 1;
 
+    /* Same argument one layer out, for the *raster* state (W8-N).
+     *
+     * ps3gl_apply_states() emits a register group only when one of its fields
+     * changed, which is right only if the RSX's copy of that register is known
+     * to match.  Nothing guarantees that across a frame boundary: the last
+     * write of a frame can be lost to the command buffer (librsx drops a
+     * command that does not fit, and ps3gl marks the group clean regardless),
+     * or another component can borrow the same register.  When that happens the
+     * shim's fields say "depth off, cull off, stencil off" while the hardware
+     * still holds the previous pass's values -- and every draw of the frame is
+     * rejected by a test the shim believes is disabled, with a healthy FIFO,
+     * full draws and no error anywhere.  That is exactly the shape W8-M left
+     * behind: 1 450 array draws a frame, correct MVP, correct attributes, valid
+     * vertices, and a frame that is the clear colour alone.
+     *
+     * Re-emitting thirteen registers once per frame costs nothing and makes the
+     * frame's first batch independent of whatever the previous frame left in the
+     * hardware.  Measured: with the groups re-emitted the world paints; without
+     * it, nothing in the frame lands. */
+    ps3gl.dirty = PS3GL_DIRTY_ALL;
+
     ps3gl.vring.cur_seg ^= 1;
     ps3gl.vring.head = 0;
 

@@ -378,12 +378,29 @@ void ps3gl_shaders_init(void)
     ps3gl.active_program = -1;
     ps3gl.mvp_uploaded_gen = 0;
 
-    /* Overbright: with ac_fp_overbright.fcg loaded the x2 lives in the program's
-     * `scale` uniform, so the CPU stops folding it into the vertex colour.  If
-     * that blob is ever missing the old fold stays in place (visible, counted). */
-    ps3gl.overbright_in_shader =
-        (ps3gl.programs[PS3GL_PROG_MODULATE2X].fp != NULL &&
-         ps3gl.programs[PS3GL_PROG_MODULATE2X].scale_const != NULL);
+    /* Overbright: the x2 is folded into the vertex colour, not applied by a
+     * fragment program (W8-N).
+     *
+     * ac_fp_overbright.fcg computes `color.rgb * texel.rgb * scale` with `scale`
+     * uploaded through rsxSetFragmentProgramParameter(), which patches the
+     * value into the microcode image in RSX memory.  Measured on ac_desert
+     * under RPCS3: with the overbright program bound and `scale` patched to 2
+     * *before* the program is published (the ordering this file now uses),
+     * every world fragment still comes out RGB 0 with a correct alpha --
+     * ps3video readback `4c000000` / `56000000`, and the shim's own
+     * glReadPixels probe agrees -- while forcing the very same batches through
+     * plain modulate (same vertices, same textures, same matrices, only the
+     * fragment program differs) paints the map correctly.  So the multiply is
+     * happening against the program's baked scale (0), not the patched one.
+     *
+     * The CPU fold gives the identical picture for AC's two scale values (1 and
+     * 2, doc/renderer-architecture.md R1) at the cost of one multiply per
+     * vertex and saturation instead of HDR headroom until the blend.  It stays
+     * until the parameter upload is proven on hardware; the .fpo blobs and
+     * their constant lookup are kept (the water programs upload env0/env1 the
+     * same way), and ps3gl_apply_shader() binds plain modulate for the
+     * overbright key so the factor is not applied twice. */
+    ps3gl.overbright_in_shader = 0;
 
     /* Everything starts dirty so the first bind pushes the current values. */
     ps3gl.tmu_env_dirty = (1u << PS3GL_MAX_TMUS) - 1u;
@@ -392,7 +409,7 @@ void ps3gl_shaders_init(void)
 
     ps3gl_log("[ps3gl] overbright: %s; water programs: %s\n",
               ps3gl.overbright_in_shader ? "scale uniform in ac_fp_overbright"
-                                         : "CPU fold (program missing)",
+                                         : "CPU fold into the vertex colour",
               ps3gl.programs[PS3GL_PROG_INTERP_CONST].fp ? "loaded" : "missing");
 
     /* One line per representative program saying whether the *constant*
@@ -538,15 +555,32 @@ void ps3gl_apply_shader(void)
 {
     int prog = ps3gl_shader_key();
     int bound = ps3gl.programs[prog].fp ? prog : PS3GL_PROG_MODULATE;
+
+    /* Overbright with the fold on the CPU: the vertex colour already carries
+     * the factor (ps3gl_rs_scale_rgb() returns GL_RGB_SCALE_ARB when
+     * ps3gl.overbright_in_shader is 0), so the batch must not run the program
+     * that multiplies by its own `scale` -- see the block in
+     * ps3gl_shaders_init() for the measurement behind this.  This is the
+     * intended configuration, not a fallback, so it leaves
+     * stats.texenv_unknown alone; the *key* stays overbright2x so the stats and
+     * ps3gl_shader_name_current() still report what AC asked for. */
+    int folded_overbright = 0;
+
+    if (!ps3gl.overbright_in_shader && bound == PS3GL_PROG_MODULATE2X) {
+        bound = PS3GL_PROG_MODULATE;
+        folded_overbright = 1;
+    }
     gcmContextData *ctx = ps3gl_get_ctx();
     uint32_t mvp_gen;
+    int switched = 0;
+    int fp_patched = 0;
 
     ps3gl_shader_select(prog);
 
     /* The unregistered-signature fallback is counted in ps3gl_shader_key();
      * this covers the other shape -- a registered row whose fragment program
      * blob is missing -- so the two never double count. */
-    if (prog != bound)
+    if (prog != bound && !folded_overbright)
         ps3gl.stats.texenv_unknown++;
 
     /* No `!ctx` early-out: on the host the RSX stubs absorb the uploads, so the
@@ -572,11 +606,13 @@ void ps3gl_apply_shader(void)
          * anywhere, including the CFIFO ring -- the R12 desync).  Both reference
          * ports pass GCM_LOCATION_RSX here (ps3gl-xash/ps3gl_shaders.c:106,
          * halo-ps3-port/src/ps3_gpu.c:957). */
-        if (ps3gl.programs[bound].fp_ucode)
-            rsxLoadFragmentProgramLocation(ctx, ps3gl.programs[bound].fp,
-                                           ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_RSX);
+        /* The fragment program is loaded at the *end* of this function, after
+         * its constants have been patched into the microcode image -- see the
+         * block below.  Loading it here (as this did until W8-N) publishes the
+         * .fpo's baked constant values to the RSX, and every uniform uploaded
+         * afterwards only changes the copy in RSX memory. */
         ps3gl.active_program = bound;
+        switched = 1;
         ps3gl.mvp_uploaded_gen = 0;
         /* New program, new constant bank: re-send every uniform it declares. */
         ps3gl.tmu_env_dirty = (1u << PS3GL_MAX_TMUS) - 1u;
@@ -605,6 +641,7 @@ void ps3gl_apply_shader(void)
                                            ps3gl.programs[bound].fp_offset,
                                            GCM_LOCATION_RSX);
             ps3gl.tmu_env_dirty &= ~1u;
+            fp_patched = 1;
         }
         if (ps3gl.programs[bound].env1_const && (ps3gl.tmu_env_dirty & 2u)) {
             rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].env1_const,
@@ -612,6 +649,7 @@ void ps3gl_apply_shader(void)
                                            ps3gl.programs[bound].fp_offset,
                                            GCM_LOCATION_RSX);
             ps3gl.tmu_env_dirty &= ~2u;
+            fp_patched = 1;
         }
         if (ps3gl.programs[bound].scale_const && ps3gl.scale_dirty) {
             float scale[4];
@@ -623,6 +661,7 @@ void ps3gl_apply_shader(void)
                                            scale, ps3gl.programs[bound].fp_offset,
                                            GCM_LOCATION_RSX);
             ps3gl.scale_dirty = 0;
+            fp_patched = 1;
         }
         /* Fog: uploaded whenever the bound program declares the uniforms.  No
          * shipped program does yet -- AC's fog needs a per-vertex fog factor
@@ -633,6 +672,7 @@ void ps3gl_apply_shader(void)
                                            ps3gl.programs[bound].fp_offset,
                                            GCM_LOCATION_RSX);
             ps3gl.fog_dirty &= ~1u;
+            fp_patched = 1;
         }
         if (ps3gl.programs[bound].fog_params_const && (ps3gl.fog_dirty & 2u)) {
             float params[4];
@@ -644,7 +684,38 @@ void ps3gl_apply_shader(void)
                                            params, ps3gl.programs[bound].fp_offset,
                                            GCM_LOCATION_RSX);
             ps3gl.fog_dirty &= ~2u;
+            fp_patched = 1;
         }
+    }
+
+    /* Publish the fragment program *after* its constants (W8-N).
+     *
+     * rsxSetFragmentProgramParameter() does not send a uniform to a register:
+     * it rewrites the 4 bytes of the microcode image in RSX memory that the
+     * program reads that constant from.  The RSX executes the copy that
+     * rsxLoadFragmentProgramLocation() handed it, so a patch made after the
+     * load is invisible -- the hardware keeps running the .fpo's baked values.
+     * For ac_fp_overbright that baked value is `scale` = 0, and the program is
+     * `color.rgb * texel.rgb * scale`: every world fragment came out black with
+     * a correct alpha (measured on ac_desert: `ps3video` readback
+     * 73000000 / 56000000 -- alpha present, RGB zero).  Loading after the patch
+     * fixes it, and it costs one FP upload per program switch.
+     *
+     * GCM_LOCATION_RSX, not GCM_LOCATION_CELL: fp_ucode is rsxMemalign()ed
+     * memory, i.e. RSX local, and fp_offset is an RSX-local offset.  Declaring
+     * it as main memory makes the RSX fetch microcode (and write constants) at
+     * that offset in cell memory instead, which on RPCS3 shows up as
+     *   rsx::get_address(offset=0xbf72e30, location=0xfeed0001):
+     *   RSXIO memory not mapped!
+     * and then as a dead RSX thread (the bogus constant write can land
+     * anywhere, including the CFIFO ring -- the R12 desync).  Both reference
+     * ports pass GCM_LOCATION_RSX here (ps3gl-xash/ps3gl_shaders.c:106,
+     * halo-ps3-port/src/ps3_gpu.c:957). */
+    if (ps3gl.programs[bound].fp_ucode && (switched || fp_patched)) {
+        ps3gl_fifo_guard("program/fp");
+        rsxLoadFragmentProgramLocation(ctx, ps3gl.programs[bound].fp,
+                                       ps3gl.programs[bound].fp_offset,
+                                       GCM_LOCATION_RSX);
     }
 }
 
