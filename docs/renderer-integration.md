@@ -2028,3 +2028,85 @@ declares them.
 | 14-C | per-element HUD verification (radar, team icons, scoreboard, console) with `VIRTW` fixed | HUD owner |
 | 14-D | `ps3shot` cannot tell a loading-screen frame from a world frame; an odd `every` is needed to see the world (13-D) | ps3shot owner |
 | 14-E | a texture uploaded *inside* a frame renders black through the probe's texture leg while load-time textures (font atlas, world) sample fine -- an upload fence question, not chased | ps3gl |
+
+## 15. Visual parity against the host control (wave 8, W8-J)
+
+Owner: W8-J. Files written: `src/texture.cpp` (one diagnostic line),
+`build-ps3-logs/w8j/**` (`compare.py`, `tables/`, `REPORT.md`), this section.
+Everything else in the render path was **read only** — the clear call site,
+`src/ps3gl/*.c`, `src/main.cpp`, `src/ps3video.c` and `src/ps3shot.c` belong to
+W8-I / the ps3gl and ps3shot owners. Full tables, the per-item analysis and the
+ranked diff list: **`build-ps3-logs/w8j/REPORT.md`**.
+
+### 15.1 The harness
+
+`build-ps3-logs/w8j/compare.py` (stdlib only, no PIL) decodes two PNGs and
+prints, per image: resolution, distinct colours, mean luminance, per-channel
+means, pure-black share; and, against a control, a **16x9 block
+mean-luminance grid diff** (mean/max, 0..255), the **grid correlation**, and a
+**24-bin hue-histogram TV distance**. `--hud` adds AC's HUD regions
+(bottom-left/centre/right, centre crosshair, top-left console, top-right
+radar/compass, centre menu panel) as bright-pixel censuses — the same regions
+`w8g/hudscan.py` used.
+
+### 15.2 The noise floor is part of the measurement
+
+`ac_desert` spawns the player from the server's `rand()` and nothing in AC
+1.3.0.2 scripts a camera (`gotoposition` needs edit mode; `editing` is a
+read-only VAR), so two runs of the same build do **not** show the same view.
+Measured, host vs host, same map, 1280x720: mean luminance 32.70 vs 53.38
+(1.63x), distinct colours 13854 vs 47953, **16x9 grid diff 21.8 mean / 91.1 max,
+correlation 0.382**, **hue TV distance 0.023**, grey share 26.7 % vs 21.8 %.
+So a grid diff below ~22 and a correlation near 0.38 mean nothing, absolute
+luminance means are not comparable across runs, and **the hue TV distance is the
+only metric stable enough to accuse the renderer**. Every number in
+`w8j/REPORT.md` is quoted against that floor.
+
+### 15.3 What it measured (commit `d272cc3`, 3 maps x 8 dumps)
+
+| | host control | PS3 | floor |
+|---|---|---|---|
+| resolution | 1280x720 | 1280x720 | — |
+| black share | 5.2 – 6.7 % | **54 – 85 %** | 2.2x |
+| hue TV distance | — | **0.671 / 0.890 / 0.956** (`ac_desert` / `ac_aqueous` / `ac_urban`) | 0.023 |
+| 16x9 grid diff | — | 30.8 / 44.7 / 32.4 | 21.8 |
+
+`VIRTW` is correct on this tree (`virt 3200x1800 screen 1280x720`, `fallbacks 0`,
+`overbright2x=549/549`), so W8-G2's 2D-projection fix holds. The blocking
+difference is **the frame itself**: every dump is 78 – 94 % pure black with the
+world confined to a ~256x256 patch in the bottom-left corner (`ac_desert`,
+`ac_urban`), or a stable mosaic of tiled strips (`ac_aqueous`), while the HUD
+menu layer is drawn at ≈4x and is byte-identical on different maps. The 02:37
+build produced complete frames (1.95 % black, `hue TV 0.458`, `grid 46.6`), so
+the change is inside the 02:55-03:36 window (`ps3gl_states.c`, `rendergl.cpp`,
+`ps3video.c`, `main.cpp`, `ps3gl_textures.c`) and it is what commit `d272cc3`
+shipped.
+
+Two suspicions worth checking first, both in ps3gl/`rendergl.cpp` and neither
+provable from outside: `drawreflection()`'s `glViewport(0, 0, size, size)`
+(`rendergl.cpp:712`) plus the fact that `wx1 >= 0` (`:1447`) is true on maps with
+no water, so the reflection pass runs on `ac_desert` too (`texenv ... ->
+interp_refl_t0` appears in its log); and that pass's
+`glClear(GL_COLOR_BUFFER_BIT)` (W8-H §2, `ps3gl_states.c:558` ignores scissor)
+wiping the whole colour buffer mid-frame.
+
+### 15.4 Fog: still a Cg problem, re-verified
+
+`[ps3gl] program 'overbright2x': ... fog=no` in every run: no shipped fragment
+program declares `fog_color`/`fog_params`, and `q3_vp.vcg` writes no `FOG`
+output, so there is no per-vertex factor to interpolate. `ps3gl_shaders.c` is
+already wired for both uniforms (`ps3gl.fog_dirty`), so the remaining work is
+regenerating the blobs with `cgc.exe` + `cgcomp` — a toolchain, not code (§14.4).
+The "clear colour + distance fade" shortcut does not exist: a fade needs a
+per-vertex factor, which would have to be CPU-side in `ps3gl_vertices.c`.
+
+### 15.5 Open items handed back (wave 8, W8-J)
+
+| # | item | owner |
+|---|---|---|
+| 15-A | frames 78 – 94 % black, world in a 256 px corner, 2D layer at 4x on the same frame (`ac_aqueous`: stable tiled mosaic) — appears between the 02:37 and 03:42 builds; blocks all parity measurement | W8-I (`ps3gl_*`, `ps3video.c`, `main.cpp`) |
+| 15-B | the reflection pass runs on maps with no water (`wx1 >= 0` at `rendergl.cpp:1447`) and its `glClear` ignores the scissor (`ps3gl_states.c:558`) | ps3gl / W8-I (or the `rendergl.cpp` owner, if the gate should be `waterlevel`-based) |
+| 15-C | 2D-layer colour: radar/compass renders as a solid yellow square (1405–1520 bright px vs the control's 314–435), menu panel saturated blue where the control is a dark panel | ps3gl texture format/levels (`ps3gl_textures.c`) |
+| 15-D | `dynshadow` stays 0 on PS3: `genshadow()` is `src/vertmodel.h` and needs a `GL_RED` readback (`ps3gl_glapi.c`); the `readdepth()` half was done in §12.2 | ps3gl |
+| 15-E | `ps3shot` gives no way to skip the loading frames after `mapready` (`warm` only helps *before* the map), and dumps after a rebuild silently use the previous `EBOOT.BIN` unless `rpcs3-stage-data.sh` is re-run | ps3shot owner / harness |
+| 15-F | a camera that scripts can pin (a `gotoposition` that works outside edit mode, or `editing` becoming writable) would collapse the 21.8/0.023 noise floor to ~0 and make pixel parity a gate instead of a survey | engine / testing |

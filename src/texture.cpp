@@ -1,6 +1,11 @@
 // texture.cpp: texture management
 
 #include "cube.h"
+#ifdef PS3
+// acps3_log() lives here; the PS3 build's include-shadow reachability through
+// cube.h is not something to rely on for a diagnostic line.
+#include "ps3platform.h"
+#endif
 
 #define FUNCNAME(name) name##1
 #define DEFPIXEL uint OP(r, 0);
@@ -146,6 +151,32 @@ void uploadtexture(GLenum target, GLenum internal, int tw, int th, GLenum format
 
 void createtexture(int tnum, int w, int h, void *pixels, int clamp, bool mipmap, bool canreduce, GLenum format)
 {
+#ifdef PS3
+    /* ------------------------------------------------------------------
+     * One line, once, naming the filter configuration the ENGINE asks for.
+     *
+     * Why: the PS3 sampler is not a GL driver's.  ps3gl_textures.c decides
+     * what the RSX actually samples (layout, mip chain, min/mag filter,
+     * anisotropy) and there is no `glGetTexParameter` round trip in the engine
+     * that would show the answer, so a sampling difference between the host
+     * control and a console frame -- aliasing, missing mips, shimmering
+     * minified surfaces -- used to be invisible in the log.  With this line a
+     * frame's sampling can be attributed: `mip` is what AC asked for, `hasAF`
+     * is whether the driver advertised anisotropy, `aniso` what AC requested.
+     *
+     * Printed before the first upload only (the first call is a world texture
+     * on every map), so it cannot flood TTY over a session.
+     * ---------------------------------------------------------------- */
+    static bool filters_logged = false;
+    if(!filters_logged)
+    {
+        filters_logged = true;
+        acps3_log("[ps3] texture filters: bilinear %d trilinear %d mip %d "
+                  "aniso %d (hasAF %d, hwmax %d), first texture %dx%d fmt 0x%x\n",
+                  int(bilinear), int(trilinear), int(mipmap),
+                  int(aniso), int(hasAF), int(hwmaxaniso), w, h, unsigned(format));
+    }
+#endif
     glBindTexture(GL_TEXTURE_2D, tnum);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clamp&1 ? GL_CLAMP_TO_EDGE : GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clamp&2 ? GL_CLAMP_TO_EDGE : GL_REPEAT);
