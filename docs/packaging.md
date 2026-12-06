@@ -1064,8 +1064,8 @@ ioquake3's over `0x00..0xC0` except item count (5 vs 4: we also ship
 
 ```text
 ac-ps3-1.0.0-engine-only.zip   6 408 488 bytes, 11 entries (EBOOT.BIN = fself build, TOC-fixed client)
-sha256  8f4ef6f4b1adf20ee0b1bac80447ec07a97cccef02606fc1a714af5ff9d809a3
-ACPS30001.pkg 1 745 424 B  sha256 78292a0b7543d45991862c95a8cb0916f27dc886f8a23f1d5519702c5bbb3637
+sha256  9fcc9db02bea5da85996c74efa8d465c19f344286f73bf6d76ebc65547342a47
+ACPS30001.pkg 1 745 424 B  sha256 d0a4cc0279bb96e31a71023acd2f9ca3b87c6e144526a02c60678fdde3892
 ACPS30002.pkg   538 208 B  sha256 d5d3867eec9774a6e429597c4828e38376ad6e85533620e6db797f3c5af5d2de
 ```
 
