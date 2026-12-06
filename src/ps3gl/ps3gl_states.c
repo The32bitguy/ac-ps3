@@ -9,6 +9,128 @@
 
 #include "ps3gl.h"
 
+#include <stdio.h>    /* snprintf, for the viewport-lineage line below */
+
+/* ---------------------------------------------------------------- */
+/* Viewport / scissor lineage (W8-K)                                 */
+/* ---------------------------------------------------------------- */
+/* Per-frame record of what this file actually handed the RSX for the viewport,
+ * the scissor rectangle and the clear.  A frame that comes out with the world in
+ * a corner is a question about *which* pass owned the viewport, and a still PNG
+ * cannot answer it: this can.  Recording is always on (three or four stores per
+ * frame); a line is only printed for a frame that emitted a viewport which is
+ * NOT the whole surface, or a scissored clear, plus the first four frames of a
+ * run -- so a healthy run stays silent and a broken one says exactly which pass
+ * did it, once per run per shape.
+ *
+ *   [ps3glw8k] frame 240: vp 1280x720+0+0 scissor off, clears 2 (1 scissored),
+ *              small viewports 1/4  V1280x720+0+0 S256x256+0+0on C256x256 V...
+ *
+ * A healthy frame ends with V1280x720+0+0 (the main pass) after the reflection
+ * pass's S256x256 C256x256 V256x256 V.../V1280x720 pair.
+ */
+#define W8K_EV_MAX 24
+typedef struct {
+    char kind;              /* 'V' viewport, 'S' scissor, 'C' clear */
+    short a, b, c, d;       /* w,h,x,y  (clear: the rect it actually cleared) */
+    short e;                /* clear only: the GCM_CLEAR_* mask */
+    char  flag;             /* scissor test on/off for 'V'/'S'/'C' */
+} w8k_ev_t;
+
+static w8k_ev_t  w8k_ev[W8K_EV_MAX];
+static int       w8k_n;
+static uint32_t  w8k_last_frame;
+static unsigned  w8k_printed;
+static unsigned  w8k_clears, w8k_clear_scissored, w8k_small_vp, w8k_vp_total;
+static uint32_t  w8k_last_sig;       /* shape of the last frame printed */
+
+static void w8k_rec(char kind, int a, int b, int c, int d, int flag)
+{
+    if (w8k_n >= W8K_EV_MAX) return;
+    w8k_ev[w8k_n].kind = kind;
+    w8k_ev[w8k_n].a = (short)a;
+    w8k_ev[w8k_n].b = (short)b;
+    w8k_ev[w8k_n].c = (short)c;
+    w8k_ev[w8k_n].d = (short)d;
+    w8k_ev[w8k_n].e = 0;
+    w8k_ev[w8k_n].flag = (char)flag;
+    w8k_n++;
+}
+
+/* Called from the recorders: a frame boundary is where ps3gl_begin_frame()
+ * moved ps3gl.stats.frame, so the ring above is the complete previous frame. */
+/* A water map emits the same sub-viewport every frame; printing it 60 times a
+ * second buries the log.  Hash the frame's shape and print each distinct shape
+ * once (plus the first four frames unconditionally). */
+static uint32_t w8k_signature(void)
+{
+    uint32_t h = 2166136261u;
+    int i;
+    for (i = 0; i < w8k_n; i++) {
+        h = (h ^ (uint32_t)(unsigned char)w8k_ev[i].kind) * 16777619u;
+        h = (h ^ (uint32_t)(unsigned short)w8k_ev[i].a) * 16777619u;
+        h = (h ^ (uint32_t)(unsigned short)w8k_ev[i].b) * 16777619u;
+        h = (h ^ (uint32_t)(unsigned short)w8k_ev[i].c) * 16777619u;
+        h = (h ^ (uint32_t)(unsigned short)w8k_ev[i].d) * 16777619u;
+        h = (h ^ (uint32_t)(unsigned short)w8k_ev[i].e) * 16777619u;
+        h = (h ^ (uint32_t)(unsigned char)w8k_ev[i].flag) * 16777619u;
+    }
+    return h ^ (uint32_t)w8k_n;
+}
+
+static void w8k_frame_check(void)
+{
+    int i, lv = -1, ls = -1;
+    char line[320];
+    size_t used = 0;
+    uint32_t sig = w8k_signature();
+
+    if (ps3gl.stats.frame == w8k_last_frame) return;
+    if (w8k_last_frame && (w8k_last_frame <= 4 || w8k_small_vp || w8k_clear_scissored)) {
+        if (w8k_printed < 80 && (w8k_last_frame <= 4 || sig != w8k_last_sig)) {
+            if (w8k_last_frame > 4) w8k_last_sig = sig;
+            w8k_printed++;
+            for (i = 0; i < w8k_n; i++) {
+                if (w8k_ev[i].kind == 'V') lv = i;
+                if (w8k_ev[i].kind == 'S') ls = i;
+            }
+            used = (size_t)snprintf(line, sizeof(line),
+                        "[ps3glw8k] frame %u: ended %s/%s, "
+                        "clears %u (%u scissored), zdepth %.2f, small vp %u/%u  ",
+                        (unsigned)w8k_last_frame,
+                        lv < 0 ? "vp(none)" : "vp",
+                        ls < 0 ? "scissor(none)" : "scissor",
+                        w8k_clears, w8k_clear_scissored,
+                        (double)ps3gl.rs.clear_depth,
+                        w8k_small_vp, w8k_vp_total);
+            if (lv >= 0) used += (size_t)snprintf(line + used, sizeof(line) - used,
+                        "endV%dX%d+%d+%d ", w8k_ev[lv].a, w8k_ev[lv].b,
+                        w8k_ev[lv].c, w8k_ev[lv].d);
+            if (ls >= 0) used += (size_t)snprintf(line + used, sizeof(line) - used,
+                        "endS%dX%d+%d+%d%s ",
+                        w8k_ev[ls].a, w8k_ev[ls].b, w8k_ev[ls].c, w8k_ev[ls].d,
+                        w8k_ev[ls].flag ? "on" : "off");
+            for (i = 0; i < w8k_n && used + 32 < sizeof(line); i++) {
+                int n = w8k_ev[i].kind == 'C'
+                    ? snprintf(line + used, sizeof(line) - used, "C%dX%d+%d+%d[%x] ",
+                               w8k_ev[i].a, w8k_ev[i].b, w8k_ev[i].c, w8k_ev[i].d,
+                               (unsigned)(unsigned short)w8k_ev[i].e)
+                    : snprintf(line + used, sizeof(line) - used, "%c%dX%d+%d+%d%s ",
+                               w8k_ev[i].kind, w8k_ev[i].a, w8k_ev[i].b,
+                               w8k_ev[i].c, w8k_ev[i].d,
+                               w8k_ev[i].kind == 'V' ? "" :
+                               (w8k_ev[i].flag ? "on" : ""));
+                if (n < 0 || (size_t)n >= sizeof(line) - used) break;
+                used += (size_t)n;
+            }
+            ps3gl_log("%s\n", line);
+        }
+    }
+    w8k_last_frame = ps3gl.stats.frame;
+    w8k_n = 0;
+    w8k_clears = w8k_clear_scissored = w8k_small_vp = w8k_vp_total = 0;
+}
+
 /* ---------------------------------------------------------------- */
 /* GL -> GCM enum mapping                                           */
 /* ---------------------------------------------------------------- */
@@ -153,14 +275,18 @@ void ps3gl_apply_states(void)
     }
     if (d & PS3GL_DIRTY_SCISSOR) {
         /* GL scissors are bottom-left origin; GCM is top-left. */
+        w8k_frame_check();
         if (ps3gl.rs.scissor_enable) {
             int16_t y = (int16_t)((int)ps3gl.screen_h - (int)ps3gl.rs.scissor_y
                                   - (int)ps3gl.rs.scissor_h);
             rsxSetScissor(ctx, ps3gl.rs.scissor_x, y,
                           ps3gl.rs.scissor_w, ps3gl.rs.scissor_h);
+            w8k_rec('S', ps3gl.rs.scissor_w, ps3gl.rs.scissor_h,
+                    ps3gl.rs.scissor_x, y, 1);
         } else {
             rsxSetScissor(ctx, 0, 0,
                           (uint16_t)ps3gl.screen_w, (uint16_t)ps3gl.screen_h);
+            w8k_rec('S', (int)ps3gl.screen_w, (int)ps3gl.screen_h, 0, 0, 0);
         }
     }
     if (d & PS3GL_DIRTY_VIEWPORT) {
@@ -210,6 +336,11 @@ void ps3gl_apply_states(void)
         rsxSetViewport(ctx, (uint16_t)cx, (uint16_t)cy,
                        (uint16_t)cw, (uint16_t)ch, zn, zf, scale, offset);
         rsxSetViewportClip(ctx, 0, ps3gl.screen_w, ps3gl.screen_h);
+
+        w8k_frame_check();
+        w8k_vp_total++;
+        if (cw != (int)ps3gl.screen_w || ch != (int)ps3gl.screen_h) w8k_small_vp++;
+        w8k_rec('V', cw, ch, cx, cy, 0);
     }
     if (d & PS3GL_DIRTY_COLORMASK) {
         /* One bitmask, not four booleans: GCM_COLOR_MASK_{B,G,R,A} are byte
@@ -546,15 +677,25 @@ static uint32_t ps3gl_pack_clear_color(GLclampf r, GLclampf g, GLclampf b, GLcla
  *
  * The value written here is exactly the one ps3gl_apply_states() would write,
  * so the shim's dirty-flag bookkeeping stays valid and no restore is needed. */
+/* The rectangle the last clear actually covered, for the lineage line below. */
+static int w8k_clear_rect[4];
+static int w8k_last_clear_scissored;
+
 static void ps3gl_set_clear_scissor(gcmContextData *ctx)
 {
     int x, y, w, h, surface_w, surface_h;
+
+    w8k_clear_rect[0] = w8k_clear_rect[1] = w8k_clear_rect[2] = w8k_clear_rect[3] = 0;
+    w8k_last_clear_scissored = 0;
 
     if (!ctx) return;
 
     surface_w = (int)ps3gl.screen_w;
     surface_h = (int)ps3gl.screen_h;
     if (surface_w <= 0 || surface_h <= 0) return;
+
+    w8k_clear_rect[0] = surface_w;
+    w8k_clear_rect[1] = surface_h;
 
     if (!ps3gl.rs.scissor_enable) {
         rsxSetScissor(ctx, 0, 0, (uint16_t)surface_w, (uint16_t)surface_h);
@@ -579,6 +720,12 @@ static void ps3gl_set_clear_scissor(gcmContextData *ctx)
     if (h < 0) h = 0;
 
     rsxSetScissor(ctx, (uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h);
+
+    w8k_clear_rect[0] = w;
+    w8k_clear_rect[1] = h;
+    w8k_clear_rect[2] = x;
+    w8k_clear_rect[3] = y;
+    w8k_last_clear_scissored = 1;
 }
 
 void glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
@@ -628,6 +775,12 @@ void glClear(GLbitfield mask)
     /* GL's clear is clipped by the scissor rectangle; the RSX clear is too,
      * but only through the scissor register (see above). */
     ps3gl_set_clear_scissor(ctx);
+    w8k_frame_check();
+    w8k_clears++;
+    if (w8k_last_clear_scissored) w8k_clear_scissored++;
+    w8k_rec('C', w8k_clear_rect[0], w8k_clear_rect[1],
+            w8k_clear_rect[2], w8k_clear_rect[3], w8k_last_clear_scissored);
+    if (w8k_n > 0) w8k_ev[w8k_n - 1].e = (short)caps;
 
     rsxSetClearColor(ctx, ps3gl.rs.clear_color);
     /* Z24S8 packed into one word: depth in the top 24 bits, stencil in the low

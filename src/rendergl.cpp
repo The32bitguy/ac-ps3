@@ -708,6 +708,23 @@ void drawreflection(float hf, int w, int h, float changelod, bool refract)
     glScissor(sx, sy, sw, sh);
     glEnable(GL_SCISSOR_TEST);
 
+#ifdef PS3
+    /* The water plane's on-screen rectangle came out empty, so the pass can
+     * only produce pixels the water surface would never sample.  It is not
+     * cheap: the whole world is submitted again into a 256x256 viewport --
+     * measured on ac_desert (a map with no water at all) as `545 draws / 7994
+     * verts` per frame with a 65x0 scissor, i.e. nothing kept, everything
+     * paid for.  Skipping it leaves the same GL state the tail of this function
+     * does, so callers cannot tell the difference. */
+    if(sw <= 0 || sh <= 0)
+    {
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, w, h);
+        reflecting = refracting = false;
+        return;
+    }
+#endif
+
     if(!refract) glCullFace(GL_BACK);
     glViewport(0, 0, size, size);
     glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
@@ -1144,7 +1161,7 @@ static void ps3perf_frame(int elapsed, float drawms)
  *
  * Off by default; it draws nothing unless the cvar is non-zero.  Measured
  * results and what they ruled in/out: docs/renderer-integration.md §14. */
-VAR(ps3glprobe, 0, 0, 15);
+VAR(ps3glprobe, 0, 0, 31);
 
 /* --- does gl_drawhud() put anything on the screen? -----------------------
  *
@@ -1205,6 +1222,131 @@ static void ps3gl_probe_hud_scan(int pass)
                   (unsigned)st->array_draws, (unsigned)st->verts,
                   player1 ? (int)player1->state : -1);
     }
+}
+
+/* --- what the frame really contains, read back in the guest (W8-K) --------
+ *
+ * The dump (ps3shot) and this probe read the same colour buffer through the
+ * same path (ps3video.c:PS3_RSX_GetColorBuffer -> glReadPixels), but at
+ * different moments: the dump after ps3video_present(), this one mid-frame.
+ * When the PNG and the frame disagree, one of those two moments is the bug, so
+ * print the frame as numbers at both places and compare:
+ *
+ *   ps3glprobe 16   one line before the HUD (end of the world pass) and one at
+ *                   the end of the frame: non-black share plus an 8x5 grid of
+ *                   block-mean luminance, rows top-down like the PNG, so
+ *                   "world in the bottom-left corner" is a number and not an
+ *                   eyeball.  Capped at 8 lines per position.
+ *
+ * GL rows run bottom-up, so grid row 0 (printed first) is the TOP of the frame. */
+static int luma3(uchar r, uchar g, uchar b) { return (r * 77 + g * 150 + b * 29) >> 8; }
+
+/* --- where the sampler actually reads (W8-K) ------------------------------
+ *
+ * A texture that samples the wrong bytes shows up as a wrong colour on screen
+ * and nothing else, so print the binding itself: which GL texture each texture
+ * unit has bound, where its texel block lives in RSX memory, and where the
+ * vertex ring sits.  An offset that falls inside the ring, or inside a display
+ * surface, is the whole story.
+ *
+ * Printed with the grid probe (ps3glprobe 16), once. */
+static void ps3gl_dump_tex_bindings(void)
+{
+    static int done = 0;
+    int i;
+    char line[256];
+    size_t used;
+
+    /* Sample the first three frames in which the array (world) path actually
+     * submitted something: a binding dump from a frame with no world draws
+     * answers nothing. */
+    if(done >= 3) return;
+    if(!ps3gl.stats.array_draws) return;
+    done++;
+
+    acps3_log("[ps3gltex] frame %u: array_draws %u verts %u, program '%s', "
+              "overbright_in_shader %d, active_tmu %d, ring 0x%x+%u (seg %u B)\n",
+              (unsigned)ps3gl.stats.frame, (unsigned)ps3gl.stats.array_draws,
+              (unsigned)ps3gl.stats.verts,
+              ps3gl.shader_name ? ps3gl.shader_name : "(none)",
+              ps3gl.overbright_in_shader, ps3gl.active_tmu,
+              (unsigned)ps3gl.vring.base_off,
+              (unsigned)(ps3gl.vring.seg_capacity * PS3GL_VRING_SEGMENTS),
+              (unsigned)ps3gl.vring.seg_capacity);
+    for(i = 0; i < PS3GL_MAX_TMUS; i++)
+    {
+        const ps3gl_tmu_t *tmu = &ps3gl.tmu[i];
+        const ps3gl_texture_t *t = tmu->bound;
+        if(!t)
+        {
+            acps3_log("[ps3gltex] tmu%d: %s, no texture bound\n", i,
+                      tmu->enabled ? "enabled" : "disabled");
+            continue;
+        }
+        used = (size_t)snprintf(line, sizeof(line),
+                                "[ps3gltex] tmu%d: %s tex %d %ux%u lv%u a%u off 0x%x "
+                                "pitch %u fmt 0x%x min %u mag %u",
+                                i, tmu->enabled ? "enabled" : "disabled",
+                                t->glname, (unsigned)t->width, (unsigned)t->height,
+                                (unsigned)t->num_levels, (unsigned)t->has_alpha,
+                                (unsigned)t->offset, (unsigned)t->gcm_tex.pitch,
+                                (unsigned)t->gcm_tex.format,
+                                (unsigned)t->min_filter, (unsigned)t->mag_filter);
+        acps3_log("%s\n", line);
+    }
+}
+
+static void ps3gl_probe_grid(const char *tag)
+{
+    static uchar *buf = NULL;
+    static int reported = 0;
+    uint32_t w = (uint32_t)ps3gl.screen_w, h = (uint32_t)ps3gl.screen_h;
+    uint32_t x, y, n, nonblack = 0;
+    int gy, gx;
+    char line[320];
+    size_t used;
+
+    if(!w || !h || reported >= 8) return;
+    ps3gl_dump_tex_bindings();
+    if(!buf)
+    {
+        buf = (uchar *)malloc((size_t)w * h * 3);
+        if(!buf) { acps3_log("[ps3glgrid] %s: no buffer\n", tag); return; }
+    }
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGB, GL_UNSIGNED_BYTE, buf);
+    reported++;
+
+    n = w * h;
+    for(uint32_t i = 0; i < n; i++)
+        if(luma3(buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2]) >= 8) nonblack++;
+
+    used = (size_t)snprintf(line, sizeof(line),
+                            "[ps3glgrid] %s frame %u: nonblack %.1f%%  grid:",
+                            tag, (unsigned)ps3gl_stats()->frame,
+                            100.0 * nonblack / (double)n);
+    /* 8x5 blocks, top row first, so the print matches the PNG's orientation. */
+    for(gy = 4; gy >= 0; gy--)
+    {
+        used += (size_t)snprintf(line + used, sizeof(line) - used, " |");
+        for(gx = 0; gx < 8; gx++)
+        {
+            uint32_t x0 = (uint32_t)gx * w / 8u, x1 = (uint32_t)(gx + 1) * w / 8u;
+            uint32_t y0 = (uint32_t)gy * h / 5u, y1 = (uint32_t)(gy + 1) * h / 5u;
+            double sum = 0;
+            uint32_t cnt = 0;
+            for(y = y0; y < y1; y++)
+                for(x = x0; x < x1; x++)
+                {
+                    uint32_t i = (y * w + x) * 3u;
+                    sum += luma3(buf[i], buf[i + 1], buf[i + 2]);
+                    cnt++;
+                }
+            used += (size_t)snprintf(line + used, sizeof(line) - used, " %3d",
+                                     cnt ? (int)(sum / cnt) : 0);
+            if(used + 32 >= sizeof(line)) break;
+        }
+    }
+    acps3_log("%s\n", line);
 }
 
 static void ps3gl_probe_overlay()
@@ -1301,18 +1443,67 @@ static void ps3gl_probe_overlay()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
     }
+    /* The world's lightmap lives on unit 1 and AC never disables it here; a
+     * probe that left it bound would measure a two-unit combine instead of the
+     * texel.  Turn it off for the probe. */
+    glActiveTexture_(GL_TEXTURE1);
+    glDisable(GL_TEXTURE_2D);
+    glActiveTexture_(GL_TEXTURE0);
     glEnable(GL_TEXTURE_2D);
     glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);    /* bar 9 above left SRC_ALPHA blending on */
     glBindTexture(GL_TEXTURE_2D, probe_tex);
     /* MODULATE with a white vertex colour: the output is the texel itself. */
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
     glColor3ub(255, 255, 255);
+    {
+        const ps3gl_texture_t *pt = ps3gl_texture_find(probe_tex);
+        if(pt && pt->data)
+            acps3_log("[ps3glprobe] probe tex %d bound on tmu%d: %ux%u lv%u off 0x%x "
+                      "shadow row: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x "
+                      "%02x%02x%02x%02x\n",
+                      (int)probe_tex, ps3gl.active_tmu,
+                      (unsigned)pt->width, (unsigned)pt->height,
+                      (unsigned)pt->num_levels, (unsigned)pt->offset,
+                      pt->data[0], pt->data[1], pt->data[2], pt->data[3],
+                      pt->data[16*4], pt->data[16*4+1], pt->data[16*4+2], pt->data[16*4+3],
+                      pt->data[32*4], pt->data[32*4+1], pt->data[32*4+2], pt->data[32*4+3],
+                      pt->data[48*4], pt->data[48*4+1], pt->data[48*4+2], pt->data[48*4+3]);
+        else
+            acps3_log("[ps3glprobe] probe tex %d: no shim texture/shadow\n", (int)probe_tex);
+    }
     glBegin(GL_QUADS);
     glTexCoord2f(0.02f, 0.5f); glVertex2f(0,   160);
     glTexCoord2f(0.98f, 0.5f); glVertex2f(640, 160);
     glTexCoord2f(0.98f, 0.5f); glVertex2f(640, 280);
     glTexCoord2f(0.02f, 0.5f); glVertex2f(0,   280);
     glEnd();
+
+    /* --- 1x1 solid-colour leg --------------------------------------------
+     * A single texel of a known, deliberately non-grey colour: whatever the
+     * sampler returns for it IS the channel mapping, with no columns, no mips
+     * and no filtering to argue about. */
+    {
+        static uchar one[4] = { 16, 32, 64, 255 };
+        static GLuint one_tex = 0;
+        if(!one_tex)
+        {
+            glGenTextures(1, &one_tex);
+            glBindTexture(GL_TEXTURE_2D, one_tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+        }
+        glBindTexture(GL_TEXTURE_2D, one_tex);
+        glColor3ub(255, 255, 255);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(0,   296);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(200, 296);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(200, 360);
+        glTexCoord2f(0.5f, 0.5f); glVertex2f(0,   360);
+        glEnd();
+        acps3_log("[ps3glprobe] 1x1 leg: texel 16/32/64/255 drawn at y 296..360\n");
+    }
 
     /* --- text leg -------------------------------------------------------- */
     glDisable(GL_TEXTURE_2D);
@@ -1453,7 +1644,22 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     }
 
     if(effective_stencilshadow && hasstencil && stencilbits >= 8) glClearStencil((hasSTS || hasST2) && !hasSTW ? 128 : 0);
-    glClear((outsidemap(camera1) ? GL_COLOR_BUFFER_BIT : 0) | GL_DEPTH_BUFFER_BIT | (effective_stencilshadow && hasstencil && stencilbits >= 8 ? GL_STENCIL_BUFFER_BIT : 0));
+    /* Inside the map upstream skips the colour clear because the sky pass fills
+     * the frame.  That assumption does not hold on ps3gl yet: the sky pass
+     * leaves most of the frame untouched, and an RSX colour surface keeps the
+     * previous frame's pixels, so every frame was composited over two frames of
+     * leftovers -- which is how a frame ends up with the world in a corner and a
+     * HUD drawn twice at two scales (W8-J §5.1, "the world confined to a ~256px
+     * patch").  Clearing colour every frame costs one scissored RE-CLEAR of
+     * 1280x720 on the RSX and makes the frame a function of this frame only:
+     * whatever the sky pass does not cover is the map's fog colour, exactly as
+     * it is when the camera is outside the map.  */
+#ifdef PS3
+    const GLbitfield clearmask = GL_COLOR_BUFFER_BIT;
+#else
+    const GLbitfield clearmask = outsidemap(camera1) ? GL_COLOR_BUFFER_BIT : 0;
+#endif
+    glClear(clearmask | GL_DEPTH_BUFFER_BIT | (effective_stencilshadow && hasstencil && stencilbits >= 8 ? GL_STENCIL_BUFFER_BIT : 0));
 
     glEnable(GL_TEXTURE_2D);
 
@@ -1541,6 +1747,7 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
 
     extern vector<vertex> verts;
 #ifdef PS3
+    if(ps3glprobe & 16) ps3gl_probe_grid("world ");
     if(ps3glprobe & 8) ps3gl_probe_hud_scan(0);
 #endif
     gl_drawhud(w, h, int(curfps + 0.5f), nquads, verts.length(), underwater, elapsed);
@@ -1557,6 +1764,7 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     /* Vertex-path probe: six known colours drawn after the scene and the HUD,
      * so their pixels in the dump answer "does the vertex colour survive the
      * shim + the readback".  See ps3gl_probe_bars(). */
+    if(ps3glprobe & 16) ps3gl_probe_grid("end   ");
     if(ps3glprobe & 2)
     {
         ps3gl_probe_overlay();
