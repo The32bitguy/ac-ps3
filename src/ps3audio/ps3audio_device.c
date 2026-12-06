@@ -50,17 +50,18 @@
 #define RING_MASK   (RING_FRAMES - 1)
 #define CHANNELS    2
 
-/* Every Nth cellAudio block the feeder prints one counter line (512 blocks =
-   2.73 s of playback at 5.33 ms per block): the TTY.log proof that the port is
-   really being clocked and that the mixer keeps it fed.  The feeder is the only
-   thread that can see both sides (blocks consumed, ring ahead), so the counter
-   lives here; the mixer side prints its own line from ps3audio.c. */
-#define FEEDER_LOG_BLOCKS 512
-
-/* one writer (ps3audio_render on the main thread) and one reader (the feeder,
+/* One writer (ps3audio_render on the main thread) and one reader (the feeder,
    or the host test): free-running frame counters, wrap-safe by unsigned
-   arithmetic. Halo's ps3_audio.c does the same. */
+   arithmetic. Halo's ps3_audio.c does the same.
+ *
+ * `ring` holds the mixer's native S16 (what alBufferData() gives us, and what
+ * the host tests tap through ps3audio_dev_ring_read()).  `ringF` is the same
+ * audio pre-converted to the float32 the cellAudio port expects: the
+ * conversion happens in ps3audio_dev_ring_end(), i.e. on the mixer thread, so
+ * the feeder only has to memcpy a finished block. Converting in the feeder was
+ * a 512-iteration scalar loop inside the 5.33 ms deadline (W8-H §15c). */
 static short ring[RING_FRAMES * CHANNELS];
+static float ringF[RING_FRAMES * CHANNELS];
 static volatile unsigned ringWrite;
 static volatile unsigned ringRead;
 
@@ -68,6 +69,12 @@ static int ringInitialised;
 
 static volatile unsigned silentBlocks;
 static volatile unsigned partialBlocks;
+
+/* Feeder-side read of the float mirror; defined with the other ring functions
+   at the bottom and used only by feederMain() (so it is cellAudio-only). */
+#ifndef PS3AUDIO_HOST_NULL
+static int ring_read_float(float *dst, int frames);
+#endif
 
 #ifndef PS3AUDIO_HOST_NULL
 /* ---- PS3: cellAudio port + feeder thread ---- */
@@ -81,24 +88,38 @@ static volatile int     feederQuit;
 static int              portRunning;
 static volatile unsigned feederBlocks;
 
+/* The cellAudio block-feeder thread.
+ *
+ * One 256-frame block per notify event, i.e. a 5.33 ms deadline, so this thread
+ * does exactly three things per block and nothing else: take the freed block
+ * index, memcpy one pre-mixed float block into it, bump a counter.  No mixing,
+ * no format conversion, no logging, no locks (ps3 skill §6 "Service the event
+ * queue with real-time discipline", §11 #6).  The int16 -> float32 conversion
+ * happens in ps3audio_dev_ring_end() on the mixer thread; the counters are
+ * printed from ps3audio.c's pump line and ps3audio_dev_close(), both of which
+ * run on normal threads.
+ *
+ * What was here before W8-I: a 512-iteration scalar int16->float loop plus
+ * printf() calls (one every 512 blocks, and two more on the first/stop path)
+ * inside the deadline.  A TTY write on that thread is a multi-millisecond
+ * syscall and is audible (W8-H row 15c, skill §6/§10). */
 static void feederMain(void *arg)
 {
     /* audioDataStart is not always 16-byte aligned, and a misaligned float
        store faults on this ABI: fill an aligned block, then copy it whole. */
     static float staging[PS3AUDIO_BLOCK_FRAMES * CHANNELS] __attribute__((aligned(16)));
-    static short pcm[PS3AUDIO_BLOCK_FRAMES * CHANNELS] __attribute__((aligned(16)));
     volatile u64 *readIndex = (volatile u64 *)(uintptr_t)portConfig.readIndex;
     float *portData = (float *)(uintptr_t)portConfig.audioDataStart;
     u64 blockCount = portConfig.numBlocks;
     sys_event_t event;
-    int frame, ch;
 
     (void)arg;
 
     if(!readIndex || !portData || !blockCount)
     {
-        printf("audio: feeder: unusable port config (readIndex=%p dataStart=%p blocks=%u)\n",
-               (void *)readIndex, (void *)portData, (unsigned int)blockCount);
+        /* Unusable port: nothing this thread can do, and nothing it can log
+           either without breaking the "no syscalls here" rule.  The port
+           bring-up lines ps3audio_dev_open() printed are the evidence. */
         sysThreadExit(1);
         return;
     }
@@ -112,58 +133,37 @@ static void feederMain(void *arg)
         if(feederQuit) break;
 
         block = (*readIndex + 1) % blockCount;
-        frames = ps3audio_dev_ring_read(pcm, PS3AUDIO_BLOCK_FRAMES);
+        /* Pre-converted float block from the ring: a memcpy, nothing else. */
+        frames = ring_read_float(staging, PS3AUDIO_BLOCK_FRAMES);
 
         if(frames < PS3AUDIO_BLOCK_FRAMES)
         {
             /* Starvation: emit silence, never stale ring content. The mixer
                parks nothing, so the next block resumes exactly where the
-               rendered audio ended. */
-            memset(pcm + frames * CHANNELS, 0,
-                   (size_t)(PS3AUDIO_BLOCK_FRAMES - frames) * CHANNELS * sizeof(short));
+               rendered audio ended. Zeroing an aligned block's tail is a
+               store, not a syscall. */
+            memset(staging + frames * CHANNELS, 0,
+                   (size_t)(PS3AUDIO_BLOCK_FRAMES - frames) * CHANNELS * sizeof(float));
             if(frames) partialBlocks++;
             else silentBlocks++;
         }
 
-        for(frame = 0; frame < PS3AUDIO_BLOCK_FRAMES; frame++)
-        {
-            for(ch = 0; ch < CHANNELS; ch++)
-                staging[frame * CHANNELS + ch] = pcm[frame * CHANNELS + ch] * (1.0f / 32768.0f);
-        }
-
         memcpy(portData + block * PS3AUDIO_BLOCK_FRAMES * CHANNELS, staging, sizeof(staging));
 
-        /* Proof the port is being clocked: the first block and then one line
-           every FEEDER_LOG_BLOCKS (2.73 s) with both starvation counters and how
-           far ahead of the feeder the mixer is running. */
+        /* The only other work in this loop: a volatile increment.  The proof
+           that the port is being clocked is printed by the mixer thread from
+           ps3audio_dev_feeder_blocks() (ps3audio.c, pump line). */
         feederBlocks++;
-        if(feederBlocks == 1)
-            printf("audio: feeder: first block written (block %u of %u, %d/%d frames from ring)\n",
-                   (unsigned int)block, (unsigned int)blockCount, frames, PS3AUDIO_BLOCK_FRAMES);
-        else if((feederBlocks % FEEDER_LOG_BLOCKS) == 0)
-        {
-            /* A ring that is always empty while every block is silent means the
-               mixer is not being pumped - the engine calls alcProcessContext()
-               once per frame, so this is the signature of a client that has not
-               reached its frame loop yet (or of a dead main thread).  Say it
-               once instead of leaving it to be inferred from the counters. */
-            static int idleWarned;
-
-            printf("audio: feeder: %u blocks consumed (%.1f s of audio), ring %d frames ahead, silent %u, short %u\n",
-                   (unsigned int)feederBlocks, feederBlocks * 0.005333f,
-                   ps3audio_dev_ring_available(), (unsigned int)silentBlocks, (unsigned int)partialBlocks);
-
-            if(!idleWarned && ps3audio_dev_ring_available() == 0 && silentBlocks == feederBlocks)
-            {
-                idleWarned = 1;
-                printf("audio: feeder: mixer idle - the ring has been empty for every block; the engine is not calling alcProcessContext() yet\n");
-            }
-        }
     }
 
-    printf("audio: feeder: stopped after %u blocks, silent %u, short %u\n",
-           (unsigned int)feederBlocks, (unsigned int)silentBlocks, (unsigned int)partialBlocks);
     sysThreadExit(0);
+}
+
+/* Blocks the cellAudio driver has asked for so far: the mixer-side log line
+ * uses it to prove the port is clocked, without a printf on this thread. */
+unsigned ps3audio_dev_feeder_blocks(void)
+{
+    return feederBlocks;
 }
 
 int ps3audio_host_null(void)
@@ -286,6 +286,11 @@ void ps3audio_dev_close(void)
     feederQuit = 1;
     sysThreadJoin(feederThread, &joinResult);
 
+    /* The feeder's stop line, printed here because the thread that owns this
+       line is a normal thread and the feeder's is not. */
+    printf("audio: feeder: stopped after %u blocks, silent %u, short %u\n",
+           (unsigned int)feederBlocks, (unsigned int)silentBlocks, (unsigned int)partialBlocks);
+
     audioPortStop(portNumber);
     audioRemoveNotifyEventQueue(queueKey);
     sysEventQueueDestroy(eventQueue, 0);
@@ -354,6 +359,25 @@ int ps3audio_dev_ring_begin(short **dst, int maxframes)
 
 void ps3audio_dev_ring_end(int frames)
 {
+    int i;
+
+    if(frames <= 0) return;
+
+    /* Pre-convert the block just committed into the float mirror HERE, on the
+     * mixer thread: the cellAudio feeder must not do arithmetic, only memcpy
+     * (ps3 skill §6: "the audio thread should never mix, decode ..."; the port
+     * wants float32 in -1..1, the mixer's native format is S16).  ring_begin()
+     * keeps every reservation contiguous, so the frames are a straight run from
+     * the current write slot. */
+    {
+        unsigned slot = ringWrite & RING_MASK;
+        const short *src = ring + (size_t)slot * CHANNELS;
+        float *dst = ringF + (size_t)slot * CHANNELS;
+
+        for(i = 0; i < frames * CHANNELS; i++)
+            dst[i] = src[i] * (1.0f / 32768.0f);
+    }
+
     /* The samples must be visible before the feeder sees the new index. */
     __sync_synchronize();
     ringWrite += (unsigned)frames;
@@ -401,3 +425,38 @@ void ps3audio_dev_stats(unsigned *silent, unsigned *partial)
     if(silent) *silent = silentBlocks;
     if(partial) *partial = partialBlocks;
 }
+
+/* The feeder's read: a pure memcpy out of the float mirror written by
+   ps3audio_dev_ring_end().  Same wrap rule as ps3audio_dev_ring_read() (which
+   stays S16 because it is the host tests' capture tap), same free-running
+   counters, no conversion, no logging -- this is the only code that runs on the
+   cellAudio deadline. */
+#ifndef PS3AUDIO_HOST_NULL
+static int ring_read_float(float *dst, int frames)
+{
+    unsigned available, done = 0;
+
+    if(frames <= 0) return 0;
+
+    available = ringWrite - ringRead;
+    if((unsigned)frames > available) frames = (int)available;
+    if(frames <= 0) return 0;
+
+    while(done < (unsigned)frames)
+    {
+        unsigned slot = (ringRead + done) & RING_MASK;
+        unsigned contiguous = RING_FRAMES - slot;
+        unsigned n = (unsigned)frames - done;
+
+        if(n > contiguous) n = contiguous;
+
+        memcpy(dst + (size_t)done * CHANNELS, ringF + (size_t)slot * CHANNELS,
+               (size_t)n * CHANNELS * sizeof(float));
+        done += n;
+    }
+
+    __sync_synchronize();
+    ringRead += done;
+    return (int)done;
+}
+#endif /* !PS3AUDIO_HOST_NULL: ring_read_float is the feeder's reader */

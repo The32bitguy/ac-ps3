@@ -19,6 +19,7 @@
 
 #include "ps3video.h"
 #include "ps3gl.h"
+#include "ps3platform.h"   /* acps3_bootlog(): the hardware boot trace */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,6 +181,9 @@ int ps3video_config_default_fifo(void)
     printf("[ps3video] gcm default FIFO: %u words in %u-word segments%s\n",
            (unsigned)words, (unsigned)seg, env && *env ? " (ACPS3_FIFO_WORDS set)" : "");
 
+    acps3_bootlogf("ACPS3-BOOT: gcm default FIFO getter: %u words / %u-word segments\n",
+                   (unsigned)words, (unsigned)seg);
+
     if ((!env || !*env) && (words < 1024u || seg == 0u || (words & 7u) != 0u)) {
         printf("[ps3video] command FIFO request SKIPPED: this cellGcmSys has no "
                "settable default FIFO (getter reports %u words / %u-word "
@@ -189,6 +193,7 @@ int ps3video_config_default_fifo(void)
                "is the supported path.  docs/renderer-integration.md 13.3\n",
                (unsigned)words, (unsigned)seg);
         s_fifo_request = -1;
+        acps3_bootlog("ACPS3-BOOT: FIFO request SKIPPED (getter zero): keeping the SDK's 7168-word ring; expect ~14 wraps/frame, not fatal\n");
         return 0;
     }
 
@@ -198,6 +203,8 @@ int ps3video_config_default_fifo(void)
            (unsigned)want, (unsigned)(want * 4u / 1024u),
            (unsigned)(want / want_seg), (unsigned)want_seg, (int)rc);
     s_fifo_request = (rc == 0) ? 1 : -1;
+    acps3_bootlogf("ACPS3-BOOT: FIFO request %u words/%u-word segs -> rc %d\n",
+                   (unsigned)want, (unsigned)want_seg, (int)rc);
     return s_fifo_request > 0;
 }
 
@@ -240,9 +247,12 @@ static void ps3video_sysutil_callback(u64 status, u64 param, void *userdata)
 }
 
 /* Block until the RSX has finished with the buffer we are about to draw into.
- * Two buffers means at most one flip may be in flight; the reference ports
- * spin with a short sleep and force-sync if the flip callback never comes (a
- * TV that drops sync must not hang the game). */
+ * With PS3VIDEO_FB_COUNT buffers at most FB_COUNT - 2 flips may be in flight
+ * (one, now that the count is 3), so a frame that overruns the vsync interval
+ * still has a free buffer instead of blocking on the previous flip and
+ * snapping the whole render loop to 30 fps.  The reference ports spin with a
+ * short sleep and force-sync if the flip callback never comes (a TV that drops
+ * sync must not hang the game). */
 static void ps3video_wait_for_free_buffer(void)
 {
     u64 start;
@@ -372,11 +382,15 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
     if (s_ready)
         return 1;
 
+    acps3_bootlog("ACPS3-BOOT: ps3video_init begin\n");
+
     s_host_addr = memalign(1024 * 1024, RSX_HOST_SIZE);
     if (!s_host_addr) {
         printf("[ps3video] FATAL: host buffer memalign(%d) failed\n", RSX_HOST_SIZE);
+        acps3_bootlogf("ACPS3-BOOT: FATAL ps3video: memalign(%d) for the rsx host buffer failed\n", RSX_HOST_SIZE);
         return 0;
     }
+    acps3_bootlogf("ACPS3-BOOT: ps3video host buffer %u MiB ok\n", (unsigned)(RSX_HOST_SIZE / (1024 * 1024)));
 
     /* SDL_PSL1GHT already brings the RSX up when AC's main.cpp does
        SDL_Init(SDL_INIT_VIDEO) ("init: video: sdl" in the boot log), and that
@@ -392,6 +406,7 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
         s_ctx = gGcmContext;
         printf("[ps3video] RSX already up (gGcmContext=%p), reusing the SDK context\n",
                (void *)s_ctx);
+        acps3_bootlogf("ACPS3-BOOT: RSX context reused from SDL (0x%x)\n", (unsigned)(size_t)s_ctx);
     } else {
         /* SDL did not create the context, so this call is the one that
          * sizes it (see ps3video_config_default_fifo).  No-op when
@@ -402,12 +417,24 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
                (int)ret, (void *)s_ctx, RSX_CB_SIZE / 1024, RSX_HOST_SIZE / (1024 * 1024));
         if (ret != 0 || !s_ctx) {
             printf("[ps3video] FATAL: rsxInit failed (%d)\n", (int)ret);
+            /* The classic hardware-only boot stop: a second rsxInit() cannot
+               get VRAM (0x80010004 CELL_ENOMEM) when something else already
+               owns the RSX. */
+            acps3_bootlogf("ACPS3-BOOT: FATAL ps3video: rsxInit ret=%d ctx=0x%x\n",
+                           (int)ret, (unsigned)(size_t)s_ctx);
             return 0;
         }
+        acps3_bootlogf("ACPS3-BOOT: rsxInit ok (cb %u KiB, io %u MiB)\n",
+                       (unsigned)(RSX_CB_SIZE / 1024),
+                       (unsigned)(RSX_HOST_SIZE / (1024 * 1024)));
     }
 
     if (!ps3video_choose_mode(&res, &mode_id, &mode_name)) {
         printf("[ps3video] FATAL: no usable video mode\n");
+        /* Hardware only: videoGetResolutionAvailability() answers from the
+           TV's EDID, so a console on an analogue cable, or a display that
+           reports no mode, lands here and RPCS3 never does. */
+        acps3_bootlog("ACPS3-BOOT: FATAL ps3video: no usable video mode (videoGetResolutionAvailability failed for 720p/1080/480/tv)\n");
         return 0;
     }
 
@@ -415,6 +442,7 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
     s_height = res.height;
     s_mode_name = mode_name;
     printf("[ps3video] display %ux%u (%s)\n", s_width, s_height, s_mode_name);
+    acps3_bootlogf("ACPS3-BOOT: display mode %s %ux%u\n", s_mode_name, s_width, s_height);
 
     memset(&vconfig, 0, sizeof(vconfig));
     vconfig.resolution = (u8)mode_id;
@@ -430,6 +458,8 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
         printf("[ps3video] WARNING: videoConfigure failed, continuing with pitch %u\n",
                (unsigned)(s_width * 4));
     }
+    acps3_bootlogf("ACPS3-BOOT: videoConfigure(%s) ret=%d pitch=%u\n",
+                   s_mode_name, (int)ret, (unsigned)vconfig.pitch);
 
     s_color_pitch = vconfig.pitch ? vconfig.pitch : s_width * 4;
     if (s_color_pitch < s_width * 4)
@@ -452,9 +482,18 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
     if (!s_depth_buffer) {
         printf("[ps3video] FATAL: rsxMemalign depth (%u bytes) failed\n",
                (unsigned)(s_width * s_height * 4));
+        acps3_bootlogf("ACPS3-BOOT: FATAL ps3video: rsxMemalign depth (%u bytes) failed\n",
+                       (unsigned)(s_width * s_height * 4));
         return 0;
     }
     rsxAddressToOffset(s_depth_buffer, &s_depth_offset);
+    /* Every display buffer is registered by now: this is the last line before
+       a flip can work at all. */
+    acps3_bootlogf("ACPS3-BOOT: surfaces ok: %d buffers (color0=0x%x color1=0x%x color2=0x%x) depth=0x%x pitch=%u\n",
+                   (int)PS3VIDEO_FB_COUNT,
+                   (unsigned)s_color_offset[0], (unsigned)s_color_offset[1],
+                   (unsigned)(PS3VIDEO_FB_COUNT > 2 ? s_color_offset[2] : 0u),
+                   (unsigned)s_depth_offset, (unsigned)s_color_pitch);
 
     gcmSetFlipMode(GCM_FLIP_VSYNC);
     gcmSetFlipHandler(ps3video_flip_handler);
@@ -499,6 +538,12 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
         if (!s_readback_buffer)
             printf("[ps3video] WARNING: no readback staging buffer\n");
         s_readback_mapped = (u32)map_size;
+        /* gcmMapMainMemory() is a real lv2 call on hardware and an emulated one
+           on RPCS3; a failed mapping only costs screenshots/water, so it is a
+           note, never a fatal. */
+        acps3_bootlogf("ACPS3-BOOT: readback buffer %s (%u bytes mapped)\n",
+                       s_readback_buffer ? "ok" : "UNAVAILABLE",
+                       (unsigned)(s_readback_buffer ? map_size : 0));
     }
     s_readback_fb = -1;
     s_readback_frame = 0;
@@ -517,6 +562,7 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
            (unsigned)s_readback_mapped);
     printf("[ps3video] RSX ready: %ux%u pitch %u, %d display buffers, Z24S8\n",
            s_width, s_height, (unsigned)s_color_pitch, PS3VIDEO_FB_COUNT);
+    acps3_bootlog("ACPS3-BOOT: ps3video_init done (RSX ready)\n");
     return 1;
 }
 
@@ -685,6 +731,10 @@ void ps3video_present(void)
 
     s_flip_queued++;
     s_flip_count++;
+    /* First presented frame: the last milestone that separates "the frame loop
+       runs" from "the TV has something on it".  Written once. */
+    if (s_flip_count == 1)
+        acps3_bootlog("ACPS3-BOOT: first frame presented (gcmSetFlip + flush ok)\n");
 
     s_last_fb = s_cur_fb;
     s_cur_fb = (s_cur_fb + 1) % PS3VIDEO_FB_COUNT;

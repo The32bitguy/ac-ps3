@@ -37,9 +37,18 @@
 extern "C" {
 #endif
 
-/* Display buffers.  Two is the minimum for double buffering and what the
- * reference ports use: while the RSX scans out buffer N, the PPE draws N+1. */
-#define PS3VIDEO_FB_COUNT 2
+/* Display buffers.  Two is the minimum for double buffering, but with the
+ * blocking "wait until the previous flip completed" protocol a two-buffer swap
+ * chain snaps to 30 fps the moment one frame runs slightly over 16.7 ms.
+ *
+ * Three buffers plus the gcmSetFlipHandler() counter (ps3video.c:262 waits only
+ * while more than FB_COUNT - 2 flips are in flight, i.e. one with three
+ * buffers) is the documented fix: ps3 skill §3 "Flip protocol" / §10 "Frame
+ * rate snaps from 60 to 30 on slightly heavy frames".  Cost is one more
+ * 1280x720 XRGB surface in GDDR3 (3.7 MB), which the port has room for.
+ * ps3video.c allocates/registers/rotates over this constant, so the count is
+ * the only thing to change. */
+#define PS3VIDEO_FB_COUNT 3
 
 /* Result of ps3video_init(): 1 = RSX up (or already up), 0 = failure. */
 int  ps3video_init(uint32_t req_w, uint32_t req_h);

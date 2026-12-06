@@ -31,7 +31,7 @@ include $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))/config-client.mk
 export PSL1GHT
 export PS3DEV
 
-.PHONY: all elf self check clean dirs
+.PHONY: all elf self check clean dirs verify-toc
 
 all: self
 
@@ -163,7 +163,45 @@ $(CLIENT_ELF): $(ALL_OBJS) $(ENET_LIB)
 	$(PPU_GXX) $(LDFLAGS) -o $@ $(ALL_OBJS) $(CLIENT_LIBS)
 	@echo "built $(CLIENT_ELF)"
 
-elf: $(CLIENT_ELF)
+# ---------------------------------------------------------------------------
+# TOC assertion (ps3 skill §8 "TOC budget", §10 "boot hang with no XMB
+# return").  The EBOOT gets ONE 64 KB TOC; when it overflows, `ld` does not
+# fail, it silently splits the TOC and inserts r2-switching trampolines, and
+# the binary hangs on the console at boot.  Two independent checks, both of
+# which must pass, and a hard failure otherwise:
+#
+#   1. no r2-switching trampoline in the symbol table.  This binutils names
+#      them `<n>.long_branch.<sym>` (e.g. `00000027.long_branch.ps3gl_shaders_init`,
+#      r2 += 0xFF00 before the branch), NOT `*.long_branch_r2off.*`, so the
+#      classic `grep -c r2off` check alone reports 0 on a broken link --
+#      build-ps3-logs/w8h/NOTES.md appendix A.  Both spellings are checked.
+#   2. the `.got` output section (which the PSL1GHT script fills with
+#      `*(.got .toc)`) is smaller than 0x10000 bytes.
+#
+# verify-toc is a prerequisite of `elf` and `self`, so a split-TOC ELF can
+# never be signed or shipped: the build fails here first.
+# ---------------------------------------------------------------------------
+TOC_LIMIT := 65536
+
+verify-toc: $(CLIENT_ELF)
+	@stubs=$$($(PPU_NM) $(CLIENT_ELF) | grep -c -E 'r2off|long_branch' || true); \
+	got=$$($(PPU_SIZE) -A $(CLIENT_ELF) | awk '$$1 == ".got" { print $$2 }'); \
+	got=$${got:-0}; \
+	printf 'TOC: .got %s bytes (limit %s), r2off/long_branch stubs %s\n' "$$got" "$(TOC_LIMIT)" "$$stubs"; \
+	if [ "$$stubs" != "0" ]; then \
+		echo "TOC FAIL: $$stubs r2-switching trampoline(s) in $(CLIENT_ELF) -- the TOC was split;" >&2; \
+		echo "          the console hangs at boot with no XMB return. Add -mminimal-toc" >&2; \
+		echo "          to the offending objects (build/config-client.mk PPU_ARCH)." >&2; \
+		exit 1; \
+	fi; \
+	if [ "$$got" -ge "$(TOC_LIMIT)" ]; then \
+		echo "TOC FAIL: .got is $$got bytes, the PPU TOC limit is $(TOC_LIMIT) (0x10000)." >&2; \
+		echo "          Add -mminimal-toc to the largest objects (build/config-client.mk)." >&2; \
+		exit 1; \
+	fi; \
+	echo "TOC OK"
+
+elf: verify-toc
 
 # make_self signs for CFW/HEN (CEX); fself needs no keys at all.  Both are
 # produced because some file managers only accept the fake-signed one.
@@ -179,7 +217,7 @@ elf: $(CLIENT_ELF)
 # PSL1GHT's own ppu_rules run strip + sprxlinker + make_self for that reason.
 # It edits in place, so it works on a copy and $(CLIENT_ELF) stays pristine for
 # addr2line / `make check`.
-self: $(CLIENT_SPRX_ELF)
+self: $(CLIENT_SPRX_ELF) verify-toc
 	$(MAKE_SELF) $(CLIENT_SPRX_ELF) $(CLIENT_SELF)
 	$(FSELF)     $(CLIENT_SPRX_ELF) $(OUT_DIR)/ac_client.fake.self
 	$(MAKE_SELF_NPDRM) $(CLIENT_SPRX_ELF) $(OUT_DIR)/EBOOT.BIN $(CLIENT_CONTENT_ID)

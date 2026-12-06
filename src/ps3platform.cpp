@@ -54,6 +54,14 @@ includes ps3platform.h under #ifdef PS3.
     #include <sysutil/sysutil.h>
     #include <net/net.h>
     #include <lv2/sysfs.h>        /* acps3_bootlog(): early boot trace on HDD */
+    /* acps3_bootlog()'s UDP half: a BSD socket to the dev machine, opened from
+       the pre-main constructor.  net/net.h carries the lv2 socket service,
+       netinet/in.h the BSD sockaddr shapes (PSL1GHT's sockaddr_in has a
+       sin_len byte at offset 0 and htons() is an identity macro -- the stack
+       takes host order, sys/net/net.h line 7-8 of arpa/inet.h). */
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <arpa/inet.h>
 
     #ifdef ACPS3_HAVE_DEBUGNET
         #include <debugnet.h>
@@ -551,6 +559,12 @@ void acps3_diag_log(const char *fmt, ...)
     fflush(stdout);
 }
 
+#ifdef PS3
+/* Defined next to acps3_bootlog() below; declared here because
+   acps3_log_init() reports whether the UDP boot sink came up. */
+static int acps3_bootlog_net_ready(void);
+#endif
+
 void acps3_log_init(bool debugnet)
 {
     acps3_log_ok = 1;
@@ -570,18 +584,17 @@ void acps3_log_init(bool debugnet)
             if(ret < 0) acps3_diag_ok = 0;
         }
     #else
-        /* debugnet is an optional ps3libraries component; when it is not in the
-           build we fall back to the UDP debug sink below (xashPS3's approach:
-           an unauthenticated datagram sink to the dev machine, compile-time
-           only, never in a release build). */
+        /* debugnet is an optional ps3libraries component; the boot log's own UDP
+           half is the channel that is always compiled in (acps3_bootlog below,
+           default ACPS3_UDPLOG_IP:ACPS3_UDPLOG_PORT).  It is brought up by the
+           pre-main constructor, i.e. before this function runs, so this is only
+           a status line -- acps3_diag_log() keeps writing to stdout either way. */
         (void)debugnet;
-        #ifdef ACPS3_UDP_LOG_IP
-        {
-            extern int acps3_udp_log_open(void);
-            acps3_udp_log_open();
-            acps3_diag_ok = 1;
-        }
-        #endif
+        if(debugnet)
+            acps3_log("ACPS3: boot-log UDP sink %s",
+                      acps3_bootlog_net_ready()
+                          ? "up -- on the PC: nc -ul 18194"
+                          : "not available (no socket; file log only)");
     #endif
 #else
     (void)debugnet;
@@ -590,56 +603,13 @@ void acps3_log_init(bool debugnet)
 
 void acps3_log_shutdown(void)
 {
-#ifdef PS3
-    #if defined(ACPS3_UDP_LOG_IP) && !defined(ACPS3_HAVE_DEBUGNET)
-    {
-        extern void acps3_udp_log_close(void);
-        acps3_udp_log_close();
-    }
-    #endif
-#endif
+    /* The boot-log UDP socket is deliberately NOT closed: it stays usable for
+       the last lines a dying boot writes (fatal(), platform_shutdown), and the
+       process exit releases it anyway. */
     fflush(stdout);
     acps3_log_ok = 0;
     acps3_diag_ok = 0;
 }
-
-#ifdef PS3
-#ifdef ACPS3_UDP_LOG_IP
-/*
-UDP debug sink: the observability channel used before debugnet/video bring-up
-is available.  This is the pattern from
-vendor/samples/xash3d-platform-ps3/sys_ps3.c (PS3_Printf): one AF_INET
-SOCK_DGRAM socket to a compile-time dev-machine address, fire and forget.
-*/
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-
-static int acps3_udp_sock = -1;
-static struct sockaddr_in acps3_udp_addr;
-
-int acps3_udp_log_open(void)
-{
-    if(acps3_udp_sock >= 0) return acps3_udp_sock;
-    acps3_udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if(acps3_udp_sock < 0) return -1;
-    memset(&acps3_udp_addr, 0, sizeof(acps3_udp_addr));
-    acps3_udp_addr.sin_family = AF_INET;
-    acps3_udp_addr.sin_port = htons(ACPS3_UDP_LOG_PORT);
-    acps3_udp_addr.sin_addr.s_addr = inet_addr(ACPS3_UDP_LOG_IP);
-    return acps3_udp_sock;
-}
-
-void acps3_udp_log_close(void)
-{
-    if(acps3_udp_sock >= 0)
-    {
-        close(acps3_udp_sock);
-        acps3_udp_sock = -1;
-    }
-}
-#endif // ACPS3_UDP_LOG_IP
-#endif // PS3
 
 /* ------------------------------------------------------------------------- */
 /* fatal / exit                                                               */
@@ -648,6 +618,18 @@ void acps3_udp_log_close(void)
 void acps3_fatal(const char *msg)
 {
     acps3_log("ACPS3: FATAL: %s", msg ? msg : "(null)");
+#ifdef PS3
+    /* Before the shutdown below tears the log down, and before lv2 kills the
+       process: on a console the only record of why a boot soft-launched back to
+       the XMB is this line (src/main.cpp's fatal() does the same for the
+       engine's own failure path). */
+    {
+        char line[256];
+        snprintf(line, sizeof(line), "ACPS3-BOOT: acps3_fatal(): %s\n",
+                 msg ? msg : "(null)");
+        acps3_bootlog(line);
+    }
+#endif
     acps3_log_shutdown();
     acps3_platform_shutdown();
 #ifdef PS3
@@ -660,6 +642,9 @@ void acps3_fatal(const char *msg)
 void acps3_exit(int code)
 {
     acps3_log("ACPS3: exiting with code %d", code);
+#ifdef PS3
+    acps3_bootlogf("ACPS3-BOOT: acps3_exit(%d)\n", code);
+#endif
     acps3_log_shutdown();
     acps3_platform_shutdown();
 #ifdef PS3
@@ -716,7 +701,21 @@ bool acps3_exit_was_requested(void)
 
 int acps3_net_init(void)
 {
-    if(acps3_net_state == 1) return 0;
+    if(acps3_net_state == 1)
+    {
+        /* The boot log's UDP half brings the stack up first (it needs a socket
+           from the pre-main constructor, see acps3_bootlog), and it records
+           the two steps it took in the boot log.  Say so once here as well, so
+           a TTY-only RPCS3 run still shows a NET line. */
+        static int said = 0;
+        if(!said)
+        {
+            said = 1;
+            acps3_log("ACPS3: NET stack already up (sysModuleLoad(SYSMODULE_NET) "
+                      "+ netInitialize() done by the boot logger)");
+        }
+        return 0;
+    }
     if(acps3_net_state < 0) return acps3_net_state;
 
 #ifdef PS3
@@ -761,38 +760,233 @@ void acps3_net_shutdown(void)
 /* init / teardown                                                            */
 /* ------------------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------------- */
+/* boot trace (PS3)                                                          */
+/* ------------------------------------------------------------------------- */
 #ifdef PS3
-/* Early boot trace on the HDD.  The console has no tty: PSL1GHT stdout only
-   reaches RPCS3's TTY.log, so a boot that dies (or is refused) on real
-   hardware leaves nothing.  Every milestone appends one line to
-   /dev_hdd0/acps3-boot.log via cellFs, readable from multiMan's file manager
-   after the soft-launch back to XMB.  The constructor fires before main(), so
-   even a crash inside platform init leaves the first lines. */
-static s32 acps3_bootlog_fd = -1;
+/*
+Where a hardware boot report comes from.
+
+The console has no tty: PSL1GHT stdout only reaches RPCS3's TTY.log, so on a
+real console a boot that dies -- or that a loader refuses before a single
+instruction of ours runs -- leaves nothing at all.  That is exactly the report
+this wave started from ("no /dev_hdd0/acps3-boot.log at all"), so the trace has
+three independent channels, and the first line is written from a pre-main
+constructor (before main(), before SDL, before the RSX):
+
+  1. /dev_hdd0/acps3-boot.log        the documented path (webMAN/multiMan file
+                                     manager, FTP, or `cat` over the shell)
+  2. /dev_hdd0/tmp/acps3-boot.log    a second copy, because /dev_hdd0's root is
+                                     not writable on every CFW/HEN install while
+                                     /dev_hdd0/tmp is
+  3. UDP to ACPS3_UDPLOG_IP:ACPS3_UDPLOG_PORT (default 192.168.0.21:18194)
+                                     one datagram per line, readable LIVE on
+                                     the PC with `nc -ul 18194`.  This is the
+                                     only channel that survives a hard freeze
+                                     (whole-console lock-up), and the only one
+                                     that can show the constructor line when the
+                                     loader refuses the SELF afterwards.
+
+Both file writes are best-effort: a failure latches that path off and never
+touches the game (a missing log must not cost a boot).  The UDP half is a
+one-shot: SYSMODULE_NET + netInitialize() + netSocket(AF_INET, SOCK_DGRAM) +
+SO_NBIO + SO_BROADCAST, with sin_len set (lv2 fails a destination whose
+sin_len is 0, docs/server-port.md section 4) and a host-order port/address
+because PSL1GHT's htons()/htonl() are identity macros (arpa/inet.h).  Any
+failure permanently disables just the UDP channel.
+*/
+/* Three candidate files, tried independently on every write until one of them
+   latches.  Why three: the HDD *root* is not writable for an application on a
+   real PS3, and RPCS3 reproduces that exactly --
+
+       sys_fs: 'cellFsOpen' failed with 0x80010029 : CELL_EACCES,
+               "/dev_hdd0/acps3-boot.log"
+
+   -- which is the whole reason the previous build could die with **no log at
+   all** while our code had in fact run (measured, rpcs3-runs/w8f2-boot).  The
+   writable places are /dev_hdd0/tmp (2) and the application's own directory
+   (3, ACPS3_DEFAULT_ROOT == /dev_hdd0/game/<TITLEID>/USRDIR on the client),
+   and (3) is also the one the user browses in webMAN/multiMan's file manager. */
+#define ACPS3_BOOTLOG_PATH_1 "/dev_hdd0/acps3-boot.log"
+#define ACPS3_BOOTLOG_PATH_2 "/dev_hdd0/tmp/acps3-boot.log"
+#define ACPS3_BOOTLOG_PATH_3_SUFFIX "acps3-boot.log"
+#define ACPS3_BOOTLOG_COUNT 3
+
+/* The PC that runs `nc -ul 18194`.  Override with
+   -DACPS3_UDPLOG_IP=\"10.0.0.5\" (or -DACPS3_UDPLOG_IP=\"0\" to switch the UDP
+   half off entirely).  Same variable name the server build documents
+   (build/Makefile.ps3), defaulted here so a client build needs no flags. */
+#ifndef ACPS3_UDPLOG_IP
+#define ACPS3_UDPLOG_IP "192.168.0.21"
+#endif
+#ifndef ACPS3_UDPLOG_PORT
+#define ACPS3_UDPLOG_PORT 18194
+#endif
+
+/* -1 = not opened yet, >= 0 = live fd, -2 = latched off for this boot (so an
+   unwritable path costs exactly one failed cellFsOpen, not one per line). */
+#define ACPS3_BOOTLOG_DEAD (-2)
+static s32 acps3_bootlog_fd[ACPS3_BOOTLOG_COUNT] = { -1, -1, -1 };
+
+/* 0 = not tried yet, 1 = socket up, -1 = disabled for good. */
+static int acps3_udplog_state = 0;
+static int acps3_udplog_sock  = -1;
+static struct sockaddr_in acps3_udplog_addr;
+
+/* "192.168.0.21" -> 0xc0a80015, in HOST order (see above: the lv2 stack takes
+   host order).  0 for anything malformed, which disables UDP. */
+static unsigned acps3_udplog_parse_ip(const char *s)
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+
+    if(!s || !*s) return 0;
+    if(sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return 0;
+    if(a > 255u || b > 255u || c > 255u || d > 255u) return 0;
+    return (a << 24) | (b << 16) | (c << 8) | d;
+}
+
+static int acps3_udplog_open(void)
+{
+    unsigned ip;
+    s32 rc;
+    int s, on = 1;
+
+    if(acps3_udplog_state) return acps3_udplog_state > 0 ? 1 : 0;
+    acps3_udplog_state = -1;   /* one shot, whatever happens next */
+
+    ip = acps3_udplog_parse_ip(ACPS3_UDPLOG_IP);
+    if(!ip) return 0;          /* "0" / "0.0.0.0": UDP channel off */
+
+    /* The NET module must be loaded before netInitialize(), and both before any
+       socket (acps3_net_init() does the same three steps for the engine, in the
+       same order).  Bringing the stack up here, from the constructor, means the
+       engine finds it ready: acps3_net_state = 1 makes acps3_net_init() return
+       immediately and enet_initialize() then opens its sockets on a live
+       stack. */
+    rc = sysModuleLoad(SYSMODULE_NET);
+    if(rc != 0 && rc != (s32)SYSMODULE_ERR_DUPLICATE) return 0;
+    if(acps3_net_state != 1)
+    {
+        if(netInitialize() != 0) return 0;
+        acps3_net_state = 1;
+    }
+
+    s = netSocket(AF_INET, SOCK_DGRAM, 0);
+    if(s < 0) return 0;
+
+    /* Non-blocking: a full socket buffer must never stall the boot.
+       SO_BROADCAST costs nothing on a unicast destination and is what makes the
+       255.255.255.255 default work. */
+    netSetSockOpt(s, SOL_SOCKET, SO_NBIO, &on, (socklen_t)sizeof(on));
+    netSetSockOpt(s, SOL_SOCKET, SO_BROADCAST, &on, (socklen_t)sizeof(on));
+
+    memset(&acps3_udplog_addr, 0, sizeof(acps3_udplog_addr));
+    acps3_udplog_addr.sin_len    = (u8)sizeof(acps3_udplog_addr);
+    acps3_udplog_addr.sin_family = AF_INET;
+    acps3_udplog_addr.sin_port   = (in_port_t)ACPS3_UDPLOG_PORT;
+    acps3_udplog_addr.sin_addr.s_addr = (in_addr_t)ip;
+
+    acps3_udplog_sock  = s;
+    acps3_udplog_state = 1;
+    return 1;
+}
+
+static int acps3_bootlog_net_ready(void)
+{
+    return acps3_udplog_state > 0 ? 1 : 0;
+}
+
+/* Path (3) is built from the install root, so it follows ACPS3_DEFAULT_ROOT
+   (/dev_hdd0/game/ACPS30001/USRDIR/ for the client) and, after
+   acps3_platform_init() has probed, whatever root was actually found. */
+static void acps3_bootlog_path(int which, char *out, size_t outlen)
+{
+    if(which == 0)
+        snprintf(out, outlen, "%s", ACPS3_BOOTLOG_PATH_1);
+    else if(which == 1)
+        snprintf(out, outlen, "%s", ACPS3_BOOTLOG_PATH_2);
+    else
+        snprintf(out, outlen, "%s%s", acps3_root(), ACPS3_BOOTLOG_PATH_3_SUFFIX);
+}
+
+static void acps3_bootlog_file(int which, const char *msg, size_t len)
+{
+    char path[ACPS3_MAXPATH + 32];
+    u64 written = 0;
+    s32 rc;
+
+    if(acps3_bootlog_fd[which] == ACPS3_BOOTLOG_DEAD)
+        return;
+    if(acps3_bootlog_fd[which] < 0)
+    {
+        acps3_bootlog_path(which, path, sizeof(path));
+        rc = sysFsOpen(path,
+                       SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
+                       &acps3_bootlog_fd[which], NULL, 0);
+        if(rc != 0 || acps3_bootlog_fd[which] < 0)
+        {
+            acps3_bootlog_fd[which] = ACPS3_BOOTLOG_DEAD;
+            return;   /* latch this path off; the others still run */
+        }
+    }
+    sysFsWrite(acps3_bootlog_fd[which], msg, len, &written);
+}
 
 void acps3_bootlog(const char *msg)
 {
-    if(acps3_bootlog_fd < 0)
-    {
-        s32 rc = sysFsOpen("/dev_hdd0/acps3-boot.log",
-                           SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
-                           &acps3_bootlog_fd, NULL, 0);
-        if(rc != 0)
-            return; /* never let diagnostics break the boot */
-    }
-    u64 written = 0;
-    sysFsWrite(acps3_bootlog_fd, msg, strlen(msg), &written);
+    size_t len;
+
+    if(!msg || !*msg) return;
+    len = strlen(msg);
+
+    /* Files first: even if bringing the network up below wedges, both files
+       already hold this line -- and for the "did the constructor run at all?"
+       question that line is the whole answer. */
+    for(int which = 0; which < ACPS3_BOOTLOG_COUNT; which++)
+        acps3_bootlog_file(which, msg, len);
+
+    if(acps3_udplog_state < 0) return;
+    if(acps3_udplog_sock < 0 && !acps3_udplog_open()) return;
+    netSendTo(acps3_udplog_sock, msg, len, 0,
+              (struct sockaddr *)&acps3_udplog_addr,
+              (socklen_t)sizeof(acps3_udplog_addr));
+}
+
+void acps3_bootlogf(const char *fmt, ...)
+{
+    char line[256];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    acps3_bootlog(line);
 }
 
 __attribute__((constructor))
 static void acps3_bootlog_ctor(void)
 {
+    char line[128];
+
+    /* The two lines that decide what a missing log means.  If neither file nor
+       the UDP trace shows the first one, no code of ours ran: the loader
+       refused the EBOOT (wrong signing for the route) or the SELF never
+       loaded.  If it shows, everything after it was ours. */
     acps3_bootlog("ACPS3-BOOT: constructor (pre-main)\n");
+    snprintf(line, sizeof(line), "ACPS3-BOOT: udp log %s:%d %s\n",
+             ACPS3_UDPLOG_IP, (int)ACPS3_UDPLOG_PORT,
+             acps3_bootlog_net_ready() ? "up" : "off (no socket; file log only)");
+    acps3_bootlog(line);
 }
 #else
 void acps3_bootlog(const char *msg)
 {
     (void)msg; /* host builds: no-op */
+}
+
+void acps3_bootlogf(const char *fmt, ...)
+{
+    (void)fmt;
 }
 #endif
 

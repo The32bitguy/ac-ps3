@@ -35,6 +35,11 @@ PPU_GCC  := $(PPU_BIN)/ppu-gcc
 PPU_AR   := $(PPU_BIN)/ppu-ar
 PPU_NM   := $(PPU_BIN)/ppu-nm
 PPU_OBJDUMP := $(PPU_BIN)/ppu-objdump
+# The TOC assertion (`make -f build/Makefile.ps3client verify-toc`, and a
+# dependency of every `elf`/`self` build) needs the section table in bytes and
+# the symbol table.
+PPU_READELF ?= $(PPU_BIN)/ppu-readelf
+PPU_SIZE    ?= $(PPU_BIN)/ppu-size
 MAKE_SELF   ?= $(PS3DEV)/bin/make_self
 MAKE_SELF_NPDRM ?= $(PS3DEV)/bin/make_self_npdrm
 FSELF       ?= $(PS3DEV)/bin/fself
@@ -186,14 +191,23 @@ PLATFORM_COMPAT := -Dsys_process_exit=sysProcessExit
 
 # -fsigned-char: AC's char arithmetic and the wire protocol assume it.
 # -mcpu=cell -mhard-float: what ppu_rules would add for the PPU.
+# -mminimal-toc: ps3 skill §8.  ppu-gcc has no -mcmodel, so every object reaches
+#   globals through signed 16-bit offsets from r2 and the whole EBOOT shares one
+#   .got/TOC that must stay under 64 KB.  Without this flag the client's `.got`
+#   was 0x15300 (86 784 B) and `ld` silently split the TOC into groups, adding
+#   318 `<n>.long_branch.<sym>` r2-switching trampolines -- the skill's "boots
+#   to a hang, no XMB return" signature.  With -mminimal-toc each object gets its
+#   own TOC anchor, so the global .got holds only what genuinely needs it: the
+#   dedicated server, which has always been built this way (build/Makefile.ps3:76
+#   PS3_ARCH), links at 0x15a0 with zero trampolines.  Same flag here.
 # -fno-strict-aliasing: AC aliases freely (varray/vertex casts).
-PPU_ARCH  := -mcpu=cell -mhard-float
+PPU_ARCH  := -mcpu=cell -mhard-float -mminimal-toc
 OPT       ?= -O2
 WARN      := -Wall -Wno-unused-variable -Wno-unused-but-set-variable \
              -Wno-format-zero-length -Wno-stringop-truncation -Wno-pointer-sign
 CXXFLAGS  := $(OPT) $(PPU_ARCH) $(WARN) -fsigned-char -fno-strict-aliasing
 CFLAGS    := $(OPT) $(PPU_ARCH) -w -fsigned-char -fno-strict-aliasing
-LDFLAGS   := $(PPU_ARCH) -Wl,-Map,$(CLIENT_MAP) -Wl,--gc-sections
+LDFLAGS   := $(PPU_ARCH) -Wl,-Map,$(CLIENT_MAP) -Wl,--gc-sections -Wl,--no-multi-toc
 
 # ---------------------------------------------------------------------------
 # Libraries

@@ -1101,8 +1101,16 @@ static void ps3_poll_keyboard(void)
         for(i = 0; i < (int)PS3INPUT_KB_PORTS; i++)
             if(info.status[i]) { port = i; break; }
         if(port < 0) return;
-        ioKbSetReadMode(port, KB_RMODE_PACKET);
+        // Order is load-bearing (ps3 skill §4, entry "USB keyboard gives no
+        // input at all"): ioKbSetCodeType(RAW) MUST come before
+        // ioKbSetReadMode(PACKET).  Reversed, the read mode is latched against
+        // the default code type and every ioKbRead() comes back empty, i.e. the
+        // USB keyboard is silently dead while the pad keeps working.  Both
+        // reference ports in vendor/samples do it in this order
+        // (halo-ps3-port/src/ps3_input.c:282-283,
+        // xash3d-platform-ps3/in_ps3.c:605-606); this port had them inverted.
         ioKbSetCodeType(port, KB_CODETYPE_RAW);
+        ioKbSetReadMode(port, KB_RMODE_PACKET);
         ioKbClearBuf(port);
         s_kb_port = port;
     }

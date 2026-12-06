@@ -206,10 +206,10 @@ Both PKGs verified against the known-good `ioquake3_ps3.pkg`: same header
 layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 
 ```text
-ac-ps3-1.0.0-engine-only.zip   6 434 215 bytes, 11 entries
-sha256  6a0fb5bd31c4ff70b07f18810236c81f1f6768f49a74afd36730ab4fd8ad5464
+ac-ps3-1.0.0-engine-only.zip   6 408 488 bytes, 11 entries
+sha256  8f4ef6f4b1adf20ee0b1bac80447ec07a97cccef02606fc1a714af5ff9d809a3
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-pkgs    ACPS30001.pkg 1 737 344 B  sha256 74ac5963d148a89ccdc3fe8448f40430de97214f88a3264cb122c6671b9ed8fa
+pkgs    ACPS30001.pkg 1 745 424 B  sha256 78292a0b7543d45991862c95a8cb0916f27dc886f8a23f1d5519702c5bbb3637
         ACPS30002.pkg   538 208 B  sha256 d5d3867eec9774a6e429597c4828e38376ad6e85533620e6db797f3c5af5d2de
         raw `pkg` output (NO package_finalize), like the hardware-verified
         ioquake3 PKGs: Type=0x00000001, EBOOT entry = NPDRM SELF, content-id

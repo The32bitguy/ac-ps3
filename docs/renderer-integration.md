@@ -1936,3 +1936,95 @@ Two things to know when reading those numbers:
 | 13-C | water reflection at 7.9 ms/frame: default it off on PS3 until 13-B, or move the mirror to a real render target | ps3gl / renderer |
 | 13-D | `every`-parity in `ps3shot` (13.5): make the dump read the presented buffer deterministically instead of documenting the workaround | ps3shot owner |
 | 13-E | RPCS3 does not implement `cellGcmSetDefaultCommandBufferAndSegmentWordSize` at all (probe evidence above); a guard is the only portable answer while that is true | RPCS3 upstream |
+
+---
+
+## 14. The 2D layer: HUD, text and the colour paths (wave 8, W8-G2)
+
+Owner: W8-G2.  Files: `src/rendergl.cpp` (the only source file changed),
+`build-ps3-logs/w8g/**` (report + frame readers).  `src/ps3gl/ps3gl_shaders.c`
+was audited and left alone; `src/ps3shot.c` was audited and left alone.
+Everything is measured with a known-colour probe that lives in
+`rendergl.cpp` behind `ps3glprobe` (0 = off).  Full numbers, tables and raw log
+excerpts: **`build-ps3-logs/w8g/REPORT.md`**.
+
+### 14.1 The HUD was invisible because `VIRTW` is 0 on PS3
+
+`ps3glprobe 8` (a bracketed readback around `gl_drawhud()`) shows the HUD
+submitting **457 vertices and 0 batches**, and `ps3glprobe 2` (overlay) shows the
+shim's immediate path, blending, culling and `draw_text()` all painting
+correctly in the same frame -- so the loss was in the HUD's own projection.
+The periodic probe line names it:
+
+```text
+[ps3glprobe] frame 240: ... virt 0x1800 screen 1280x720 keys: coloronly=18 modulate=59 overbright2x=405
+```
+
+`VIRTW = 0` (`VIRTH` is the `1800` of `protos.h`).  `VIRTW` is only ever set by
+`updatescreensize()` (`main.cpp:551`), and the `#ifdef PS3` arm of
+`setupscreen()` returns before it runs (§1.1), so `int VIRTW;`
+(`rendertext.cpp:5`) stays zero and every `glOrtho(0, VIRTW, VIRTH, 0, -1, 1)`
+is a zero-width projection.  The console, the menus and the scoreboard are
+affected the same way.
+
+`gl_drawframe()` now recomputes it (`if(VIRTW <= 0) VIRTW = w * VIRTH / h;`), so
+the 2D layer draws; the real fix belongs in `main.cpp`'s setup path.
+
+Measured after that change, `ac_desert`, 1280x720 (`build-ps3-logs/rpcs3-runs/w8g-after/`):
+
+| | before | after |
+|---|---|---|
+| distinct colours / mean luminance | 505 / 71.13 | **1654 / 87.42** |
+| channel means R/G/B | 74.7 / 54.9 / **153.3** | **96.4 / 83.6 / 87.8** |
+| crosshair region (>200) | 0 px | **383 px** |
+| HUD corners / chat line (>200) | 0 / 0 px | **5279 / 865 px** |
+
+### 14.2 The "purple tint" was the clear colour, not the dump
+
+Bars drawn with `glColor3ub(255,0,0)` / `(0,255,0)` / `(0,0,255)` and text drawn
+with AC's own `draw_text()` come back from `ps3shot` **byte-exact**, so
+`ps3shot.c`'s `A8R8G8B8 -> RGB24` (`R = w>>16`, `G = w>>8`, `B = w`) and
+`glReadPixels()`'s shifts are consistent with what the RSX scans out.
+
+What is swapped is `ps3gl_states.c:glClearColor()`: it packs `0xRRGGBBAA` and
+hands that to `rsxSetClearColor()`, whose register is `0xAARRGGBB`, so the RSX
+paints `(G,B,A)`.  A raw `ps3glprobe 1` (clear to `1,0,0`) dumps as `(0,0,255)`.
+AC clears with the map's fog colour (`DEFAULT_FOGCOLOUR 0x8099B3`), so the whole
+background/sky came out `(153,179,255)`: the blue-violet cast of every dump so
+far.  `rendergl.cpp` now rotates its arguments at the one fog-clear call site
+(`glClearColor(1.0f, fogc[0], fogc[1], fogc[2])`, PS3 only); the one-line root
+fix is 14-A below.
+
+### 14.3 Lighting: no fallback, measured
+
+`ps3glprobe` logs the shim's per-program selection counts every 240 frames:
+
+```text
+keys: coloronly=18 modulate=59 overbright2x=405   (fallbacks 0)
+```
+
+The world batches are drawn with **`overbright2x`** (the W7-A2 canonical
+signature), the water programs load, and no texenv signature fell back to
+`modulate` in any run of this wave.  The "flat lighting" of 11.9 does not
+reproduce on this tree.
+
+### 14.4 Fog: not cheap, deliberately not done
+
+`q3_vp.vcg` writes no `FOG` output, `rsxSetFogMode/Params` exist but there is no
+fog *colour* API (`rsxSetFragmentProgramControl()`'s fog parameters are
+reserved), and recompiling the programs needs `cgc.exe` from Cg Toolkit 3.1,
+which this machine does not have.  Cheapest real path: regenerate the vertex
+program with an `oFog` output and add a `fog` interpolant + `fog_color` /
+`fog_params` uniforms to the fragment programs --
+`ps3gl_shaders.c` already uploads those two constants to any program that
+declares them.
+
+### 14.5 What is left
+
+| # | item | owner |
+|---|---|---|
+| 14-A | `ps3gl_states.c:glClearColor()` must pack `0xAARRGGBB`; then drop the rotation in `rendergl.cpp` | ps3gl |
+| 14-B | `main.cpp:setupscreen()` must run `updatescreensize()` (or set `VIRTW`) before returning; then drop the per-frame recompute | main.cpp owner |
+| 14-C | per-element HUD verification (radar, team icons, scoreboard, console) with `VIRTW` fixed | HUD owner |
+| 14-D | `ps3shot` cannot tell a loading-screen frame from a world frame; an odd `every` is needed to see the world (13-D) | ps3shot owner |
+| 14-E | a texture uploaded *inside* a frame renders black through the probe's texture leg while load-time textures (font atlas, world) sample fine -- an upload fence question, not chased | ps3gl |

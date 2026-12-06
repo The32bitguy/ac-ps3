@@ -2,6 +2,9 @@
  * and the extension entry-point lookup AC's getprocaddress() forwards to. */
 
 #include "ps3gl.h"
+#ifdef PS3
+#include "ps3platform.h"   /* acps3_bootlog(): the hardware boot trace */
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +135,14 @@ int ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h)
         ps3gl_log("[ps3gl] FATAL: cannot allocate ps3gl state\n");
         return 0;
     }
+#ifdef PS3
+    /* ps3gl_init is the second half of AC's "init: video: mode" stage, and on
+       hardware it allocates the 32 MiB vertex ring.  Its first and last lines
+       are what separate "the RSX came up" from "the ring/allocations failed". */
+    acps3_bootlogf("ACPS3-BOOT: ps3gl_init begin (%ux%u, ctx %s)\n",
+                   (unsigned)(w ? w : 1280), (unsigned)(h ? h : 720),
+                   ctx ? "given" : "NULL");
+#endif
     ps3gl_default_state();
 
     ps3gl.ctx = ctx;
@@ -177,6 +188,12 @@ int ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h)
     s_frame_index = 0;
     ps3gl_log("[ps3gl] init %ux%u%s\n", ps3gl.screen_w, ps3gl.screen_h,
               ctx ? "" : " (no GCM context: null mode)");
+#ifdef PS3
+    acps3_bootlogf("ACPS3-BOOT: ps3gl ring %u KiB (%u-byte segments), vring base 0x%x\n",
+                   (unsigned)(ps3gl.vring.seg_capacity / 1024u),
+                   (unsigned)ps3gl.vring.seg_capacity,
+                   (unsigned)ps3gl.vring.base_off);
+#endif
 
     if (ctx) {
         uint32_t cap = ps3gl_fifo_capacity();
@@ -206,7 +223,14 @@ int ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h)
                   (unsigned)cap, (unsigned)(cap / 256u), (unsigned)s_ring_base,
                   (unsigned)used_now,
                   cap ? "" : " -- size unknown, budget check disabled");
+#ifdef PS3
+        acps3_bootlogf("ACPS3-BOOT: command FIFO %u words (%u KiB) at byte %u\n",
+                       (unsigned)cap, (unsigned)(cap / 256u), (unsigned)s_ring_base);
+#endif
     }
+#ifdef PS3
+    acps3_bootlog("ACPS3-BOOT: ps3gl_init done\n");
+#endif
     return 1;
 }
 

@@ -66,6 +66,11 @@ VAR(resetcfg, 0, 0, 1);
 
 void quit()                     // normal exit
 {
+#ifdef PS3
+    /* A clean quit is a *soft launch back to the XMB* exactly like a fatal(),
+       so the log has to say which one happened. */
+    acps3_bootlog("ACPS3-BOOT: quit() (clean exit, back to XMB)\n");
+#endif
     if(clientlogfile) clientlogfile->fflush();
     const char *onquit = getalias("onQuit");
     setcontext("hook", "onQuit");
@@ -106,6 +111,19 @@ void fatal(const char *s, ...)    // failure exit
         }
         else puts(msg);
     }
+#ifdef PS3
+    /* On the console a fatal() is a *soft launch back to the XMB*: exit() runs
+       lv2's process exit, the console shows no message, and the last thing the
+       boot log holds is the milestone before the failure.  Write the reason
+       first, so the log says which fatal() it was instead of leaving it to be
+       inferred from the previous stage (src/ps3platform.cpp, acps3_bootlog). */
+    {
+        char bline[256];
+        defvformatstring(fmsg,s,s);
+        snprintf(bline, sizeof(bline), "ACPS3-BOOT: fatal(): %s\n", fmsg);
+        acps3_bootlog(bline);
+    }
+#endif
     DELETEP(clientlogfile);
     exit(EXIT_FAILURE);
 }
@@ -627,6 +645,21 @@ void setupscreen(int &useddepthbits, int &usedfsaa)
     usedfsaa = 0;
     conoutf("PS3 video: %s %dx%d (ps3gl on RSX/GCM)", ps3video_mode_name(), screenw, screenh);
 
+    // The SDL path below ends in updatescreensize(); this arm used to return
+    // before it, so VIRTW kept its zero initialisation (src/rendertext.cpp:5)
+    // and every HUD/menu/console glOrtho was glOrtho(0, 0, 1800, 0) -- a
+    // degenerate projection that submits geometry and cannot rasterise a pixel
+    // (W8-G2 measured gl_drawhud(): 457 vertices, 0 of 921600 pixels changed;
+    // build-ps3-logs/w8g/REPORT.md §5).  Run it here: it reads the surface size
+    // back out of ps3video, derives VIRTW = screenw * VIRTH / screenh and sets
+    // the GL viewport, i.e. exactly what the shared code path does.
+    updatescreensize();
+    /* Evidence for the line above, from this call site: VIRTW is the number the
+     * HUD/menu orthos are built from, and it must be non-zero *here*, before
+     * the first frame is drawn (W8-G2 could only measure it after the fact). */
+    acps3_bootlogf("ACPS3-BOOT: virtual screen %dx%d (VIRTW = %d * VIRTH / %d)\n",
+                   (int)VIRTW, (int)VIRTH, screenw, screenh);
+
     inputgrab(grabinput = true);
     return;
 #else
@@ -944,6 +977,23 @@ void checkinput()
     while(events.length() || SDL_PollEvent(&event))
     {
         if(events.length()) event = events.remove(0);
+
+#ifdef PS3
+        /* First input of the session, once: proves the whole device path (pad /
+           USB keyboard -> ps3input (or SDL_PSL1GHT) -> AC event) reached the
+           engine.  A boot log that has "first frame presented" but not this is
+           a working renderer with dead input; no "first frame presented" and no
+           this is a boot that never reached the loop. */
+        if(event.type == SDL_KEYDOWN || event.type == SDL_JOYBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONDOWN)
+        {
+            static bool input_logged = false;
+            if(!input_logged)
+            {
+                input_logged = true;
+                acps3_bootlogf("ACPS3-BOOT: first input event (SDL type %d)\n", (int)event.type);
+            }
+        }
+#endif
 
         EVENTDEBUG(int thres = 1; defformatstring(eb)("EVENT %d", event.type));
 
@@ -1425,7 +1475,16 @@ int main(int argc, char **argv)
     pushscontext(IEXC_CFG);
     persistidents = false;
 
+#ifdef PS3
+    /* Every init stage writes two lines: the engine's client log (which only
+       reaches RPCS3's TTY.log) and the boot log (file + UDP, the only channels
+       a console has -- src/ps3platform.cpp, acps3_bootlog).  A hardware boot
+       that stops between two stages is then attributable to the code in
+       between without a rebuild. */
+    #define initlog(s) (clientlogf("init: " s), acps3_bootlog("ACPS3-BOOT: init: " s "\n"))
+#else
     #define initlog(s) clientlogf("init: " s)
+#endif
 
     if(*stream_capabilities()) clientlogf("info: %s", stream_capabilities());
 
@@ -1701,6 +1760,13 @@ int main(int argc, char **argv)
     copystring(clientmap, initmap); // ac_complex for 1.0, ac_shine for 1.1, ..
 
     localconnect();
+#ifdef PS3
+    /* Past this point the map is loaded, every model and texture a client boots
+       with exists, and the failure modes left are all inside the frame loop.
+       "no line after this one" means localconnect() itself died -- the stage an
+       incomplete USRDIR data tree shows up in. */
+    acps3_bootlogf("ACPS3-BOOT: localconnect ok, map \"%s\" loaded\n", getclientmap());
+#endif
 
     if(initscript) execute(initscript);
 

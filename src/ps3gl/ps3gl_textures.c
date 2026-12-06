@@ -14,6 +14,25 @@
 
 #include <stdlib.h>
 
+/* The four mipmap minification codes of the RSX sampler.  PSL1GHT defines them
+ * in gcm_sys.h:384-389 with exactly these values; the desktop stub headers
+ * (src/ps3gl/host/rsx/gcm_sys.h, used by tools/tests/glshim_test.sh) predate
+ * this shim ever asking for a mip filter and only carry NEAREST/LINEAR, so the
+ * same source would not build for both targets.  Guarding here keeps the two in
+ * step without editing the stub. */
+#ifndef GCM_TEXTURE_NEAREST_MIPMAP_NEAREST
+#define GCM_TEXTURE_NEAREST_MIPMAP_NEAREST 3
+#endif
+#ifndef GCM_TEXTURE_LINEAR_MIPMAP_NEAREST
+#define GCM_TEXTURE_LINEAR_MIPMAP_NEAREST  4
+#endif
+#ifndef GCM_TEXTURE_NEAREST_MIPMAP_LINEAR
+#define GCM_TEXTURE_NEAREST_MIPMAP_LINEAR  5
+#endif
+#ifndef GCM_TEXTURE_LINEAR_MIPMAP_LINEAR
+#define GCM_TEXTURE_LINEAR_MIPMAP_LINEAR   6
+#endif
+
 /* ---------------------------------------------------------------- */
 /* Helpers                                                          */
 /* ---------------------------------------------------------------- */
@@ -33,7 +52,27 @@ static int level_dim(int d, int i)
 }
 
 /* Bytes of one A8R8G8B8 level. 64-bit: 4096*4096*4 = 64 MB does not fit a
- * uint32 shift-left, and a chain sum of levels surely does not. */
+ * uint32 shift-left, and a chain sum of levels surely does not.
+ *
+ * KNOWN GAP (found in W8-I, deliberately not changed here): the levels are
+ * packed tightly, but the RSX describes a *linear* (GCM_TEXTURE_FORMAT_LIN) mip
+ * chain from ONE width/height/pitch/offset and derives level N's address as
+ * base + base_pitch * (h0 + h1 + ... + h(N-1)).  Tight packing coincides with
+ * that only for level 1, so on hardware levels >= 2 are read from the wrong
+ * place.  The evolved reference port states the rule outright --
+ * vendor/samples/ps3gl-xash/ps3gl_textures.c: "LINEAR: ... every level uses the
+ * BASE pitch and only rows shrink -- NOT tightly packed, don't 'fix' it" -- and
+ * sizes a level as `(w0 * 4) * level_height` for exactly that reason.
+ *
+ * Changing the layout here also changes what ps3gl_texture_chain_bytes()
+ * returns, and tools/tests/glshim_test.c pins the tight model with three checks
+ * (13c: "the chain ends exactly where the last level's slot ends", "square
+ * chains are unchanged by the fix", "each level's first texel is at its slot
+ * offset").  A padded variant was built and measured in W8-I (110/3 on that
+ * suite) and produced frames indistinguishable from the tight one on the
+ * emulator, so it is a follow-up for the wave that owns both files, not a
+ * silent change bundled into a graphics fix.  See build-ps3-logs/w8i/REPORT.md
+ * §9 for the measurement and the patch. */
 static uint64_t level_bytes(int w, int h)
 {
     return (uint64_t)w * (uint64_t)h * 4u;
@@ -81,16 +120,51 @@ static uint64_t level_offset(const ps3gl_texture_t *t, int level)
     return off;
 }
 
+/* GL minification filter -> RSX sampler minification filter.
+ *
+ * The RSX (`rsxTextureFilter()`, GCM_TEXTURE_* in gcm_sys.h:384-389) has all
+ * six modes, so the mip filters map 1:1 and MUST NOT be folded onto their
+ * non-mip base: doing that makes the sampler read mip level 0 forever, so the
+ * complete mip chain this file uploads is dead weight and minified 3D textures
+ * thrash the RSX texture cache (ps3 skill §3 "Always upload full mipmap
+ * chains", §10 "Severe frame drops only in texture-heavy scenes", §11 #5).
+ * The chain is real: glTexImage2D accumulates `num_levels` (line ~433) and
+ * ps3gl_apply_textures() sets `maxlod = (num_levels - 1) << 8` (4.8 fixed
+ * point) plus `gcm_tex.mipmap = num_levels`.
+ *
+ * ps3gl_min_filter() below is the guard for the one case that is still not a
+ * mip filter: a texture whose min filter asks for mips but which only ever got
+ * level 0 (an "incomplete" texture in GL terms, which would sample black).
+ * There the base filter is used instead, which is exactly what the old
+ * collapsing did for every texture. */
 static uint16_t gcm_filter(GLenum f)
 {
     switch (f) {
     case GL_NEAREST:                return GCM_TEXTURE_NEAREST;
     case GL_LINEAR:                 return GCM_TEXTURE_LINEAR;
-    case GL_NEAREST_MIPMAP_NEAREST: return GCM_TEXTURE_NEAREST;
-    case GL_LINEAR_MIPMAP_NEAREST:  return GCM_TEXTURE_LINEAR;
-    case GL_NEAREST_MIPMAP_LINEAR:  return GCM_TEXTURE_NEAREST;
-    case GL_LINEAR_MIPMAP_LINEAR:   return GCM_TEXTURE_LINEAR;
+    case GL_NEAREST_MIPMAP_NEAREST: return GCM_TEXTURE_NEAREST_MIPMAP_NEAREST;
+    case GL_LINEAR_MIPMAP_NEAREST:  return GCM_TEXTURE_LINEAR_MIPMAP_NEAREST;
+    case GL_NEAREST_MIPMAP_LINEAR:  return GCM_TEXTURE_NEAREST_MIPMAP_LINEAR;
+    case GL_LINEAR_MIPMAP_LINEAR:   return GCM_TEXTURE_LINEAR_MIPMAP_LINEAR;
     default:                        return GCM_TEXTURE_LINEAR;
+    }
+}
+
+/* Sampler min filter that is safe for a texture with `levels` uploaded levels:
+ * a mip filter is only legal once there is something to interpolate between. */
+static uint16_t ps3gl_min_filter(uint8_t filter, uint8_t levels)
+{
+    if (levels > 1)
+        return filter;
+    switch (filter) {
+    case GCM_TEXTURE_NEAREST_MIPMAP_NEAREST:
+    case GCM_TEXTURE_NEAREST_MIPMAP_LINEAR:
+        return GCM_TEXTURE_NEAREST;
+    case GCM_TEXTURE_LINEAR_MIPMAP_NEAREST:
+    case GCM_TEXTURE_LINEAR_MIPMAP_LINEAR:
+        return GCM_TEXTURE_LINEAR;
+    default:
+        return filter;
     }
 }
 
@@ -668,7 +742,11 @@ void ps3gl_apply_textures(void)
             uint16_t maxlod = (uint16_t)(((t->num_levels ? t->num_levels : 1) - 1) << 8);
             rsxTextureControl(ctx, (u8)i, GCM_TRUE, 0, maxlod, GCM_TEXTURE_MAX_ANISO_1);
         }
-        rsxTextureFilter(ctx, (u8)i, 0, t->min_filter, t->mag_filter,
+        /* min filter keeps its mip mode whenever the chain can actually be
+         * sampled (see gcm_filter()/ps3gl_min_filter()); mag always does. */
+        rsxTextureFilter(ctx, (u8)i, 0,
+                         ps3gl_min_filter(t->min_filter, t->num_levels),
+                         t->mag_filter,
                          GCM_TEXTURE_CONVOLUTION_QUINCUNX);
         rsxTextureWrapMode(ctx, (u8)i, t->wrap_s, t->wrap_t,
                            GCM_TEXTURE_CLAMP_TO_EDGE,

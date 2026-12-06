@@ -46,6 +46,15 @@
 #include "AL/alc.h"
 #include "ps3audio.h"
 
+#if !defined(PS3AUDIO_HOST_NULL)
+/* ps3audio_device.c: cellAudio blocks the feeder has consumed.  Declared here
+   rather than in ps3audio.h because it exists only in the cellAudio build (the
+   host null build has no feeder) and this file is the only consumer: the feeder
+   thread itself must not printf (5.33 ms deadline, ps3 skill §6/§11 #6), so its
+   counters are reported from this thread. */
+extern unsigned ps3audio_dev_feeder_blocks(void);
+#endif
+
 #define OUT_RATE   ((float)PS3AUDIO_RATE)
 
 /* PCM byte order - the one assumption the mixer makes about it.
@@ -483,6 +492,7 @@ void ps3audio_pump(void)
 
 #ifndef PS3AUDIO_HOST_NULL
     static unsigned pumps;
+    static int idleWarned;
 #endif
 
     if(need > 0) written = ps3audio_render(need);
@@ -503,9 +513,23 @@ void ps3audio_pump(void)
             if(sources[s].id && sources[s].state == AL_PLAYING) playing++;
 
         ps3audio_dev_stats(&silent, &partial);
-        printf("audio: mixer: pump %u, %d sources playing, %d/%d frames mixed, ring %d/%d ahead, feeder silent %u short %u\n",
+        /* feeder blocks: the feeder itself may not printf (5.33 ms deadline,
+           ps3 skill §6/§11 #6), so the mixer answers "is the cellAudio port
+           really being clocked?" from its own thread instead.  Before W8-I this
+           was the feeder's "first block written" / "N blocks consumed" line. */
+        printf("audio: mixer: pump %u, %d sources playing, %d/%d frames mixed, ring %d/%d ahead, feeder blocks %u, silent %u short %u\n",
                (unsigned int)pumps, playing, written, need, available,
-               PS3AUDIO_MIXAHEAD_FRAMES, silent, partial);
+               PS3AUDIO_MIXAHEAD_FRAMES, ps3audio_dev_feeder_blocks(), silent, partial);
+
+        /* An empty ring with every block silent means the mixer is not being
+           pumped: the engine drives it from alcProcessContext() once per frame,
+           so this is the signature of a client that has not reached its frame
+           loop yet (or of a dead main thread).  Said once. */
+        if(!idleWarned && ps3audio_dev_ring_available() == 0 && silent == pumps)
+        {
+            idleWarned = 1;
+            printf("audio: mixer: ring has been empty for every pump so far - the engine is not calling alcProcessContext() yet\n");
+        }
     }
 #else
     (void)written;

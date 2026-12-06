@@ -78,6 +78,12 @@ resolution logic off-console.
     #endif
 #endif
 
+/* The prototypes below spell the platform's boolean type as `bool` (C++, where
+   this header started) and the C translation units that now include it for the
+   boot trace -- src/ps3video.c, src/ps3gl/ps3gl_main.c -- get it from here.
+   <stdbool.h> is a no-op in C++. */
+#include <stdbool.h>
+
 /* Default install directory of the game data on the console (see
    docs/packaging.md).  The engine-only .self lives in USRDIR next to the user's
    own AssaultCube 1.3.0.2 data, mirroring the AC3DS port. */
@@ -122,10 +128,33 @@ extern void acps3_platform_shutdown(void);
 /* True between init and shutdown. */
 extern bool acps3_platform_ready(void);
 
-/* PS3 only: append one line to /dev_hdd0/acps3-boot.log via cellFs, so a boot
-   that dies (or is refused) before any TTY/stdout exists still leaves a
-   trace readable from multiMan's file manager.  No-op off-console. */
+/* PS3 only: append one line to **three** files and mirror it as one UDP
+   datagram to ACPS3_UDPLOG_IP:ACPS3_UDPLOG_PORT, so a boot that dies (or that a
+   loader refuses before main) still leaves a trace:
+     * /dev_hdd0/acps3-boot.log            the documented path -- but the HDD
+                                          ROOT is not writable for an app:
+                                          cellFsOpen() there fails with
+                                          CELL_EACCES 0x80010029 (measured, see
+                                          build-ps3-logs/w8f2/NOTES.md);
+     * /dev_hdd0/tmp/acps3-boot.log        writable on every CFW/HEN install;
+     * <install root>/acps3-boot.log       the app's own directory
+                                          (/dev_hdd0/game/<TITLEID>/USRDIR/),
+                                          i.e. the one the user browses in
+                                          webMAN/multiMan's file manager;
+     * plus the UDP log, readable *live* from the PC with `nc -ul 18194`, the
+       only channel that survives a hard freeze.
+   Each path latches on its first failure, so an unwritable one costs a single
+   failed open and never touches the game.  The UDP sink comes up on the first
+   call, i.e. inside the pre-main constructor: SYSMODULE_NET + netInitialize()
+   + netSocket(SOCK_DGRAM) + a non-blocking/broadcast-enabled socket with
+   sin_len set.  Any failure permanently disables just the UDP half.  No-op
+   off-console. */
 extern void acps3_bootlog(const char *msg);
+
+/* printf-style acps3_bootlog(): one formatted line to the same two files and
+   the UDP sink.  Truncates at 255 bytes (a boot milestone is not an essay).
+   No-op off-console. */
+extern void acps3_bootlogf(const char *fmt, ...);
 
 /* "PS3 (PSL1GHT)" on the console, "host check" off-console.  For the boot log. */
 extern const char *acps3_platform_name(void);

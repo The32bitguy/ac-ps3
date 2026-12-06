@@ -505,6 +505,82 @@ void glStencilFuncSeparateATI(GLenum frontfunc, GLenum backfunc, GLint ref, GLui
 /* Clear                                                            */
 /* ---------------------------------------------------------------- */
 
+/* glClearColor() needs 0xAARRGGBB, which is NOT what ps3gl_pack_color() packs.
+ *
+ * ps3gl_pack_color() produces the vertex-colour byte order (R,G,B,A in memory,
+ * see ps3gl_draw.c's COLOR0 comment); rsxSetClearColor()'s register is
+ * 0xAARRGGBB.  Feeding the RGBA word straight in makes the RSX paint
+ * (G,B,A) instead of (R,G,B): measured twice, first in W8-G2
+ * (build-ps3-logs/w8g/REPORT.md §3-4: glClearColor(1,0,0,1) presents as
+ * (0,0,255)) and again here through the same probe.  AC clears to the map's fog
+ * colour, which is what turned every desert frame's sky into a saturated
+ * blue-violet (0x8099B3 -> (153,179,255) instead of (128,153,179)). */
+static uint32_t ps3gl_pack_clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
+{
+    uint32_t ri = (uint32_t)(r * 255.0f + 0.5f);
+    uint32_t gi = (uint32_t)(g * 255.0f + 0.5f);
+    uint32_t bi = (uint32_t)(b * 255.0f + 0.5f);
+    uint32_t ai = (uint32_t)(a * 255.0f + 0.5f);
+    if (ri > 255) ri = 255;
+    if (gi > 255) gi = 255;
+    if (bi > 255) bi = 255;
+    if (ai > 255) ai = 255;
+    return (ai << 24) | (ri << 16) | (gi << 8) | bi;
+}
+
+/* Point the RSX scissor at GL's scissor rectangle (or the whole surface when
+ * GL_SCISSOR_TEST is off) before a surface clear.
+ *
+ * The RSX surface clear IS clipped by the scissor rectangle: RPCS3's
+ * clear_surface() builds its VkClearRect from the scissor registers
+ * (VKGSRender.cpp, `std::tie(scissor_x, ...) = clip_region(...); VkClearRect
+ * region = {{scissor_x, scissor_y}, {scissor_w, scissor_h}}`), and the
+ * ps3recomp RSX engine documents the same hardware behaviour ("a scissored
+ * CLEAR_SURFACE clears only the scissor").  rsxClearSurface() itself only
+ * writes NV4097_SET_CLEAR (0x1D94) -- one method, no rectangle -- so the
+ * clipping has to come from the scissor register, which this shim tracks for
+ * draws (ps3gl_apply_states(), PS3GL_DIRTY_SCISSOR) but never emitted for a
+ * clear.  AC's water pass (src/rendergl.cpp:708-713: glScissor(...);
+ * glEnable(GL_SCISSOR_TEST); glClear(color|depth)) therefore wiped the whole
+ * frame it was drawing into.
+ *
+ * The value written here is exactly the one ps3gl_apply_states() would write,
+ * so the shim's dirty-flag bookkeeping stays valid and no restore is needed. */
+static void ps3gl_set_clear_scissor(gcmContextData *ctx)
+{
+    int x, y, w, h, surface_w, surface_h;
+
+    if (!ctx) return;
+
+    surface_w = (int)ps3gl.screen_w;
+    surface_h = (int)ps3gl.screen_h;
+    if (surface_w <= 0 || surface_h <= 0) return;
+
+    if (!ps3gl.rs.scissor_enable) {
+        rsxSetScissor(ctx, 0, 0, (uint16_t)surface_w, (uint16_t)surface_h);
+        return;
+    }
+
+    /* GL scissors are bottom-left origin; GCM is top-left. */
+    x = (int)ps3gl.rs.scissor_x;
+    y = (int)ps3gl.rs.scissor_y;
+    w = (int)ps3gl.rs.scissor_w;
+    h = (int)ps3gl.rs.scissor_h;
+    y = surface_h - y - h;
+
+    /* rsxSetScissor() takes unsigned coordinates: clamp to the surface instead
+     * of wrapping a negative rectangle into a full-screen one.  A rectangle
+     * that ends up empty clears nothing, which is what GL specifies. */
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w > surface_w - x) w = surface_w - x;
+    if (h > surface_h - y) h = surface_h - y;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+
+    rsxSetScissor(ctx, (uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h);
+}
+
 void glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
     if (!ps3gl_ptr) return;
@@ -512,7 +588,7 @@ void glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
     ps3gl.rs.clear_color_f[1] = g;
     ps3gl.rs.clear_color_f[2] = b;
     ps3gl.rs.clear_color_f[3] = a;
-    ps3gl.rs.clear_color = ps3gl_pack_color(r, g, b, a);
+    ps3gl.rs.clear_color = ps3gl_pack_clear_color(r, g, b, a);
 }
 
 void glClearDepth(GLclampd depth)
@@ -548,6 +624,10 @@ void glClear(GLbitfield mask)
 
     ps3gl_fifo_guard("clear");
     ps3gl_fifo_trace("clear");
+
+    /* GL's clear is clipped by the scissor rectangle; the RSX clear is too,
+     * but only through the scissor register (see above). */
+    ps3gl_set_clear_scissor(ctx);
 
     rsxSetClearColor(ctx, ps3gl.rs.clear_color);
     /* Z24S8 packed into one word: depth in the top 24 bits, stencil in the low

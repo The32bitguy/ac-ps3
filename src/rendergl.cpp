@@ -1109,10 +1109,283 @@ static void ps3perf_frame(int elapsed, float drawms)
 #endif
 #endif
 
+#ifdef PS3
+/* ---- known-colour probe (W8-G2 diagnostics) -----------------------------
+ *
+ * The frame dump reads the RSX colour buffer straight out of RSX memory, and
+ * the emulator's window is fed from the same bytes, so a dump cannot tell "the
+ * readback swaps channels" from "the renderer writes swapped channels" on its
+ * own.  This probe breaks the tie with geometry whose colour is chosen here,
+ * not by AC, and lays it out at fixed screen positions so a dumped PNG can be
+ * read numerically:
+ *
+ *   ps3glprobe 1   clear the frame to pure red through glClearColor() and draw
+ *                  nothing else -- the clear-colour leg on its own.
+ *   ps3glprobe 2   draw the probe over the finished frame (scene + HUD stay
+ *                  visible):
+ *                    y  20..140  eight solid bars, red/green/blue/white with
+ *                                GL_CULL_FACE off, then red/green with it on in
+ *                                AC's HUD winding, then red/green in the
+ *                                opposite winding.  Tests the immediate-mode
+ *                                vertex colour path and whether the HUD's
+ *                                winding survives culling.
+ *                    y 160..280  a 4x1 RGBA texture (red, green, blue, white)
+ *                                stretched over four blocks with a white vertex
+ *                                colour.  Tests the texture upload + sampler
+ *                                path, which is what every world surface uses.
+ *                    y 300..460  AC's own draw_text() on a black backdrop --
+ *                                the same call the HUD, console and scoreboard
+ *                                make.
+ *                  Read the block centres out of the dump: virtual 640x480 maps
+ *                  to the frame, so bar i is at x = (i + 0.5) * w / 8, y = 0.17h,
+ *                  texel i at x = (i + 0.5) * w / 4, y = 0.46h, and the text
+ *                  occupies y = 0.62h..0.96h on the left.
+ *   ps3glprobe 3   both of the above.
+ *
+ * Off by default; it draws nothing unless the cvar is non-zero.  Measured
+ * results and what they ruled in/out: docs/renderer-integration.md §14. */
+VAR(ps3glprobe, 0, 0, 15);
+
+/* --- does gl_drawhud() put anything on the screen? -----------------------
+ *
+ * The HUD is drawn before the probe's own geometry, so the dump cannot say
+ * whether it contributed anything.  Measure it: read the whole colour buffer
+ * immediately before and immediately after gl_drawhud(), and log how many
+ * pixels changed, how many are bright, and how many batches the shim submitted
+ * for each call.  "HUD draws nothing" then separates cleanly into
+ *   - no new batches   -> AC's HUD code took an early exit, or
+ *   - new batches, no changed pixels -> the geometry is submitted and lost in
+ *     the shim (cull / blend / depth / texture), which is a ps3gl bug.
+ * Probe bit 8. */
+static void ps3gl_probe_hud_scan(int pass)
+{
+    static uchar *frame[2] = { NULL, NULL };
+    const ps3gl_stats_t *st;
+    uint32_t w = (uint32_t)ps3gl.screen_w, h = (uint32_t)ps3gl.screen_h;
+    uint32_t n, i;
+    int bright = 0;
+    uchar *buf;
+
+    if(!w || !h) { acps3_log("[ps3glprobe] hud scan: no screen size\n"); return; }
+    if(!frame[pass])
+    {
+        frame[pass] = (uchar *)malloc((size_t)w * h * 3);
+        if(!frame[pass]) { acps3_log("[ps3glprobe] hud scan: no buffer\n"); return; }
+    }
+    buf = frame[pass];
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGB, GL_UNSIGNED_BYTE, buf);
+
+    n = w * h;
+    for(i = 0; i < n; i++)
+        if(buf[i * 3] > 200 || buf[i * 3 + 1] > 200 || buf[i * 3 + 2] > 200) bright++;
+
+    st = ps3gl_stats();
+    if(pass == 0)
+    {
+        acps3_log("[ps3glprobe] hud pre : bright %d/%u, draws %u verts %u, player %d\n",
+                  bright, n, (unsigned)st->array_draws, (unsigned)st->verts,
+                  player1 ? (int)player1->state : -1);
+        return;
+    }
+
+    {
+        uint32_t changed = 0;
+        int pre_bright = 0;
+        for(i = 0; i < n; i++)
+        {
+            if(frame[0][i * 3] != buf[i * 3] ||
+               frame[0][i * 3 + 1] != buf[i * 3 + 1] ||
+               frame[0][i * 3 + 2] != buf[i * 3 + 2]) changed++;
+            if(frame[0][i * 3] > 200 || frame[0][i * 3 + 1] > 200 ||
+               frame[0][i * 3 + 2] > 200) pre_bright++;
+        }
+        acps3_log("[ps3glprobe] hud post: bright %d/%u (pre %d), changed %u/%u, "
+                  "draws %u verts %u, player %d\n",
+                  bright, n, pre_bright, changed, n,
+                  (unsigned)st->array_draws, (unsigned)st->verts,
+                  player1 ? (int)player1->state : -1);
+    }
+}
+
+static void ps3gl_probe_overlay()
+{
+    /* bar:  colour         alpha cull  reversed winding */
+    struct { int r, g, b, a, cull, rev; } bars[10] = {
+        { 255,   0,   0, 255, 0, 0 },   /* 0  red                      */
+        {   0, 255,   0, 255, 0, 0 },   /* 1  green                    */
+        {   0,   0, 255, 255, 0, 0 },   /* 2  blue                     */
+        { 255, 255, 255, 255, 0, 0 },   /* 3  white                    */
+        { 255,   0,   0, 255, 1, 0 },   /* 4  red, cull on, AC winding */
+        {   0, 255,   0, 255, 1, 0 },   /* 5  green, cull on, AC wind. */
+        { 255,   0,   0, 255, 1, 1 },   /* 6  red, cull on, reversed   */
+        {   0, 255,   0, 255, 1, 1 },   /* 7  green, cull on, reversed */
+        { 255,   0,   0, 255, 0, 0 },   /* 8  red, BLEND on, alpha 255 */
+        { 255,   0,   0, 128, 0, 0 }    /* 9  red, BLEND on, alpha 128 */
+    };
+    /* A 64x64 power-of-two RGBA texture with four 16x64 columns -- the same
+     * shape as every AC texture the world pass uploads, so a failure here is a
+     * statement about the real texture path and not about an odd size. */
+    static uchar texels[64 * 64 * 4];
+    static int texels_ready = 0;
+    static GLuint probe_tex = 0;
+    int i;
+
+    glDisable(GL_FOG);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, 640, 480, 0, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    /* --- vertex colour leg ------------------------------------------------ */
+    glDisable(GL_TEXTURE_2D);
+    for(i = 0; i < 10; i++)
+    {
+        float x0 = 640.0f * i / 10.0f, x1 = 640.0f * (i + 1) / 10.0f;
+        if(bars[i].cull) glEnable(GL_CULL_FACE);
+        else             glDisable(GL_CULL_FACE);
+        /* Bars 8 and 9 exercise the blend state AC's HUD and text depend on:
+         * SRC_ALPHA / ONE_MINUS_SRC_ALPHA, first fully opaque, then 50 %. */
+        if(i >= 8)
+        {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        }
+        else glDisable(GL_BLEND);
+        glColor4ub((uchar)bars[i].r, (uchar)bars[i].g, (uchar)bars[i].b,
+                   (uchar)bars[i].a);
+        glBegin(GL_QUADS);
+        if(bars[i].rev)
+        {
+            glVertex2f(x0,  20); glVertex2f(x0, 140);
+            glVertex2f(x1, 140); glVertex2f(x1,  20);
+        }
+        else
+        {
+            glVertex2f(x0,  20); glVertex2f(x1,  20);
+            glVertex2f(x1, 140); glVertex2f(x0, 140);
+        }
+        glEnd();
+    }
+    glDisable(GL_BLEND);
+
+    /* --- texture leg ----------------------------------------------------- */
+    if(!texels_ready)
+    {
+        int x, y;
+        static const uchar cols[4][4] = {
+            { 255,   0,   0, 255 },   /* red   */
+            {   0, 255,   0, 255 },   /* green */
+            {   0,   0, 255, 255 },   /* blue  */
+            { 255, 255, 255, 255 }    /* white */
+        };
+        for(y = 0; y < 64; y++)
+            for(x = 0; x < 64; x++)
+            {
+                const uchar *c = cols[x / 16];
+                uchar *p = texels + ((size_t)y * 64 + (size_t)x) * 4;
+                p[0] = c[0]; p[1] = c[1]; p[2] = c[2]; p[3] = c[3];
+            }
+        texels_ready = 1;
+    }
+    if(!probe_tex)
+    {
+        glGenTextures(1, &probe_tex);
+        glBindTexture(GL_TEXTURE_2D, probe_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    }
+    glEnable(GL_TEXTURE_2D);
+    glDisable(GL_CULL_FACE);
+    glBindTexture(GL_TEXTURE_2D, probe_tex);
+    /* MODULATE with a white vertex colour: the output is the texel itself. */
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glColor3ub(255, 255, 255);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.02f, 0.5f); glVertex2f(0,   160);
+    glTexCoord2f(0.98f, 0.5f); glVertex2f(640, 160);
+    glTexCoord2f(0.98f, 0.5f); glVertex2f(640, 280);
+    glTexCoord2f(0.02f, 0.5f); glVertex2f(0,   280);
+    glEnd();
+
+    /* --- text leg -------------------------------------------------------- */
+    glDisable(GL_TEXTURE_2D);
+    glColor3ub(0, 0, 0);
+    glBegin(GL_QUADS);
+    glVertex2f(0, 300); glVertex2f(640, 300);
+    glVertex2f(640, 460); glVertex2f(0, 460);
+    glEnd();
+
+    if(curfont && curfont->tex)
+    {
+        glEnable(GL_TEXTURE_2D);
+        glEnable(GL_BLEND);
+        /* Two text legs, because AC's HUD wraps its drawing in exactly this
+         * sequence and the HUD is what is missing on screen:
+         *   y 320  plain: the ortho above is all it needs
+         *   y 370  HUD-shaped: glPushMatrix + glLoadIdentity + a fresh
+         *          glOrtho on VIRTW/VIRTH + glScalef(1,1,1), then pop.  If this
+         *          one vanishes while the first stays, the matrix stack (not
+         *          the text path) is what the HUD dies on. */
+        draw_text("PS3 TEXT PROBE 0123", 20, 320, 255, 255, 255, 255);
+
+        glPushMatrix();
+        glLoadIdentity();
+        glOrtho(0, VIRTW * 2, VIRTH * 2, 0, -1, 1);
+        glScalef(1.0, 1.0, 1.0);
+        draw_text("the quick brown fox 789", 40, 740, 255, 255, 0, 255);
+        glPopMatrix();
+    }
+
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_FOG);
+}
+#endif
+
 void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
 {
 #if defined(PS3) && PS3_FRAMESTATS
     unsigned long long ps3perf_start = acps3_microseconds();
+#endif
+#ifdef PS3
+    /* The HUD, the menus, the console and the scoreboard are all drawn in AC's
+     * virtual screen space, whose width is `VIRTW = screenw * VIRTH / screenh`
+     * (src/main.cpp:updatescreensize(), VIRTH is the 1800 of protos.h).
+     *
+     * On PS3 the `#ifdef PS3` arm of setupscreen() returns as soon as ps3gl is
+     * up (docs/renderer-integration.md §1.1), i.e. *before* the call to
+     * updatescreensize() at the end of that function, so VIRTW keeps its
+     * zero initialisation (src/rendertext.cpp:5).  Every glOrtho the HUD builds
+     * is then glOrtho(0, 0, 1800, 0, -1, 1): a zero-width projection, so the
+     * HUD's geometry is submitted and cannot rasterise (measured: gl_drawhud()
+     * submits 457 vertices and changes 0 of 921600 pixels, while the same
+     * immediate-mode path paints fine when the prober supplies its own ortho).
+     *
+     * Recompute it here, where the frame size is known, instead of in the file
+     * that owns setupscreen(): the expression is the one main.cpp uses, and the
+     * `<= 0` test makes it a no-op the moment that call site is fixed.
+     * docs/renderer-integration.md §14, build-ps3-logs/w8g/REPORT.md §5. */
+    if(VIRTW <= 0 && h > 0)
+        VIRTW = w * VIRTH / h;
+    if(ps3glprobe & 1)
+    {
+        /* Clear-colour probe: nothing else touches the framebuffer, so the
+         * dumped pixel is exactly (R,G,B) = (255,0,0) iff the clear colour and
+         * the readback agree. */
+        glClearColor(1, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        return;
+    }
 #endif
     extern int mapoverride_nostencilshadows, mapoverride_nowaterreflect;
     effective_stencilshadow = mapoverride_nostencilshadows && !ignoreoverride_nostencilshadows ? 0 : stencilshadow;
@@ -1134,6 +1407,19 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     float fogc[4] = { (fogcolour>>16)/256.0f, ((fogcolour>>8)&255)/256.0f, (fogcolour&255)/256.0f, 1.0f },
           wfogc[4] = { hdr.watercolor[0]/255.0f, hdr.watercolor[1]/255.0f, hdr.watercolor[2]/255.0f, 1.0f };
     glFogfv(GL_FOG_COLOR, fogc);
+    /* The clear colour is the map's fog colour, i.e. the sky/background where
+     * nothing else is drawn, so its channel order is visible on every frame.
+     *
+     * W8-G2 had to rotate the arguments here (`glClearColor(1, fogc[0],
+     * fogc[1], fogc[2])` on PS3) because ps3gl_states.c packed 0xRRGGBBAA and
+     * handed that to rsxSetClearColor(), whose register is 0xAARRGGBB: red came
+     * out blue and every frame's background carried a purple cast
+     * (build-ps3-logs/w8g/REPORT.md §3-4).  The shim now packs AARRGGBB itself
+     * (ps3gl_states.c:ps3gl_pack_clear_color(), W8-I), so that workaround is
+     * gone -- keeping it would swap the channels the other way.
+     *
+     * Stays unrotated so `ps3glprobe 1`, which clears to
+     * glClearColor(1,0,0,1), keeps reporting the shim's own order. */
     glClearColor(fogc[0], fogc[1], fogc[2], 1.0f);
 
     glMatrixMode(GL_PROJECTION);
@@ -1254,12 +1540,69 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     tagclipcubes.setsize(0);
 
     extern vector<vertex> verts;
+#ifdef PS3
+    if(ps3glprobe & 8) ps3gl_probe_hud_scan(0);
+#endif
     gl_drawhud(w, h, int(curfps + 0.5f), nquads, verts.length(), underwater, elapsed);
+#ifdef PS3
+    if(ps3glprobe & 8) ps3gl_probe_hud_scan(1);
+#endif
 
     glEnable(GL_CULL_FACE);
     glEnable(GL_FOG);
 
     undodynlights();
+
+#ifdef PS3
+    /* Vertex-path probe: six known colours drawn after the scene and the HUD,
+     * so their pixels in the dump answer "does the vertex colour survive the
+     * shim + the readback".  See ps3gl_probe_bars(). */
+    if(ps3glprobe & 2)
+    {
+        ps3gl_probe_overlay();
+        glClearColor(0, 0, 0, 1);   /* leave the next clear predictable */
+    }
+    {
+        /* One line per run: the probe is driven by a cvar in config/autoexec.cfg,
+         * and a cvar that silently did not apply looks exactly like "the client
+         * ignores the probe".  docs/renderer-integration.md §14. */
+        static int probe_logged = 0;
+        static int probe_frame = 0;
+        if(!probe_logged)
+        {
+            probe_logged = 1;
+            acps3_log("[ps3glprobe] ps3glprobe=%d\n", ps3glprobe);
+        }
+        /* Every 240 frames: which fragment program the batches actually
+         * selected, straight out of the shim's own counters.  "The world is
+         * lit with overbright2x" then stops being an assertion about the
+         * registry and becomes a count.  */
+        if(++probe_frame % 240 == 0)
+        {
+            const ps3gl_stats_t *st = ps3gl_stats();
+            int k;
+            char counts[160];
+            size_t used = 0;
+            counts[0] = 0;
+            for(k = 0; k < PS3GL_MAX_PROGRAMS; k++)
+            {
+                int n;
+                if(!st->texenv_keys[k]) continue;
+                n = snprintf(counts + used, sizeof(counts) - used, "%s%s=%u",
+                             used ? " " : "",
+                             ps3gl_shader_key_name(k), (unsigned)st->texenv_keys[k]);
+                if(n < 0 || (size_t)n >= sizeof(counts) - used) break;
+                used += (size_t)n;
+            }
+            acps3_log("[ps3glprobe] frame %d: draws %u verts %u fallbacks %u "
+                      "virt %dx%d screen %ux%u keys: %s\n",
+                      probe_frame, (unsigned)st->array_draws, (unsigned)st->verts,
+                      (unsigned)st->texenv_unknown, VIRTW, VIRTH,
+                      (unsigned)ps3gl.screen_w, (unsigned)ps3gl.screen_h,
+                      counts[0] ? counts : "(none)");
+        }
+    }
+#endif
 
 #if defined(PS3) && PS3_FRAMESTATS
     ps3perf_frame(elapsed, float(acps3_microseconds() - ps3perf_start) / 1000.0f);
