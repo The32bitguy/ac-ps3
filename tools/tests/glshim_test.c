@@ -293,7 +293,17 @@ int main(void)
         check(strstr(exts, "GL_ARB_fragment_program") == NULL,
               "does not advertise ARB_fragment_program (water stays gated)");
     }
+    /* W8-N pinned check: ps3gl_begin_frame() must re-arm *every* raster state
+     * group.  ps3gl_apply_states() only emits a register when its field changed,
+     * so a group marked clean at the end of one frame is never re-sent in the
+     * next -- and if the hardware's copy of that register drifted (a dropped
+     * command, a group the client never touched again), every fragment of the
+     * new frame is rejected by a test the shim believes is disabled.  That is
+     * what made 1450 array draws a frame produce the clear colour alone (W8-N). */
+    ps3gl.dirty = 0;   /* what the end of a frame leaves behind */
     ps3gl_begin_frame();
+    check(ps3gl.dirty == PS3GL_DIRTY_ALL,
+          "begin_frame re-arms every raster state group (W8-N frame resync)");
     check(ps3gl_matrix_depth(GL_MODELVIEW) == 0, "modelview stack starts at depth 0");
     check(ps3gl_matrix_depth(GL_PROJECTION) == 0, "projection stack starts at depth 0");
 
