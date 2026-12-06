@@ -207,9 +207,9 @@ layout, Type `0x00000001`, EBOOT entry `NPDRM SELF`, no leading slashes.
 
 ```text
 ac-ps3-1.0.0-engine-only.zip   6 408 488 bytes, 11 entries
-sha256  9fcc9db02bea5da85996c74efa8d465c19f344286f73bf6d76ebc65547342a47
+sha256  adc0a27f014ea30d541248630783a062e3a2729db9ece0763d91b19766226246
 gate    PASS, all three rules live (path, name, hash) + post-zip check PASS
-pkgs    ACPS30001.pkg 1 745 424 B  sha256 d0a4cc0279bb96e31a71023acd2f9ca3b87c6e144526a02c60678fdde3892
+pkgs    ACPS30001.pkg 1 745 424 B  sha256 7784be2f56582afa1fbd40adafceed6d6927ffdf7d14ac22e863314db1d41724
         ACPS30002.pkg   538 208 B  sha256 d5d3867eec9774a6e429597c4828e38376ad6e85533620e6db797f3c5af5d2de
         raw `pkg` output (NO package_finalize), like the hardware-verified
         ioquake3 PKGs: Type=0x00000001, EBOOT entry = NPDRM SELF, content-id
