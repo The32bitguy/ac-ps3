@@ -1126,6 +1126,161 @@ static void ps3perf_frame(int elapsed, float drawms)
 #endif
 #endif
 
+/* ======================================================================== */
+/* W8-M frame probes -- these two build for the host as well as the console  */
+/* ======================================================================== */
+/* The host client renders the same frame through real GL, so it is the
+ * control: the same line printed there says what the console's numbers *should*
+ * be.  That is the comparison W8-L could not make (its probe read the stored
+ * MVP diagonal, and `mv[5] = sin(pitch)*cos(yaw)` is legitimately 0 for a level
+ * camera -- see build-ps3-logs/w8m/REPORT.md §2).  The rest of this section,
+ * below, is console-only. */
+/* `ps3glprobe` bits: 1 clear-colour probe, 2 known-colour overlay, 4 matrix
+ * dump (host + console), 8 HUD census, 16 frame grid + texture bindings. */
+VAR(ps3glprobe, 0, 0, 63);
+
+#ifdef PS3
+#define W8M_LOG acps3_log
+#else
+#define W8M_LOG printf
+#endif
+
+/* --- the matrices the world pass really hands the renderer (W8-M) ----------
+ *
+ *   [ps3mx] frame 12 1280x720 pitch -3.0 yaw 137.0 eye 512.3 612.7 8.1
+ *   [ps3mx]   proj 1.00000 1.77778 ... | vp 0 0 1280 720
+ *   [ps3mx]   mv <16 floats, column-major as GL stores them>
+ *   [ps3mx]   rows 1.000000 1.000000 1.000000 | det -1.000000
+ *
+ * `rows` are the lengths of the three model-view basis rows: a rigid view
+ * matrix has three unit rows and |det| = 1 (the sign is negative because
+ * transplayer() ends in glScalef(1,-1,1)).  A collapsed stack prints 0/0/1.
+ * ps3glprobe 4 turns it on; 12 frames per run is plenty. */
+static void ps3gl_matrix_probe(int w, int h)
+{
+    static int frames = 0;
+    GLfloat mv[16], pj[16];
+    GLint vp[4];
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, det;
+    int i;
+
+    if(!(ps3glprobe & 4) || frames >= 12) return;
+    frames++;
+
+    glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+    glGetFloatv(GL_PROJECTION_MATRIX, pj);
+    glGetIntegerv(GL_VIEWPORT, vp);
+
+    for(i = 0; i < 3; i++)
+    {
+        r0 += mv[i] * mv[i];
+        r1 += mv[4 + i] * mv[4 + i];
+        r2 += mv[8 + i] * mv[8 + i];
+    }
+    r0 = sqrtf(r0); r1 = sqrtf(r1); r2 = sqrtf(r2);
+    det = mv[0] * (mv[5] * mv[10] - mv[6] * mv[9])
+        - mv[4] * (mv[1] * mv[10] - mv[2] * mv[9])
+        + mv[8] * (mv[1] * mv[6]  - mv[2] * mv[5]);
+
+    W8M_LOG("[ps3mx] frame %d %dx%d pitch %.1f yaw %.1f eye %.1f %.1f %.1f\n",
+            frames, w, h, camera1->pitch, camera1->yaw,
+            camera1->o.x, camera1->o.y, camera1->o.z);
+    W8M_LOG("[ps3mx]   proj %.5f %.5f %.5f %.5f %.5f %.5f | vp %d %d %d %d\n",
+            pj[0], pj[5], pj[10], pj[11], pj[14], pj[15],
+            (int)vp[0], (int)vp[1], (int)vp[2], (int)vp[3]);
+    W8M_LOG("[ps3mx]   mv %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f "
+            "%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n",
+            mv[0], mv[1], mv[2], mv[3], mv[4], mv[5], mv[6], mv[7],
+            mv[8], mv[9], mv[10], mv[11], mv[12], mv[13], mv[14], mv[15]);
+    W8M_LOG("[ps3mx]   rows %.6f %.6f %.6f | det %.6f\n", r0, r1, r2, det);
+}
+
+/* --- how far does the frame's own CLEAR reach? (W8-M) ---------------------
+ *
+ * `ps3glprobe 1` clears to red and returns, which answers "is the clear colour
+ * right" but not "how much of the surface it covered" -- and it clears *before*
+ * the frame's own clear, so anything it paints is cleared over anyway.
+ *
+ * `ps3glclearprobe 1` replaces the frame's own clear colour with pure red and
+ * lets the frame render normally, so the dump becomes a diagram:
+ *   red   = the clear reached this pixel and no geometry covered it
+ *   scene = geometry (world, sky, HUD)
+ *   black = the surface was never written -- neither cleared nor drawn
+ * Bit 2 adds a second clear at the very end of the frame, in green: if that one
+ * lands the whole clear path works end-to-end and everything under it was really
+ * drawn.  Measured: build-ps3-logs/w8m/REPORT.md §2. */
+/* --- where do the world's vertices land in clip space? (W8-M) --------------
+ *
+ * The renderer hands the RSX ~10 000 array draws a frame and the frame stays the
+ * clear colour, while the matrix stacks and the viewport are provably correct
+ * (ps3gl_matrix_probe, and the shim's own `world mvp` line).  That leaves two
+ * possibilities, and they are one measurement apart: the vertices are off
+ * screen (a transform problem) or they are on screen and the rasteriser drops
+ * them (an attribute/state problem).  So transform the world's own vertex array
+ * on the CPU with AC's own proj*mv and count how many land inside the clip
+ * volume:
+ *
+ *   [ps3ndc] frame 12: 9059 verts, w<=0 0, inside 8731 (96.4%), ndc x -1.02..1.00
+ *           y -1.00..0.97 z -0.99..0.99 | first v (512.0 512.0 8.5) -> (0.12 -0.31 0.98)
+ *
+ * `inside` near 0 means the transform the client believes it is drawing with
+ * puts the map nowhere near the screen.  `inside` near 100% with a blank frame
+ * means the geometry reaches the RSX and cannot be rasterised there.
+ *
+ * ps3glprobe 32; printed for the first 6 frames of a run. */
+static void ps3gl_ndc_probe(int w, int h)
+{
+    extern vector<vertex> verts;
+    extern glmatrixf mvmatrix, projmatrix;
+    static int frames = 0;
+    glmatrixf mvp;
+    int i, n, inside = 0, behind = 0, nan = 0;
+    float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f };
+    float fndc[3] = { 0, 0, 0 };
+    const vertex *fv;
+
+    if(!(ps3glprobe & 32) || frames >= 6) return;
+    frames++;
+
+    n = verts.length();
+    if(n <= 0) return;
+    mvp.mul(projmatrix, mvmatrix);
+    fv = verts.getbuf();
+
+    for(i = 0; i < n; i++)
+    {
+        const vertex &p = fv[i];
+        float cx = mvp.v[0] * p.x + mvp.v[4] * p.y + mvp.v[8] * p.z + mvp.v[12],
+              cy = mvp.v[1] * p.x + mvp.v[5] * p.y + mvp.v[9] * p.z + mvp.v[13],
+              cz = mvp.v[2] * p.x + mvp.v[6] * p.y + mvp.v[10] * p.z + mvp.v[14],
+              cw = mvp.v[3] * p.x + mvp.v[7] * p.y + mvp.v[11] * p.z + mvp.v[15];
+        float ndc[3];
+        int a, ok = 1;
+
+        if(cx != cx || cy != cy || cz != cz || cw != cw) { nan++; continue; }
+        if(cw <= 0.0f) { behind++; continue; }
+        ndc[0] = cx / cw; ndc[1] = cy / cw; ndc[2] = cz / cw;
+        for(a = 0; a < 3; a++)
+        {
+            if(ndc[a] < mn[a]) mn[a] = ndc[a];
+            if(ndc[a] > mx[a]) mx[a] = ndc[a];
+            if(ndc[a] < -1.0f || ndc[a] > 1.0f) ok = 0;
+        }
+        if(ok) inside++;
+        if(i == 0) { fndc[0] = ndc[0]; fndc[1] = ndc[1]; fndc[2] = ndc[2]; }
+    }
+
+    W8M_LOG("[ps3ndc] frame %d %dx%d: %d verts, w<=0 %d, nan %d, inside %d (%.1f%%), "
+            "ndc x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f | first v (%.1f %.1f %.1f) -> "
+            "(%.2f %.2f %.2f)\n",
+            frames, w, h, n, behind, nan, inside,
+            n ? 100.0 * (double)inside / (double)n : 0.0,
+            mn[0], mx[0], mn[1], mx[1], mn[2], mx[2],
+            fv[0].x, fv[0].y, fv[0].z, fndc[0], fndc[1], fndc[2]);
+}
+
+VARP(ps3glclearprobe, 0, 0, 3);
+
 #ifdef PS3
 /* ---- known-colour probe (W8-G2 diagnostics) -----------------------------
  *
@@ -1161,7 +1316,6 @@ static void ps3perf_frame(int elapsed, float drawms)
  *
  * Off by default; it draws nothing unless the cvar is non-zero.  Measured
  * results and what they ruled in/out: docs/renderer-integration.md §14. */
-VAR(ps3glprobe, 0, 0, 31);
 
 /* --- does gl_drawhud() put anything on the screen? -----------------------
  *
@@ -1307,6 +1461,11 @@ static void ps3gl_probe_grid(const char *tag)
     size_t used;
 
     if(!w || !h || reported >= 8) return;
+    /* W8-M: sample the frame the parity harness measures, not the one during
+     * the map load.  Full-frame glReadPixels twice per frame is also heavy
+     * enough to change what the frame contains, so this probe is diagnostic
+     * only -- never leave it on in a measurement run. */
+    if(ps3gl_stats()->frame < 90) return;
     ps3gl_dump_tex_bindings();
     if(!buf)
     {
@@ -1611,7 +1770,8 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
      *
      * Stays unrotated so `ps3glprobe 1`, which clears to
      * glClearColor(1,0,0,1), keeps reporting the shim's own order. */
-    glClearColor(fogc[0], fogc[1], fogc[2], 1.0f);
+    if(ps3glclearprobe) glClearColor(1, 0, 0, 1);   /* W8-M clear-extent probe */
+    else glClearColor(fogc[0], fogc[1], fogc[2], 1.0f);
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
@@ -1631,6 +1791,7 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
 
     transplayer();
     readmatrices();
+    ps3gl_matrix_probe(w, h);   /* W8-M: host control and console print the same line */
 
     if(!underwater && effective_waterreflect)
     {
@@ -1689,6 +1850,14 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     setuptmu(0, "T * P x 2");
 
     renderstrips();
+    ps3gl_ndc_probe(w, h);
+#ifdef PS3
+    /* W8-M: the texture census has to be taken *here*, between the world's
+     * own draws, not after the frame -- after the frame AC has unbound
+     * everything and the dump says "no texture bound" about a pass that
+     * just sampled two.  Prints for the first three frames. */
+    if(ps3glprobe & 16) ps3gl_dump_tex_bindings();
+#endif
 
 
     xtraverts = 0;
@@ -1809,6 +1978,21 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
                       (unsigned)ps3gl.screen_w, (unsigned)ps3gl.screen_h,
                       counts[0] ? counts : "(none)");
         }
+    }
+#endif
+
+#ifdef PS3
+    /* End-of-frame clear probe (W8-M), see ps3glclearprobe: issued after the
+     * world, the sky and the HUD are queued, so a dump that shows this colour
+     * proves the whole clear path (glClear -> rsxSetClearColor/rsxClearSurface
+     * -> the surface the readback reads) works end to end. */
+    if(ps3glclearprobe & 2)
+    {
+        static int once = 0;
+        glClearColor(0, 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glClearColor(1, 0, 0, 1);
+        if(!once) { once = 1; acps3_log("[ps3glprobe] end-of-frame clear: green, full surface\n"); }
     }
 #endif
 

@@ -309,6 +309,24 @@ static void ps3video_set_render_target(int index)
     sf.x      = 0;
     sf.y      = 0;
 
+    /* The surface is the one thing a frame cannot be blamed on the shim for, so
+     * print exactly what the RSX was told for the first two frames (W8-M).  A
+     * surface whose height is half the display's shows up here and nowhere
+     * else: the draws succeed, the clear succeeds, and the bottom half of the
+     * screen is never written by anything. */
+    {
+        static int surface_reports = 0;
+        if (surface_reports < 2) {
+            surface_reports++;
+            printf("[ps3video] surface[%d]: %ux%u at %u,%u pitch %u offset 0x%x, "
+                   "depth Z24S8 pitch %u offset 0x%x\n",
+                   index, (unsigned)sf.width, (unsigned)sf.height,
+                   (unsigned)sf.x, (unsigned)sf.y, (unsigned)sf.colorPitch[0],
+                   (unsigned)sf.colorOffset[0], (unsigned)sf.depthPitch,
+                   (unsigned)sf.depthOffset);
+        }
+    }
+
     rsxSetSurface(s_ctx, &sf);
 }
 

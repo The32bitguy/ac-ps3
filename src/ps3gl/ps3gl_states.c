@@ -96,13 +96,15 @@ static void w8k_frame_check(void)
             }
             used = (size_t)snprintf(line, sizeof(line),
                         "[ps3glw8k] frame %u: ended %s/%s, "
-                        "clears %u (%u scissored), zdepth %.2f, small vp %u/%u  ",
+                        "clears %u (%u scissored), zdepth %.2f, small vp %u/%u, "
+                        "clear[%08x]  ",
                         (unsigned)w8k_last_frame,
                         lv < 0 ? "vp(none)" : "vp",
                         ls < 0 ? "scissor(none)" : "scissor",
                         w8k_clears, w8k_clear_scissored,
                         (double)ps3gl.rs.clear_depth,
-                        w8k_small_vp, w8k_vp_total);
+                        w8k_small_vp, w8k_vp_total,
+                        (unsigned)ps3gl.rs.clear_color);
             if (lv >= 0) used += (size_t)snprintf(line + used, sizeof(line) - used,
                         "endV%dX%d+%d+%d ", w8k_ev[lv].a, w8k_ev[lv].b,
                         w8k_ev[lv].c, w8k_ev[lv].d);

@@ -43,6 +43,7 @@
 #
 #     // ac-ps3 rpcs3-stage-data: client startup settings
 #     dynshadow 0
+#     fpsrange 30 200
 #
 # `dynshadow 0` is not cosmetic: with dynamic model shadows on (AC's default is
 # 40), preload_playermodels()/preload_entmodels() call genshadows() ->
@@ -51,6 +52,16 @@
 # build-ps3-logs/w5b/; the guest stops issuing syscalls after the 4th readback).
 # With the setting off the client boots to the map and renders. A real fix
 # belongs to the ps3gl/rendermodel owner -- docs/renderer-integration.md §11.
+#
+# `fpsrange 30 200` (W8-M) is the client's *dynamic LOD budget*, not a vanity
+# setting.  AC computes `changelod = fps/highfps` (src/main.cpp:1859) and feeds
+# it to render_world(), which picks the mip level of the cube tree: with AC's
+# shipped default of `highfps 40`, the client measures far more than 40 fps on
+# the console and changelod climbs 1.0 -> 6.25, dropping the world from 9 376
+# rendered cubes to 2 062 (measured, build-ps3-logs/w8l/REPORT.md §5).  On a
+# real console the same thing happens, so the staged default raises the ceiling
+# to 200 fps: changelod stays at 1.0 and the whole map is submitted.  The
+# 30-fps floor is left at AC's default (it only *raises* detail under load).
 #
 # `--map NAME` makes the startup map reproducible, reversible with
 # --restore-maps: it moves the other packages/maps/official/*.cgz to
@@ -249,7 +260,7 @@ fi
 if [ "$startup_cfg" = 1 ]; then
   cfg="$usrdir/config/autoexec.cfg"
   if [ "$dry" = 1 ]; then
-    echo "    would (re)write the startup-settings block in $cfg: dynshadow 0"
+    echo "    would (re)write the startup-settings block in $cfg: dynshadow 0, fpsrange 30 200"
   else
     [ -f "$cfg" ] || : > "$cfg"
     if grep -qF "$CFG_MARK" "$cfg"; then
@@ -259,8 +270,9 @@ if [ "$startup_cfg" = 1 ]; then
       printf '%s
 ' "$CFG_MARK"
       printf 'dynshadow 0\n'
+      printf 'fpsrange 30 200\n'
     } >> "$cfg"
-    echo "    startup cfg: dynshadow 0  ($cfg)"
+    echo "    startup cfg: dynshadow 0, fpsrange 30 200  ($cfg)"
   fi
 fi
 
