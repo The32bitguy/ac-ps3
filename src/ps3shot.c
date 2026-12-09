@@ -9,7 +9,7 @@
  *
  * Build modes
  * -----------
- *   PS3 (build/config-client.mk defines it)   live RSX buffer + cellFs write
+ *   PS3 (build/config-client.mk defines it)   live RSX buffer + sysLv2Fs write
  *   -DPS3SHOT_HOST_NULL                       injected buffer + stdio write
  *
  * Everything below the source/write pair is identical in both modes, which is
@@ -33,12 +33,24 @@
 #include <zlib.h>
 
 #if defined(PS3) && !defined(PS3SHOT_HOST_NULL)
-    /* The lv2 file system syscalls.  PSL1GHT has no <sys/fs.h>; this is the
-     * header that declares sysFsOpen()/sysFsWrite()/sysFsClose()/sysFsMkdir()
-     * (docs/build-ps3.md; src/ps3platform.cpp reaches for the same header).
-     * sysFsOpen() takes five arguments here -- (path, oflags, &fd, arg, argsize)
-     * -- and the open flags are SYS_O_*, not newlib's O_*. */
-    #include <lv2/sysfs.h>
+    /* The lv2 file system syscalls.  <sys/file.h> is the PSL1GHT header that
+     * declares the RAW lv2 wrappers -- sysLv2FsOpen()/Write()/Close()/Mkdir(),
+     * i.e. the "sc" syscall 801/803/804/811 with a hand-written argument
+     * marshalling -- and it pulls <lv2/sysfs.h> in for the SYS_O_* flags.
+     *
+     * W8-R18: this file used to call the libsysfs family (sysFsOpen() &
+     * friends, declared in <lv2/sysfs.h> and implemented in libsysfs.a as
+     * import stubs).  That family is what PSL1GHT#19 records as fatal on a
+     * PS3HEN console ("sysFs* crash the ps3 when used ... however the sysLv2Fs*
+     * syscall equivalents work fine"), so every file call in this file is the
+     * raw syscall now.  The flag values are unchanged: SYS_O_* *are* the
+     * CELL_FS_O_* values the syscall takes.
+     *
+     * One signature difference to keep in mind: the lv2 open takes SIX
+     * arguments -- (path, oflags, &fd, mode, arg, argsize) -- where the
+     * libsysfs wrapper took five (path, oflags, &fd, arg, argsize).  mode is 0
+     * and (arg, argsize) is (NULL, 0), which is what the wrapper passed on. */
+    #include <sys/file.h>
 
     /* The readback contract (and the prototype of PS3_RSX_GetColorBuffer()).
      * A C header with its own extern "C", so a C file may include it. */
@@ -340,8 +352,11 @@ static int ps3shot_resolve_source(const void **argb, uint32_t *pitch,
 
 /* Make the directory part of an already resolved path, one level deep (which
  * is what "screenshots/ps3shot_1.png" needs).  Failures are ignored: if the
- * directory cannot be created, sysFsOpen() fails right after and the caller
- * gets PS3SHOT_EIO with the real error. */
+ * directory cannot be created, sysLv2FsOpen() fails right after and the caller
+ * gets PS3SHOT_EIO with the real error.  (sysLv2FsMkdir(), the raw syscall:
+ * the libsysfs sysFsMkdir() this used to be is the family PSL1GHT#19 reports
+ * as fatal on PS3HEN.  mode 0777 is passed through unchanged -- lv2 ignores
+ * most of it on /dev_hdd0.) */
 static void ps3shot_mkdir_parent(const char *resolved)
 {
     char dir[PS3SHOT_MAXPATH];
@@ -354,7 +369,7 @@ static void ps3shot_mkdir_parent(const char *resolved)
     if (!slash || slash == dir) return;
     *slash = '\0';
 
-    sysFsMkdir(dir, 0777);
+    sysLv2FsMkdir(dir, 0777);
 }
 
 static int ps3shot_write_file(const char *path, const void *data, size_t size)
@@ -367,10 +382,13 @@ static int ps3shot_write_file(const char *path, const void *data, size_t size)
     acps3_resolve_path(path, resolved, (int)sizeof(resolved));
     ps3shot_mkdir_parent(resolved);
 
-    rc = sysFsOpen(resolved, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, NULL, 0);
+    /* Six arguments, not five: the lv2 syscall has a mode word between &fd and
+     * the open-parameters blob.  0 / NULL / 0 is what sysFsOpen() passed on. */
+    rc = sysLv2FsOpen(resolved, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd,
+                      0, NULL, 0);
     if (rc != 0 || fd < 0)
     {
-        printf("[ps3shot] sysFsOpen(%s) failed: 0x%08x\n", resolved, (unsigned)rc);
+        printf("[ps3shot] sysLv2FsOpen(%s) failed: 0x%08x\n", resolved, (unsigned)rc);
         return PS3SHOT_EIO;
     }
 
@@ -378,17 +396,17 @@ static int ps3shot_write_file(const char *path, const void *data, size_t size)
     {
         u64 written = 0;
 
-        rc = sysFsWrite(fd, (const char *)data + done, (u64)(size - done), &written);
+        rc = sysLv2FsWrite(fd, (const char *)data + done, (u64)(size - done), &written);
         if (rc != 0 || written == 0)
         {
-            printf("[ps3shot] sysFsWrite(%s) failed: 0x%08x\n", resolved, (unsigned)rc);
-            sysFsClose(fd);
+            printf("[ps3shot] sysLv2FsWrite(%s) failed: 0x%08x\n", resolved, (unsigned)rc);
+            sysLv2FsClose(fd);
             return PS3SHOT_EIO;
         }
         done += (size_t)written;
     }
 
-    sysFsClose(fd);
+    sysLv2FsClose(fd);
 
     printf("[ps3shot] wrote %s (%u bytes)\n", resolved, (unsigned)size);
     return PS3SHOT_OK;

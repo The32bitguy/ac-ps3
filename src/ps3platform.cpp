@@ -53,7 +53,14 @@ includes ps3platform.h under #ifdef PS3.
     #include <sysmodule/sysmodule.h>
     #include <sysutil/sysutil.h>
     #include <net/net.h>
-    #include <lv2/sysfs.h>        /* acps3_bootlog(): early boot trace on HDD */
+    /* acps3_bootlog(): early boot trace on HDD.
+       <sys/file.h>, not <lv2/sysfs.h>: the boot log must go through the RAW
+       lv2 syscalls (sysLv2FsOpen/Write/Close, syscall 801/803/804) and never
+       through the libsysfs wrappers (sysFsOpen/Write/Close).  W8-R18: on
+       PS3HEN the libsysfs path is what bounces the image -- PSL1GHT#19,
+       "sysFs* crash the ps3 when used, sysLv2Fs* work fine".  <sys/file.h>
+       pulls <lv2/sysfs.h> in anyway, so SYS_O_* and sysFSStat are still here. */
+    #include <sys/file.h>
     /* acps3_bootlog()'s UDP half: a BSD socket to the dev machine, opened from
        the pre-main constructor.  net/net.h carries the lv2 socket service,
        netinet/in.h the BSD sockaddr shapes (PSL1GHT's sockaddr_in has a
@@ -771,8 +778,9 @@ The console has no tty: PSL1GHT stdout only reaches RPCS3's TTY.log, so on a
 real console a boot that dies -- or that a loader refuses before a single
 instruction of ours runs -- leaves nothing at all.  That is exactly the report
 this wave started from ("no /dev_hdd0/acps3-boot.log at all"), so the trace has
-three independent channels, and the first line is written from a pre-main
-constructor (before main(), before SDL, before the RSX):
+three independent channels.  The first line is *stamped* by a pre-main
+constructor (before main(), before SDL, before the RSX) but is *written* from
+main() -- see "W8-R15: the pre-main deferral" below, and do not move it back:
 
   1. /dev_hdd0/acps3-boot.log        the documented path (webMAN/multiMan file
                                      manager, FTP, or `cat` over the shell)
@@ -794,6 +802,35 @@ SO_NBIO + SO_BROADCAST, with sin_len set (lv2 fails a destination whose
 sin_len is 0, docs/server-port.md section 4) and a host-order port/address
 because PSL1GHT's htons()/htonl() are identity macros (arpa/inet.h).  Any
 failure permanently disables just the UDP channel.
+
+W8-R15: the pre-main deferral (the boot fix)
+--------------------------------------------
+What used to be wrong.  Until this round the constructor below called
+acps3_bootlog(), and that reaches the HDD (sysLv2FsOpen/sysLv2FsWrite;
+sysFsOpen/sysFsWrite until W8-R18 swapped them for the raw lv2 syscalls -- see
+the include comment near the top of this file)
+and the network (sysModuleLoad(SYSMODULE_NET) + netInitialize() + netSocket)
+*before* the C runtime has run: before sbrk_init (no heap), before
+init_metalock (no libc locks), before every engine constructor.  On this
+console an image whose first code touches those services never reaches main():
+the XMB refuses it and the loader bounces back, which is also why no boot log
+was ever written -- the log itself was what killed the boot.  Measured in
+W8-R13/R14: the same spin payload HANGS (i.e. executes) with no such
+constructor and BOUNCES the moment this constructor is added, while every
+build flag is provably inert (r14: eight rungs, one ELF, byte for byte).
+
+What happens now.  The constructor does one plain store and nothing else -- no
+syscall, no libc call, no allocation, no socket, no file.  It only records
+"our first code ran".  main() writes the two lines that used to be written
+pre-main: acps3_bootlog_flush() is the first statement of
+acps3_platform_init(), which src/main.cpp calls as its very first statement.
+The UDP socket is opened from main() for the same reason -- the flush calls
+acps3_udplog_open() explicitly (it is still lazy for every later line).
+
+Nothing about the log's content changes: still the same three file paths, and
+still one datagram per line to ACPS3_UDPLOG_IP:ACPS3_UDPLOG_PORT.  What
+changes is WHEN the first byte is written: after the runtime is up, never
+before it.
 */
 /* Three candidate files, tried independently on every write until one of them
    latches.  Why three: the HDD *root* is not writable for an application on a
@@ -824,7 +861,7 @@ failure permanently disables just the UDP channel.
 #endif
 
 /* -1 = not opened yet, >= 0 = live fd, -2 = latched off for this boot (so an
-   unwritable path costs exactly one failed cellFsOpen, not one per line). */
+   unwritable path costs exactly one failed sysLv2FsOpen, not one per line). */
 #define ACPS3_BOOTLOG_DEAD (-2)
 static s32 acps3_bootlog_fd[ACPS3_BOOTLOG_COUNT] = { -1, -1, -1 };
 
@@ -859,10 +896,11 @@ static int acps3_udplog_open(void)
 
     /* The NET module must be loaded before netInitialize(), and both before any
        socket (acps3_net_init() does the same three steps for the engine, in the
-       same order).  Bringing the stack up here, from the constructor, means the
-       engine finds it ready: acps3_net_state = 1 makes acps3_net_init() return
-       immediately and enet_initialize() then opens its sockets on a live
-       stack. */
+       same order).  W8-R15: this now runs from main() -- either from
+       acps3_bootlog_flush() or from the first acps3_bootlog() after it -- never
+       from the pre-main constructor, so the engine still finds the stack ready:
+       acps3_net_state = 1 makes acps3_net_init() return immediately and
+       enet_initialize() then opens its sockets on a live stack. */
     rc = sysModuleLoad(SYSMODULE_NET);
     if(rc != 0 && rc != (s32)SYSMODULE_ERR_DUPLICATE) return 0;
     if(acps3_net_state != 1)
@@ -920,16 +958,25 @@ static void acps3_bootlog_file(int which, const char *msg, size_t len)
     if(acps3_bootlog_fd[which] < 0)
     {
         acps3_bootlog_path(which, path, sizeof(path));
-        rc = sysFsOpen(path,
-                       SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
-                       &acps3_bootlog_fd[which], NULL, 0);
+        /* sysLv2FsOpen(), not sysFsOpen(): the lv2 syscall wrapper
+           (src/ps3platform.cpp includes <sys/file.h> for exactly this reason).
+           Signature is the syscall's, so it is one argument longer than
+           libsysfs's: (path, oflags, &fd, mode, arg, argsize).  mode is unused
+           for a plain open and the (arg, argsize) pair is the "open
+           parameters" blob, which we do not have: both are 0, exactly as the
+           sysFsOpen(..., NULL, 0) call it replaces.  SYS_O_* flag values are
+           the CELL_FS_O_* values (0400 O_CREAT, 01000 O_TRUNC, 02000 O_APPEND,
+           see lv2/sysfs.h), which the syscall takes unchanged. */
+        rc = sysLv2FsOpen(path,
+                          SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
+                          &acps3_bootlog_fd[which], 0, NULL, 0);
         if(rc != 0 || acps3_bootlog_fd[which] < 0)
         {
             acps3_bootlog_fd[which] = ACPS3_BOOTLOG_DEAD;
             return;   /* latch this path off; the others still run */
         }
     }
-    sysFsWrite(acps3_bootlog_fd[which], msg, len, &written);
+    sysLv2FsWrite(acps3_bootlog_fd[which], msg, len, &written);
 }
 
 void acps3_bootlog(const char *msg)
@@ -963,16 +1010,45 @@ void acps3_bootlogf(const char *fmt, ...)
     acps3_bootlog(line);
 }
 
+/* Set by the constructor, consumed by acps3_bootlog_flush().  A plain store is
+   all the constructor is allowed to do: it runs with no heap (sbrk_init has not
+   run yet), no libc locks and no live LV2 services (see "the pre-main
+   deferral" above). */
+static volatile int acps3_bootlog_deferred = 0;
+
 __attribute__((constructor))
 static void acps3_bootlog_ctor(void)
 {
+    /* W8-R15: RECORD ONLY.  No file syscall (sysLv2Fs* since W8-R18, sysFs*
+       before it), no net*, no snprintf, no allocation -- any of those here
+       costs the whole boot on this console.  The two lines this function used
+       to write are written by acps3_bootlog_flush(). */
+    acps3_bootlog_deferred = 1;
+}
+
+/* First statement of acps3_platform_init(), i.e. of main() (src/main.cpp).
+   Safe here and only here: the C runtime, the heap and libc's locks exist, so
+   acps3_bootlog() may finally touch sys_fs and sys_net.  Emits exactly what the
+   pre-main constructor used to, plus the "deferred" marker that says which
+   build this is. */
+void acps3_bootlog_flush(void)
+{
     char line[128];
+
+    if(!acps3_bootlog_deferred) return;   /* already flushed, or a build without it */
+    acps3_bootlog_deferred = 0;
+
+    /* Bring the UDP channel up first, so the very first line already reports on
+       it truthfully (and so the network init is ordered here in main rather
+       than inside a socket send).  One shot: a failure latches it off. */
+    acps3_udplog_open();
 
     /* The two lines that decide what a missing log means.  If neither file nor
        the UDP trace shows the first one, no code of ours ran: the loader
        refused the EBOOT (wrong signing for the route) or the SELF never
        loaded.  If it shows, everything after it was ours. */
-    acps3_bootlog("ACPS3-BOOT: constructor (pre-main)\n");
+    acps3_bootlog("ACPS3-BOOT: constructor (pre-main) ran; log deferred to main"
+                  " (W8-R15 fix)\n");
     snprintf(line, sizeof(line), "ACPS3-BOOT: udp log %s:%d %s\n",
              ACPS3_UDPLOG_IP, (int)ACPS3_UDPLOG_PORT,
              acps3_bootlog_net_ready() ? "up" : "off (no socket; file log only)");
@@ -987,6 +1063,11 @@ void acps3_bootlog(const char *msg)
 void acps3_bootlogf(const char *fmt, ...)
 {
     (void)fmt;
+}
+
+void acps3_bootlog_flush(void)
+{
+    /* host builds: no-op -- there is no deferred line to write */
 }
 #endif
 
@@ -1013,6 +1094,13 @@ bool acps3_platform_init(void)
 {
     if(acps3_ready) return true;
     if(acps3_shutting_down) return false;
+
+    /* W8-R15: the boot log's first byte is written HERE, from main, not from a
+       pre-main constructor ("the pre-main deferral" above).  src/main.cpp calls
+       this function as its very first statement, so the deferred lines still
+       describe the earliest moment of our own code -- they just no longer touch
+       LV2 before the C runtime exists. */
+    acps3_bootlog_flush();
 
     /* Unbuffered stdio, before anything can print or fault.  PSL1GHT's newlib
        makes stdout block-buffered whenever it is not a tty, and the console has

@@ -247,9 +247,30 @@ s32 sysFsMkdir(const char *path, s32 mode);
 s32 sysFsStat(const char *path, void *stat);
 #endif
 EOF
+# W8-R18: ps3shot.c writes through the RAW lv2 wrappers (sysLv2Fs*), declared in
+# <sys/file.h> -- the libsysfs family (sysFs*, declared in the stub above) is
+# what PSL1GHT#19 reports as fatal on PS3HEN and is no longer called.  The
+# prototypes below are copied argument for argument from the SDK's own header,
+# /opt/ps3dev/ppu/include/sys/file.h, so this check still proves the code shape
+# against the real syscall signature (note the `mode` word the wrapper lacks).
+mkdir -p "$OUT/ps3stub/sys"
+cat > "$OUT/ps3stub/sys/file.h" <<'EOF'
+#ifndef ACPS3_STUB_SHOT_SYS_FILE_H
+#define ACPS3_STUB_SHOT_SYS_FILE_H
+#include <ppu-types.h>
+#include <lv2/sysfs.h>
+s32 sysLv2FsOpen(const char *path, s32 oflags, s32 *fd, u32 mode,
+                 const void *arg, u64 argsize);
+s32 sysLv2FsClose(s32 fd);
+s32 sysLv2FsRead(s32 fd, void *ptr, u64 len, u64 *read);
+s32 sysLv2FsWrite(s32 fd, const void *ptr, u64 len, u64 *written);
+s32 sysLv2FsMkdir(const char *path, s32 mode);
+s32 sysLv2FsFsync(s32 fd);
+#endif
+EOF
 "$CC" -std=gnu99 -O2 -Wall -Wextra -Wno-unused-parameter -DPS3 -fsyntax-only \
       -I"$OUT/ps3stub" -I"$SRC" $ZLIB_CFLAGS "$SRC/ps3shot.c"
-echo "   src/ps3shot.c          ok (-DPS3, cellFs + PS3_RSX_GetColorBuffer path)"
+echo "   src/ps3shot.c          ok (-DPS3, sysLv2Fs* + PS3_RSX_GetColorBuffer path)"
 
 echo
 echo "== done: $OUT/shot_test"

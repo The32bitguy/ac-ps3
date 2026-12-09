@@ -171,9 +171,26 @@ static int ref_level_dim(int d, int level)
     return v < 1 ? 1 : v;
 }
 
-static unsigned long long ref_level_bytes(int w, int h)
+/* Row pitch of a linear mip chain.
+ *
+ * W8-S4 changed this model on purpose.  A GCM_TEXTURE_FORMAT_LIN pyramid is
+ * described to the RSX by ONE width/height/pitch/offset, and the hardware finds
+ * level N at base + pitch * (h0 + h1 + ... + h(N-1)): every level keeps level
+ * 0's pitch and only its row count shrinks.  The shim used to pack the levels
+ * tightly (level N at base + sum(w_i*h_i*4)), which matches the hardware rule for
+ * level 1 only -- levels >= 2 were read from past the block, which is the flat
+ * menu panel of W8-S2 and the pale-blue minified surfaces of W8-S4.  The three
+ * checks below that pinned the tight model are therefore restated against the
+ * base-pitch model (build-ps3-logs/w8s4/REPORT.md §4). */
+static unsigned long long ref_chain_pitch(int w)
 {
-    return (unsigned long long)w * (unsigned long long)h * 4u;
+    return (unsigned long long)w * 4u;
+}
+
+/* Bytes of one level's slot: the base pitch times that level's rows. */
+static unsigned long long ref_level_slot(int w, int h, int level)
+{
+    return ref_chain_pitch(w) * (unsigned long long)ref_level_dim(h, level);
 }
 
 /* Sum of the level slots above `level` (the byte offset level `level` starts at). */
@@ -181,8 +198,21 @@ static unsigned long long ref_level_offset(int w, int h, int level)
 {
     unsigned long long off = 0;
     int i;
-    for (i = 1; i <= level; i++)
-        off += ref_level_bytes(ref_level_dim(w, i - 1), ref_level_dim(h, i - 1));
+    for (i = 0; i < level; i++)
+        off += ref_level_slot(w, h, i);
+    return off;
+}
+
+/* The TIGHT model the shim used before W8-S4 (level N at the sum of preceding
+ * w_i*h_i*4).  Kept so the wave-4 out-of-bounds finding can still be replayed
+ * arithmetically, and so the padded size can be compared against it. */
+static unsigned long long ref_tight_offset(int w, int h, int level)
+{
+    unsigned long long off = 0;
+    int i;
+    for (i = 0; i < level; i++)
+        off += (unsigned long long)ref_level_dim(w, i) *
+               (unsigned long long)ref_level_dim(h, i) * 4u;
     return off;
 }
 
@@ -195,7 +225,7 @@ static unsigned long long ref_legacy_chain_bytes(int w, int h)
     int i;
     for (i = 0; ; i++) {
         int lw = w >> i, lh = h >> i;
-        total += ref_level_bytes(lw, lh);
+        total += (unsigned long long)lw * (unsigned long long)lh * 4u;
         if (lw <= 1 && lh <= 1) break;
         if (i > 16) break;
     }
@@ -791,12 +821,16 @@ int main(void)
               "the chain ends exactly where the last level's slot ends");
         check(legacy < chain,
               "the old unclamped chain was smaller than the levels it had to hold (the bug)");
-        check(legacy == ref_level_offset(W, H, ref_mip_levels(W, H) - 1),
-              "the old chain ended exactly at the last level's offset: that write was out of bounds");
+        check(legacy == ref_tight_offset(W, H, ref_mip_levels(W, H) - 1),
+              "the old tight chain ended exactly at the last level's offset: that write was out of bounds");
         check(t->num_levels == (uint8_t)levels, "every level of the chain is recorded");
+        check(t->gcm_tex.mipmap == (uint8_t)levels,
+              "the descriptor advertises every level that was uploaded");
         check(ps3gl_texture_chain_bytes(64, 64) == ref_level_offset(64, 64, 7) &&
-              ref_legacy_chain_bytes(64, 64) == ps3gl_texture_chain_bytes(64, 64),
-              "square chains are unchanged by the fix");
+              ref_level_offset(64, 64, 7) > ref_tight_offset(64, 64, 7),
+              "a square chain is padded to the base pitch, not packed tight");
+        check(ps3gl_texture_chain_bytes(64, 64) == 256ull * 127ull,
+              "64x64 chain is pitch(256) * (64+32+16+8+4+2+1) = 32512 bytes");
 
         /* Every level landed in its own slot, inside the block: the property the
          * under-count used to break. */
@@ -806,6 +840,45 @@ int main(void)
             if (off + 4 > chain || *texel != level_texel(level)) ok = 0;
         }
         check(ok, "each level's first texel is at its slot offset, inside the block");
+
+        /* ...and its ROWS are at the base pitch, which is the whole point of the
+         * W8-S4 layout: level 1 of a 100x37 image is 50 wide but its second row
+         * starts 400 bytes in (the chain's pitch), not 200 (its own tight row).
+         * Without this the RSX would read level 1's rows from level 0's padding. */
+        {
+            int rows_ok = 1;
+            for (level = 1; level < levels; level++) {
+                int lh = ref_level_dim(H, level);
+                unsigned long long off = ref_level_offset(W, H, level);
+                uint32_t *row1;
+                if (lh < 2) continue;
+                row1 = (uint32_t *)(t->data + off + ref_chain_pitch(W));
+                if (off + ref_chain_pitch(W) + 4 > chain || *row1 != level_texel(level))
+                    rows_ok = 0;
+            }
+            check(rows_ok, "every level's second row starts at the chain pitch, not at w*4");
+        }
+
+        /* The converter must leave the bytes between a level's last texel and the
+         * chain pitch alone: a sentinel there survives a re-upload of the level. */
+        {
+            int pad_ok = 1;
+            for (level = 1; level < levels; level++) {
+                int lw = ref_level_dim(W, level), lh = ref_level_dim(H, level);
+                unsigned long long off = ref_level_offset(W, H, level);
+                uint32_t *pad;
+                unsigned char *src;
+                if (ref_chain_pitch(W) <= (unsigned long long)lw * 4u) continue;
+                pad = (uint32_t *)(t->data + off + (unsigned long long)lw * 4);
+                src = level_source(lw, lh, level);
+                *pad = 0x5EEDFACEu;
+                glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, lw, lh, 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, src);
+                if (*pad != 0x5EEDFACEu) pad_ok = 0;
+                free(src);
+            }
+            check(pad_ok, "a level's row padding is never written: rows use the chain pitch");
+        }
 
         /* A level past the end of the chain is refused, and writes nothing. */
         {
@@ -845,7 +918,7 @@ int main(void)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4096, 4096, 0,
                          GL_RGBA, GL_UNSIGNED_BYTE, src);
             check(t->data == saved && t->width == W,
-                  "a 4096x4096 chain (89 MB) is refused (texture memory budget)");
+                  "a 4096x4096 chain (128 MiB at the base pitch) is refused (texture memory budget)");
             free(src);
         }
 

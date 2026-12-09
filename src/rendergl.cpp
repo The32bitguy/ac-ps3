@@ -332,8 +332,64 @@ void dot(int x, int y, float z)
     xtraverts += 4;
 }
 
+#ifdef PS3
+/* ---- 2D box probe (W8-S3 diagnostics) -----------------------------------
+ *
+ * The AC menu panel (`gmenu::renderbg`, menus.cpp) is
+ *
+ *     blendbox(x1, y1, x2, y2, true, tex->id, allowinput ? NULL : &transparent)
+ *     tex = textureload("packages/misc/menu.jpg")           256x256 RGB
+ *
+ * On the console that rectangle comes out as a flat luma ~107 grey with
+ * unrelated sprites squeezed into it, while the host control draws the dark
+ * texture -- i.e. the draw happens, the geometry is right, and what it samples
+ * is not menu.jpg (build-ps3-logs/w8s3/panelcorr.py: correlation 0.01 with the
+ * texture).  This probe prints what the *shim* thinks the id is: whether a
+ * texture object with that glname exists, its size / mip count / RSX offset /
+ * alpha flag, whether its texels were ever uploaded, the active TMU and the
+ * texture bound on every TMU at that moment.  `ps3glboxprobe 1` enables it;
+ * six distinct ids are printed per process, which is enough for the menu, the
+ * console and the scoreboard. */
+VARP(ps3glboxprobe, 0, 0, 1);
+static int ps3gl_box_probe_seen = 0;
+
+static void ps3gl_box_probe(const char *what, int id, int w, int h)
+{
+    ps3gl_texture_t *t;
+    int tm;
+
+    if(!ps3glboxprobe || ps3gl_box_probe_seen >= 6) return;
+    t = id > 0 ? ps3gl_texture_find((GLuint)id) : NULL;
+    acps3_log("[ps3glbox] %s %dx%d id %d -> %s%s%ux%u lv%u a%u off 0x%x "
+              "pitch %u min %u mag %u content_dirty %d | active_tmu %d",
+              what, w, h, id, t ? "tex " : "NO TEXTURE OBJECT",
+              t && !t->data ? " (no texels) " : " ",
+              t ? (unsigned)t->width : 0u, t ? (unsigned)t->height : 0u,
+              t ? (unsigned)t->num_levels : 0u, t ? (unsigned)t->has_alpha : 0u,
+              t ? (unsigned)t->offset : 0u,
+              t ? (unsigned)t->gcm_tex.pitch : 0u,
+              t ? (unsigned)t->min_filter : 0u, t ? (unsigned)t->mag_filter : 0u,
+              t ? t->content_dirty : -1,
+              ps3gl.active_tmu);
+    for(tm = 0; tm < PS3GL_MAX_TMUS; tm++)
+    {
+        const ps3gl_tmu_t *tmu = &ps3gl.tmu[tm];
+        acps3_log(" | tmu%d %s %s%d", tm, tmu->enabled ? "on" : "off",
+                  tmu->bound ? "tex " : "none ",
+                  tmu->bound ? tmu->bound->glname : 0);
+    }
+    acps3_log("\n");
+    ps3gl_box_probe_seen++;
+}
+#endif
+
 void blendbox(int x1, int y1, int x2, int y2, bool border, int tex, color *c)
 {
+#ifdef PS3
+    /* Only the textured boxes: the HUD/menu panel and the cursor.  The
+     * untextured ones are the darkening quads, which have no texel path. */
+    if(tex >= 0) ps3gl_box_probe(border ? "panel" : "box", tex, x2 - x1, y2 - y1);
+#endif
     glDepthMask(GL_FALSE);
     if(tex>=0)
     {
@@ -664,7 +720,25 @@ int reflectlastsize = 0;
 
 VARP(reflectsize, 6, 8, 10);
 VAR(reflectclip, 0, 3, 100);
+#ifdef PS3
+/* Water reflection is *off* by default on the console (W8-S1).
+ *
+ * The pass renders the whole scene a second time through a clip plane into
+ * `reflecttex`, so it costs one extra world render at reflectsize/10 of the
+ * window: on the RSX that measured ~47% of the frame time on ac_aqueous, for a
+ * half-resolution mirror image compressed into the water's specular highlight.
+ * It is also the single draw that makes the console drop below the point where
+ * the frame rate is playable, and it is pure eye-candy.
+ *
+ * The var stays settable, so the pass can still be turned back on from the
+ * console (`/waterreflect 1`) or a config, and the desktop/control build keeps
+ * upstream's default of 1 -- the parity comparison for everything *else* in the
+ * frame is taken with the reflection off on neither side, see
+ * build-ps3-logs/w8s1/REPORT.md. */
+VARP(waterreflect, 0, 0, 1);
+#else
 VARP(waterreflect, 0, 1, 1);
+#endif
 VARP(waterrefract, 0, 0, 1);
 VAR(reflectscissor, 0, 1, 1);
 
@@ -850,6 +924,7 @@ void clearminimap()
 
 COMMAND(clearminimap, "");
 VARFP(minimapres, 7, 9, 10, clearminimap());
+
 void drawminimap(int w, int h)
 {
     if(!minimapdirty) return;
@@ -1280,6 +1355,40 @@ static void ps3gl_ndc_probe(int w, int h)
 }
 
 VARP(ps3glclearprobe, 0, 0, 3);
+
+/* ---- fog probe (W8-S1 diagnostics) --------------------------------------
+ *
+ * `fog` and `fogcolour` are set by the *map*, not by the user: every official
+ * map carries an embedded config (worldio.cpp MHF_AUTOMAPCONFIG) that runs at
+ * load time, after autoexec.cfg and after clientgame.cpp's setvar(), and it
+ * pins them (ac_desert pins `fog 1024`, i.e. start 136 / end 1024 world units).
+ * Nothing a startup script can write reaches those two variables afterwards,
+ * and there is no input on a headless RPCS3 run to type into the console.
+ *
+ * This probe therefore forces the values from inside the frame, which is how
+ * the existing ps3glprobe / ps3glclearprobe legs answer their questions too:
+ *
+ *   ps3glfogprobe 1   fog 64 (start 16 / end 64) and fogcolour 0x00FF00
+ *   ps3glfogprobe 2   the same range, but every fogged fragment program draws
+ *                     the fog factor itself -- (f, f, 1-f): a dump that is
+ *                     uniformly blue means f == 0 everywhere, a red-to-blue
+ *                     ramp means the ramp is live and only its placement can be
+ *                     argued about.
+ *   ps3glfogprobe 3   the same range, but the programs draw the raw varyings:
+ *                     red = enabled, green = start/64, blue = eye distance/50.
+ *                     This is the leg that separates "the fog constants never
+ *                     reached the RSX" (red 0, green ~0 = the baked row) from
+ *                     "the varyings were dropped" (the whole frame black).
+ *                     See ps3gl_fog_probe() in src/ps3gl.
+ *
+ * A green fog colour makes the answer unambiguous in a single dump: the clear
+ * colour turns green (GL_FOG_COLOR reached glClearColor), and *distant*
+ * geometry turns green while near geometry keeps its own colour (the fragment
+ * program is lerping toward it).  If only the background changes, or nothing
+ * does, the fog path is not live.  Off by default; nothing in a normal run
+ * changes.  The colour is white in mode 2 so the fog-factor readout is not
+ * pre-tinted by a lerp toward green. */
+VARP(ps3glfogprobe, 0, 0, 3);
 
 #ifdef PS3
 /* ---- known-colour probe (W8-G2 diagnostics) -----------------------------
@@ -1853,9 +1962,23 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     float hf = waterlevel - 0.3f;
     bool underwater = camera1->o.z<hf;
 
-    glFogi(GL_FOG_START, (fog+64)/8);
-    glFogi(GL_FOG_END, fog);
-    float fogc[4] = { (fogcolour>>16)/256.0f, ((fogcolour>>8)&255)/256.0f, (fogcolour&255)/256.0f, 1.0f },
+    /* ps3glfogprobe 1 overrides the map's own fog for a diagnostic dump -- see
+     * the declaration above for why a cvar cannot.  Both the GL state and the
+     * clear colour below follow these locals, so one flag moves the whole fog
+     * path (state, shader uniforms and the background) together. */
+    int fogdist = fog, fogcol = fogcolour;
+    if(ps3glfogprobe == 1) { fogdist = 64; fogcol = 0x00FF00; }
+    else if(ps3glfogprobe == 2) { fogdist = 64; }
+#ifdef PS3
+    /* Mode 2 asks the shim to draw the fog factor instead of the shaded
+     * fragment (ps3gl_fog_probe(), row0.w of the `fog` matrix).  The colour is
+     * left white so that readout is not tinted. */
+    ps3gl_fog_probe(ps3glfogprobe >= 2 ? ps3glfogprobe - 1 : 0);
+#endif
+
+    glFogi(GL_FOG_START, (fogdist+64)/8);
+    glFogi(GL_FOG_END, fogdist);
+    float fogc[4] = { (fogcol>>16)/256.0f, ((fogcol>>8)&255)/256.0f, (fogcol&255)/256.0f, 1.0f },
           wfogc[4] = { hdr.watercolor[0]/255.0f, hdr.watercolor[1]/255.0f, hdr.watercolor[2]/255.0f, 1.0f };
     glFogfv(GL_FOG_COLOR, fogc);
     /* The clear colour is the map's fog colour, i.e. the sky/background where
@@ -1883,7 +2006,7 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
         aspect += sinf(lastmillis/1000.0f+PI)*0.1f;
         glFogfv(GL_FOG_COLOR, wfogc);
         glFogi(GL_FOG_START, 0);
-        glFogi(GL_FOG_END, (fog+96)/8);
+        glFogi(GL_FOG_END, (fogdist+96)/8);
     }
 
     farplane = fog*5/2;

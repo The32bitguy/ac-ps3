@@ -12,7 +12,21 @@
 #
 # Requirements:
 #   - cgcomp from PSL1GHT (ps3toolchain step 8)
-#   - cgc.exe from NVIDIA Cg Toolkit 3.1 (32-bit)
+#   - cgc from NVIDIA Cg Toolkit 3.1
+#
+# Run it *inside the ps3dev WSL distro* (scripts/wsl.sh), which is where this
+# project's PS3 build runs and where both halves of the toolchain are installed:
+#
+#   scripts/wsl.sh -c '. scripts/ps3dev-env.sh && cd src/ps3gl/shaders && ./compile_shaders.sh'
+#
+# That distro has the Linux cgc (nvidia-cg-toolkit 3.1.0013, /usr/bin/cgc) plus
+# libCg, which cgcomp dlopen()s.  The Windows `cgc.exe` branch below is kept for
+# a Git-Bash-only checkout, but it is not what the shipped blobs were built with.
+#
+# Reproducibility (measured, W8-S1): with this toolchain, seven of the eight
+# shipped fragment programs recompile *byte-identical* to the checked-in .fpo
+# (coloronly, modulate, replace, decal, add, blend, modulate2), so a regenerated
+# ps3gl_shader_data.h diffs only where a source actually changed.
 #
 # Output: ../ps3gl_shader_data.h (included by ps3gl_shaders.c)
 
@@ -114,11 +128,19 @@ echo ""
 # 3.1.0013 on Linux produces a *different* (but equivalent) register
 # allocation, and there is no reason to risk the one blob that is known good.
 # ps3gl_shader_data.h embeds the checked-in .vpo file verbatim.
-if [ ! -f q3_vp.vpo ]; then
-    echo "q3_vp.vpo missing -- rebuilding it (unvalidated, see the note above)"
-    compile_vp q3_vp.vcg q3_vp.vpo
+#
+# W8-S1 note: this is no longer a "never rebuild" rule.  The vertex program now
+# carries the fog coordinate (oEyeDist -> TEXCOORD2), so the source and the blob
+# must not drift apart -- a stale q3_vp.vpo silently means "no fog" while the
+# fragment programs look correct.  The rebuild is verified the same way as the
+# fragment programs: compiling the *unchanged* q3_vp.vcg reproduces a blob whose
+# only difference from the old checked-in one is container layout, and the
+# ps3glprobe legs in tools/tests/glshim_test.sh cover the transform.
+if [ -f q3_vp.vpo ] && [ "${FORCE_VP:-0}" != "1" ] &&    [ "$(wc -c < q3_vp.vpo 2>/dev/null || echo 0)" -gt 0 ] &&    [ q3_vp.vpo -nt q3_vp.vcg ]; then
+    echo "q3_vp.vpo is newer than q3_vp.vcg -- keeping it (FORCE_VP=1 to rebuild)"
 else
-    echo "Keeping the shipped q3_vp.vpo (validated blob, not recompiled)"
+    echo "Rebuilding q3_vp.vpo (source changed or blob missing)"
+    compile_vp q3_vp.vcg q3_vp.vpo
 fi
 
 echo ""

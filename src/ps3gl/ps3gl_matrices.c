@@ -303,9 +303,31 @@ void glGetFloatv(GLenum pname, GLfloat *params)
 static float    s_mvp[16];
 static uint32_t s_mvp_generation = 1;
 
+/* Transposed *model-view* matrix, uploaded next to the MVP for the fog
+ * coordinate (W8-S3).
+ *
+ * GL_LINEAR fog with the default GL_FOG_COORD_SRC == FRAGMENT_DEPTH fogs by
+ * |z_eye|, the third component of the model-view transform of the vertex.
+ * W8-S1 tried to read that as the clip-space w ("a standard perspective matrix
+ * has row 3 == (0,0,-1,0), so w == -z_eye"), which is true of the *GL
+ * projection matrix* but not of this shim's composed MVP: measured on
+ * ac_desert the world MVP's corner element is m[15] == 1.0, so w interpolates
+ * to ~1 and the fog factor stayed identically 0 -- the frame was byte-identical
+ * to the pre-fog one (build-ps3-logs/w8s3/REPORT.md Sec. 3).  Taking z from
+ * the model-view row instead is exact and convention-independent, and it also
+ * gives the 2D passes (identity model-view, vertices at z == 0) a fog
+ * coordinate of 0, so the HUD never fogs -- exactly what desktop GL does under
+ * glOrtho. */
+static float    s_mv[16];
+
 const float *ps3gl_get_mvp(void)
 {
     return s_mvp;
+}
+
+const float *ps3gl_get_mv(void)
+{
+    return s_mv;
 }
 
 uint32_t ps3gl_get_mvp_generation(void);
@@ -325,6 +347,7 @@ void ps3gl_apply_matrices(void)
     mat4_mul(mvp, ps3gl.proj.stack[ps3gl.proj.depth],
                   ps3gl.mv.stack[ps3gl.mv.depth]);
     mat4_transpose(s_mvp, mvp);
+    mat4_transpose(s_mv, ps3gl.mv.stack[ps3gl.mv.depth]);
     s_mvp_generation++;
 
     ps3gl.mv.dirty = 0;

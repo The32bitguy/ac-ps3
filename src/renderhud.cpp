@@ -2,6 +2,38 @@
 
 #include "cube.h"
 
+/* Why the HUD's 2D overlay sheets are loaded without a mip chain (PS3)
+ * --------------------------------------------------------------------
+ * Every texture this file loads is a *tile sheet*: items, radaricons,
+ * ctf/htf/ktf icons, voteicons, teamicons, compass base/rose, the crosshair
+ * sets. `drawicon()`/`quad()` address one tile with `ts*col, ts*row .. +ts`
+ * UVs, i.e. they sample a sub-rectangle and never the sheet as an image.
+ *
+ * Exactly like a glyph atlas (see the note in rendertext.cpp:newfont()), a mip
+ * level of such a sheet is a blend of *neighbouring tiles*, and the HUD draws
+ * them 3-6x smaller than their authored size: `drawteamicons()` uses
+ * VIRTH/12, `drawradar_vicinity()` min(VIRTW,VIRTH)/5, a radar icon is
+ * VIRTH/28 -- on a 720p frame in AC's 3200x1800 virtual space that is 12-40 px
+ * for a 64-128 px tile. The sampler then sits at LOD 1.5-3.5 and returns a
+ * smear of the surrounding tiles: the striped "ladders" and key-cap bands that
+ * show through an open menu are that smear, not icons.
+ *
+ * Level 0 + bilinear is the correct sampling for a tile sheet that is never
+ * magnified, so these load with mipmapping off on the console. The geometry is
+ * untouched: resizetexture() rounds a non-power-of-two sheet up either way, so
+ * every `ts*col` UV still lands on the tile it was authored for.
+ *
+ * Kept off for the host build, where the same chain is harmless and the host
+ * control captures in build-ps3-logs/host-client/ are the reference. */
+static Texture *hudtexture(const char *name, int clamp)
+{
+#ifdef PS3
+    return textureload(name, clamp, false);
+#else
+    return textureload(name, clamp);
+#endif
+}
+
 void drawicon(Texture *tex, float x, float y, float s, int col, int row, float ts)
 {
     if(tex && tex->xs == tex->ys) quad(tex->id, x, y, s, ts*col, ts*row, ts);
@@ -17,7 +49,7 @@ inline void turn_on_transparency(int alpha = 255)
 void drawequipicon(float x, float y, int col, int row)
 {
     static Texture *tex = NULL;
-    if(!tex) tex = textureload("packages/misc/items.png", 3);
+    if(!tex) tex = hudtexture("packages/misc/items.png", 3);
     if(tex)
     {
         turn_on_transparency();
@@ -31,7 +63,7 @@ VARP(radarentsize, 4, 12, 64);
 void drawradaricon(float x, float y, float s, int col, int row)
 {
     static Texture *tex = NULL;
-    if(!tex) tex = textureload("packages/misc/radaricons.png", 3);
+    if(!tex) tex = hudtexture("packages/misc/radaricons.png", 3);
     if(tex)
     {
         glEnable(GL_BLEND);
@@ -43,9 +75,9 @@ void drawradaricon(float x, float y, float s, int col, int row)
 void drawctficon(float x, float y, float s, int col, int row, float ts, int alpha)
 {
     static Texture *ctftex = NULL, *htftex = NULL, *ktftex = NULL;
-    if(!ctftex) ctftex = textureload("packages/misc/ctficons.png", 3);
-    if(!htftex) htftex = textureload("packages/misc/htficons.png", 3);
-    if(!ktftex) ktftex = textureload("packages/misc/ktficons.png", 3);
+    if(!ctftex) ctftex = hudtexture("packages/misc/ctficons.png", 3);
+    if(!htftex) htftex = hudtexture("packages/misc/htficons.png", 3);
+    if(!ktftex) ktftex = hudtexture("packages/misc/ktficons.png", 3);
     glColor4ub(255, 255, 255, alpha);
     if(m_htf)
     {
@@ -65,7 +97,7 @@ VARP(votealpha, 0, 255, 255);
 void drawvoteicon(float x, float y, int col, int row, bool noblend)
 {
     static Texture *tex = NULL;
-    if(!tex) tex = textureload("packages/misc/voteicons.png", 3);
+    if(!tex) tex = hudtexture("packages/misc/voteicons.png", 3);
     if(tex)
     {
         if(noblend) glDisable(GL_BLEND);
@@ -96,7 +128,7 @@ VARP(editinfopanelmillis, 5, 80, 2000);
 void drawscope(bool preload)
 {
     static Texture *scopetex = NULL;
-    if(!scopetex) scopetex = textureload("packages/misc/scope.png", 3);
+    if(!scopetex) scopetex = hudtexture("packages/misc/scope.png", 3);
     if(preload) return;
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glBindTexture(GL_TEXTURE_2D, scopetex->id);
@@ -167,8 +199,8 @@ Texture *crosshairs[CROSSHAIR_NUM] = { NULL }; // weapon specific crosshairs
 Texture *loadcrosshairtexture(const char *c)
 {
     defformatstring(p)("packages/crosshairs/%s", behindpath(c));
-    Texture *crosshair = textureload(p, 3);
-    if(crosshair==notexture) crosshair = textureload("packages/crosshairs/default.png", 3);
+    Texture *crosshair = hudtexture(p, 3);
+    if(crosshair==notexture) crosshair = hudtexture("packages/crosshairs/default.png", 3);
     return crosshair;
 }
 
@@ -676,12 +708,12 @@ void drawradar_vicinity(playerent *p, int w, int h)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glColor3f(1, 1, 1);
     static Texture *bordertex = NULL;
-    if(!bordertex) bordertex = textureload("packages/misc/compass-base.png", 3);
+    if(!bordertex) bordertex = hudtexture("packages/misc/compass-base.png", 3);
     quad(bordertex->id, centerpos.x-halfviewsize-16, centerpos.y-halfviewsize-16, radarviewsize+32, 0, 0, 1, 1);
     if(!hidecompass)
     {
         static Texture *compasstex = NULL;
-        if(!compasstex) compasstex = textureload("packages/misc/compass-rose.png", 3);
+        if(!compasstex) compasstex = hudtexture("packages/misc/compass-rose.png", 3);
         glPushMatrix();
         glTranslatef(centerpos.x, centerpos.y, 0);
         glRotatef(-camera1->yaw, 0, 0, 1);
@@ -701,7 +733,7 @@ void drawteamicons(int w, int h, bool spect)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glColor3f(1, 1, 1);
     static Texture *icons = NULL;
-    if(!icons) icons = textureload("packages/misc/teamicons.png", 3);
+    if(!icons) icons = hudtexture("packages/misc/teamicons.png", 3);
     if(player1->team < TEAM_SPECT || spect) quad(icons->id, VIRTW-VIRTH/12-10, 10, VIRTH/12, team_base(spect ? players[player1->followplayercn]->team : player1->team) ? 0.5f : 0, 0, 0.49f, 1.0f);
 }
 
@@ -782,7 +814,7 @@ void gl_drawhud(int w, int h, int curfps, int nquads, int curvert, bool underwat
     if(lastmillis < damageblendmillis && damageblendplayer == p)
     {
         static Texture *damagetex = NULL;
-        if(!damagetex) damagetex = textureload("packages/misc/damage.png", 3);
+        if(!damagetex) damagetex = hudtexture("packages/misc/damage.png", 3);
 
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glEnable(GL_TEXTURE_2D);
@@ -845,6 +877,7 @@ void gl_drawhud(int w, int h, int curfps, int nquads, int curvert, bool underwat
     }
     glLoadIdentity();
     glOrtho(0, VIRTW*2, VIRTH*2, 0, -1, 1);
+
     extern void r_accuracy(int h);
     extern void *scoremenu;
     extern gmenu *curmenu;
@@ -1181,7 +1214,7 @@ Texture *startscreen = NULL;
 
 void loadingscreen(const char *fmt, ...)
 {
-    if(!startscreen) startscreen = textureload("packages/misc/startscreen.png", 3);
+    if(!startscreen) startscreen = hudtexture("packages/misc/startscreen.png", 3);
 
     glEnable(GL_TEXTURE_2D);
     glDisable(GL_DEPTH_TEST);
@@ -1210,6 +1243,7 @@ void loadingscreen(const char *fmt, ...)
         }
         SDL_GL_SwapWindow(screen);
     }
+
 
     glDisable(GL_TEXTURE_2D);
     glEnable(GL_DEPTH_TEST);

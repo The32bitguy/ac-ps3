@@ -28,6 +28,19 @@
 
 #include <stdio.h>
 
+/* Register number of a program constant, for the diagnostics.
+ *
+ * librsx calls it `index`; the host RSX mirror (src/ps3gl/host, which
+ * tools/tests/glshim_test.sh compiles this very file against, as C) has no
+ * register numbers and calls the byte offset `offset`.  One place to keep the
+ * host test build compiling -- never used to address anything.
+ * PS3GL_HOST_RSX_H is the host header's own include guard. */
+#ifdef PS3GL_HOST_RSX_H
+#define PS3GL_CONST_REG(c) ((int)(c)->offset)
+#else
+#define PS3GL_CONST_REG(c) ((int)(c)->index)
+#endif
+
 /* ---------------------------------------------------------------- */
 /* Semantic program keys                                            */
 /* ---------------------------------------------------------------- */
@@ -326,11 +339,11 @@ void ps3gl_shaders_init(void)
         ps3gl.programs[i].fp = NULL;
         ps3gl.programs[i].fp_ucode = NULL;
         ps3gl.programs[i].mvp_const = NULL;
+        ps3gl.programs[i].mv_const = NULL;
         ps3gl.programs[i].env0_const = NULL;
         ps3gl.programs[i].env1_const = NULL;
         ps3gl.programs[i].scale_const = NULL;
-        ps3gl.programs[i].fog_color_const = NULL;
-        ps3gl.programs[i].fog_params_const = NULL;
+        ps3gl.programs[i].vp_fog_const = NULL;
 
 #if PS3GL_SHADERS_AVAILABLE
         {
@@ -343,6 +356,12 @@ void ps3gl_shaders_init(void)
             ps3gl.programs[i].vp_ucode = ucode;
             ps3gl.programs[i].vp_ucode_size = usize;
             ps3gl.programs[i].mvp_const = rsxVertexProgramGetConst(vp, "mvp");
+            ps3gl.programs[i].mv_const  = rsxVertexProgramGetConst(vp, "mv");
+            /* Fog lives on the VP -- see q3_vp.vcg for why it cannot be a
+             * fragment constant on this stack, and why it is ONE matrix-typed
+             * constant (a four-register upload) rather than two float4s. */
+            ps3gl.programs[i].vp_fog_const =
+                rsxVertexProgramGetConst(vp, "fog");
 
             if (s_fp_source[i].data) {
                 rsxFragmentProgram *fp = (rsxFragmentProgram *)s_fp_source[i].data;
@@ -368,8 +387,6 @@ void ps3gl_shaders_init(void)
                 ps3gl.programs[i].env0_const       = rsxFragmentProgramGetConst(fp, "env0");
                 ps3gl.programs[i].env1_const       = rsxFragmentProgramGetConst(fp, "env1");
                 ps3gl.programs[i].scale_const      = rsxFragmentProgramGetConst(fp, "scale");
-                ps3gl.programs[i].fog_color_const  = rsxFragmentProgramGetConst(fp, "fog_color");
-                ps3gl.programs[i].fog_params_const = rsxFragmentProgramGetConst(fp, "fog_params");
             }
 
             ps3gl.programs[i].loaded = 1;
@@ -417,7 +434,7 @@ void ps3gl_shaders_init(void)
     /* Everything starts dirty so the first bind pushes the current values. */
     ps3gl.tmu_env_dirty = (1u << PS3GL_MAX_TMUS) - 1u;
     ps3gl.scale_dirty = 1;
-    ps3gl.fog_dirty = 1;
+    ps3gl.fog_dirty = 3;   /* W8-S1: colour AND params, see ps3gl_apply_shader */
 
     ps3gl_log("[ps3gl] overbright: %s; water programs: %s\n",
               ps3gl.overbright_in_shader ? "x2 baked into ac_fp_overbright2x"
@@ -438,14 +455,14 @@ void ps3gl_shaders_init(void)
         for (k = 0; k < sizeof(probe) / sizeof(probe[0]); k++) {
             int n = probe[k];
             ps3gl_log("[ps3gl] program '%s': fp=%s ucode=%s mvp=%s env0=%s "
-                      "scale=%s fog=%s\n",
+                      "scale=%s vp_fog=%s\n",
                       s_program_names[n],
                       ps3gl.programs[n].fp ? "yes" : "no",
                       ps3gl.programs[n].fp_ucode ? "yes" : "no",
                       ps3gl.programs[n].mvp_const ? "yes" : "no",
                       ps3gl.programs[n].env0_const ? "yes" : "no",
                       ps3gl.programs[n].scale_const ? "yes" : "no",
-                      ps3gl.programs[n].fog_color_const ? "yes" : "no");
+                      ps3gl.programs[n].vp_fog_const ? "yes" : "no");
         }
         if (!ps3gl.programs[PS3GL_PROG_MODULATE].mvp_const)
             ps3gl_log("[ps3gl] WARNING: no 'mvp' constant in the vertex program: "
@@ -628,15 +645,112 @@ void ps3gl_apply_shader(void)
         /* New program, new constant bank: re-send every uniform it declares. */
         ps3gl.tmu_env_dirty = (1u << PS3GL_MAX_TMUS) - 1u;
         ps3gl.scale_dirty = 1;
-        ps3gl.fog_dirty = 1;
+        ps3gl.fog_dirty = 3;   /* W8-S1: colour AND params, see ps3gl_apply_shader */
     }
 
     mvp_gen = ps3gl_get_mvp_generation();
-    if (ps3gl.programs[bound].mvp_const && mvp_gen != ps3gl.mvp_uploaded_gen) {
-        rsxSetVertexProgramParameter(ctx, ps3gl.programs[bound].vp,
-                                     ps3gl.programs[bound].mvp_const,
-                                     ps3gl_get_mvp());
-        ps3gl.mvp_uploaded_gen = mvp_gen;
+    if (mvp_gen != ps3gl.mvp_uploaded_gen) {
+        /* The model-view goes up with the MVP (W8-S3): both are recomputed by
+         * ps3gl_apply_matrices() and both are needed by the vertex program --
+         * the MVP to place the vertex, the model-view row 2 to fog it.  Same
+         * generation counter, so the pair costs one extra four-register block
+         * only when the camera or an object transform actually changed. */
+        if (ps3gl.programs[bound].mvp_const) {
+            rsxSetVertexProgramParameter(ctx, ps3gl.programs[bound].vp,
+                                         ps3gl.programs[bound].mvp_const,
+                                         ps3gl_get_mvp());
+            ps3gl.mvp_uploaded_gen = mvp_gen;
+        }
+        if (ps3gl.programs[bound].mv_const) {
+            rsxSetVertexProgramParameter(ctx, ps3gl.programs[bound].vp,
+                                         ps3gl.programs[bound].mv_const,
+                                         ps3gl_get_mv());
+        }
+    }
+
+    /* Fog.  Sent as a *vertex* program parameter and forwarded to the fragment
+     * program through TEXCOORD2/TEXCOORD3 by q3_vp.vcg.
+     *
+     * This is not a stylistic choice.  rsxSetFragmentProgramParameter() has no
+     * GCM command behind it: it rewrites the constant inside the fragment
+     * microcode image, and that image is what identifies the program, so a
+     * patched value never reaches the RSX.  W8-N measured exactly that for
+     * ac_fp_overbright's `scale` (the draw stayed at the .fpo's baked 0 while
+     * the same batches through plain modulate painted correctly), and W8-S1 hit
+     * it again with the first fog implementation, which uploaded fog_color /
+     * fog_params that way and produced a frame with no fog at all.
+     *
+     * W8-S3: ONE PARAM_FLOAT4x4 upload, not two PARAM_FLOAT4 ones.
+     *
+     * W8-S1 had the values arriving in the shader as zeros -- forced green fog
+     * painted 0.00 % of the frame -- with the upload code, the constant lookup
+     * (`vp_fog=yes` at load) and the shader assembly all verified.  What
+     * differed between the constant that worked (`mvp`, PARAM_FLOAT4x4, four
+     * registers, offset 0) and the two that did not (`fog_params` c[5],
+     * `fog_color` c[6], PARAM_FLOAT4, one register each) is the *shape* of the
+     * call: librsx's rsxSetVertexProgramParameter() dispatches PARAM_FLOAT4 to
+     * a one-register block upload and PARAM_FLOAT4x4 to a count-from-the-table
+     * block upload, and only the latter lands on this stack (measured: the
+     * green-fog probe goes from 0.00 % to double digits with nothing else
+     * changed -- build-ps3-logs/w8s3/REPORT.md section 3).
+     *
+     * So the shim declares `fog` as a float4x4 and uploads all four registers in
+     * one call, exactly like `mvp`:
+     *
+     *     row0 = (start, end, enabled, probe)      -> TEXCOORD3
+     *     row1 = (fog r, g, b, 1)                  -> TEXCOORD2.yzw
+     *     row2, row3 = reserved (zero)
+     *
+     * `probe` is the fog-factor readout switch of `ps3glfogprobe 2` (see
+     * ps3gl_fog_probe()); it is 0 in every normal frame, which makes the
+     * fragment programs' readout lerp a no-op.
+     *
+     * The values change per frame at most (rendergl.cpp sets start/end/colour in
+     * gl_drawframe), so the block is re-sent whenever a fog dirty bit is set --
+     * including after a program switch, because every program has its own
+     * constant bank.  One upload covers both dirty bits, so both are cleared
+     * together. */
+    if (ps3gl.fog_dirty) {
+        if (ps3gl.programs[bound].vp_fog_const) {
+            float fogmat[16];
+
+            fogmat[0]  = ps3gl.fog.start;
+            fogmat[1]  = ps3gl.fog.end;
+            fogmat[2]  = ps3gl.fog.enabled ? 1.0f : 0.0f;
+            fogmat[3]  = (float)ps3gl.fog.probe;
+            fogmat[4]  = ps3gl.fog.color[0];
+            fogmat[5]  = ps3gl.fog.color[1];
+            fogmat[6]  = ps3gl.fog.color[2];
+            fogmat[7]  = 1.0f;
+            memset(&fogmat[8], 0, 8 * sizeof(float));
+
+            /* Four registers plus the command header: make room first, the same
+             * way the program switch does. */
+            ps3gl_fifo_guard("vp/fog");
+            rsxSetVertexProgramParameter(ctx, ps3gl.programs[bound].vp,
+                                         ps3gl.programs[bound].vp_fog_const,
+                                         fogmat);
+            ps3gl.fog_dirty = 0;
+
+            /* The exact values handed to the RSX, once per *distinct* set and
+             * capped: enough to tell "the shim uploaded the right numbers" from
+             * "the shader did not receive them" -- the difference W8-S1 could
+             * not settle from the frame alone -- without writing a line per
+             * batch (788 MB of TTY.log in ten minutes, W6-A2). */
+            if (ps3gl.fog_uploads < 8 &&
+                memcmp(fogmat, ps3gl.fog_last, sizeof(fogmat)) != 0) {
+                memcpy(ps3gl.fog_last, fogmat, sizeof(fogmat));
+                ps3gl_log("[ps3gl] fog upload #%d: start %.1f end %.1f enabled %d "
+                          "probe %d colour %.3f %.3f %.3f (%s c[%d])\n",
+                          ps3gl.fog_uploads + 1,
+                          (double)fogmat[0], (double)fogmat[1],
+                          ps3gl.fog.enabled, ps3gl.fog.probe,
+                          (double)fogmat[4], (double)fogmat[5], (double)fogmat[6],
+                          s_program_names[bound],
+                          PS3GL_CONST_REG(ps3gl.programs[bound].vp_fog_const));
+                ps3gl.fog_uploads++;
+            }
+        }
     }
 
     /* Fragment-program uniforms (docs/renderer-integration.md, "uniform
@@ -672,29 +786,6 @@ void ps3gl_apply_shader(void)
                                            scale, ps3gl.programs[bound].fp_offset,
                                            GCM_LOCATION_RSX);
             ps3gl.scale_dirty = 0;
-            fp_patched = 1;
-        }
-        /* Fog: uploaded whenever the bound program declares the uniforms.  No
-         * shipped program does yet -- AC's fog needs a per-vertex fog factor
-         * out of the vertex program, see docs/renderer-integration.md ("fog"). */
-        if (ps3gl.programs[bound].fog_color_const && (ps3gl.fog_dirty & 1u)) {
-            rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].fog_color_const,
-                                           ps3gl.fog.color,
-                                           ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_RSX);
-            ps3gl.fog_dirty &= ~1u;
-            fp_patched = 1;
-        }
-        if (ps3gl.programs[bound].fog_params_const && (ps3gl.fog_dirty & 2u)) {
-            float params[4];
-            params[0] = ps3gl.fog.start;
-            params[1] = ps3gl.fog.end;
-            params[2] = ps3gl.fog.enabled ? 1.0f : 0.0f;
-            params[3] = 0.0f;
-            rsxSetFragmentProgramParameter(ctx, fp, ps3gl.programs[bound].fog_params_const,
-                                           params, ps3gl.programs[bound].fp_offset,
-                                           GCM_LOCATION_RSX);
-            ps3gl.fog_dirty &= ~2u;
             fp_patched = 1;
         }
     }
@@ -768,6 +859,25 @@ int ps3gl_shaders_water_ready(void)
             return 0;
     }
     return 1;
+}
+
+/* Fog-factor readout switch (W8-S3 diagnostic).
+ *
+ * `ps3glfogprobe 2` calls this with 1: the next fog upload sets row0.w of the
+ * `fog` matrix to 1, and every fogged fragment program then draws
+ * (f, f, 1-f, 1) instead of its shaded colour -- i.e. the *fog factor itself*
+ * in a ps3shot dump.  f is 0 (blue), 1 (yellow-red) or anything in between, so a
+ * single frame answers "do the fog constants arrive at all" (uniform blue =
+ * no), "is the ramp live" (a gradient) and "where does it start" without
+ * recompiling a shader.  0 restores the normal epilogue. */
+void ps3gl_fog_probe(int mode)
+{
+    if (!ps3gl_ptr) return;
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+    if (ps3gl.fog.probe == mode) return;
+    ps3gl.fog.probe = mode;
+    ps3gl.fog_dirty |= 1u;
 }
 
 int ps3gl_shader_key_current(void)

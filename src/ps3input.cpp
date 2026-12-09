@@ -20,6 +20,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>   // W8-S5: the one-line device diagnostic in ps3input_init()
 
 #ifdef PS3
 // io/pad.h, io/kb.h and io/mouse.h declare ioPadInit() instead of
@@ -1118,6 +1119,23 @@ static void ps3_poll_keyboard(void)
 
     if(ioKbRead(port, &data) != 0) return;
 
+    // W8-S5 diagnostic: the first few non-empty cellKb packets, verbatim.  This
+    // is what tells "LV2 gave us nothing" apart from "LV2 gave us codes the HID
+    // table does not know": without it both look like a dead keyboard.
+    {
+        static int w8s5_kbdiag = 0;
+        if(data.nb_keycode > 0 && w8s5_kbdiag < 8)
+        {
+            int di, dn = (int)data.nb_keycode;
+            w8s5_kbdiag++;
+            printf("ACPS3-INPUT: kb packet n=%d codes=", dn);
+            for(di = 0; di < dn && di < 8; di++)
+                printf(" %u(0x%X)", (unsigned)data.keycode[di], (unsigned)data.keycode[di]);
+            printf(" mkeys=0x%X\n", (unsigned)data.mkey._KbMkeyU.mkeys);
+            fflush(stdout);
+        }
+    }
+
     memset(&report, 0, sizeof(report));
     report.raw = 1;
     n = (int)data.nb_keycode;
@@ -1278,6 +1296,31 @@ int ps3input_init(const ps3input_config *cfg)
     {
         ioKbInit(1);
         ioMouseInit(2);
+    }
+    // W8-S5 diagnostic (one line per boot): name the devices LV2's io layer
+    // actually reports.  Without it, "the game ignores my keyboard" and "there
+    // is no keyboard device" look identical from the log - and under RPCS3 the
+    // emulated PS3 keyboard only exists when Input/Output -> Keyboard is a real
+    // handler (a Null handler makes every ioKbRead() empty forever, while the
+    // pad keeps working).  Printed once, costs one line, and pins the device
+    // layer before anything is blamed on the mapping core.
+    {
+        KbInfo kbinfo;
+        mouseInfo mouseinfo;
+        padInfo padinfo;
+        int kbport = -1, mouseport = -1, padport = -1, i;
+        int kbrc = ioKbGetInfo(&kbinfo);
+        int mouserc = ioMouseGetInfo(&mouseinfo);
+        int padrc = ioPadGetInfo(&padinfo);
+        if(kbrc == 0) for(i = 0; i < MAX_PORT_NUM; i++) if(kbinfo.status[i]) { kbport = i; break; }
+        if(mouserc == 0) for(i = 0; i < MAX_PORT_NUM; i++) if(mouseinfo.status[i]) { mouseport = i; break; }
+        if(padrc == 0) for(i = 0; i < MAX_PORT_NUM; i++) if(padinfo.status[i]) { padport = i; break; }
+        printf("ACPS3-INPUT: io devices kb rc=%d connected=%d max=%d port=%d | "
+               "mouse rc=%d connected=%d port=%d | pad rc=%d connected=%d max=%d port=%d\n",
+               kbrc, kbrc == 0 ? (int)kbinfo.connected : -1, kbrc == 0 ? (int)kbinfo.max : -1, kbport,
+               mouserc, mouserc == 0 ? (int)mouseinfo.connected : -1, mouseport,
+               padrc, padrc == 0 ? (int)padinfo.connected : -1, padrc == 0 ? (int)padinfo.max : -1, padport);
+        fflush(stdout);
     }
 #endif
     return 0;

@@ -6,6 +6,13 @@
  * PPU: the RSX has no LUMINANCE/ALPHA texture format that matches GL's
  * sampling rules, and AC's fonts/HUD are LUMINANCE or RGBA.
  *
+ * The chain is laid out the way a GCM_TEXTURE_FORMAT_LIN pyramid is *addressed*
+ * by the RSX, not the way it packs smallest: every level keeps the level-0 row
+ * pitch and only its row count shrinks (see chain_pitch()/level_slot_bytes()).
+ * That is the one layout where the RSX's own level arithmetic --
+ * base + pitch * (h0 + h1 + ... + h(N-1)) -- lands on bytes we wrote, so every
+ * level of the chain is samplable and there is no cap on the min filter's LOD.
+ *
  * Clamp/repeat, min/mag filter and the mip chain map 1:1 onto gcmTexture, so
  * texture.cpp's parameters need no translation beyond the enum switch.
  */
@@ -52,30 +59,63 @@ static int level_dim(int d, int i)
 }
 
 /* Bytes of one A8R8G8B8 level. 64-bit: 4096*4096*4 = 64 MB does not fit a
- * uint32 shift-left, and a chain sum of levels surely does not.
- *
- * KNOWN GAP (found in W8-I, deliberately not changed here): the levels are
- * packed tightly, but the RSX describes a *linear* (GCM_TEXTURE_FORMAT_LIN) mip
- * chain from ONE width/height/pitch/offset and derives level N's address as
- * base + base_pitch * (h0 + h1 + ... + h(N-1)).  Tight packing coincides with
- * that only for level 1, so on hardware levels >= 2 are read from the wrong
- * place.  The evolved reference port states the rule outright --
- * vendor/samples/ps3gl-xash/ps3gl_textures.c: "LINEAR: ... every level uses the
- * BASE pitch and only rows shrink -- NOT tightly packed, don't 'fix' it" -- and
- * sizes a level as `(w0 * 4) * level_height` for exactly that reason.
- *
- * Changing the layout here also changes what ps3gl_texture_chain_bytes()
- * returns, and tools/tests/glshim_test.c pins the tight model with three checks
- * (13c: "the chain ends exactly where the last level's slot ends", "square
- * chains are unchanged by the fix", "each level's first texel is at its slot
- * offset").  A padded variant was built and measured in W8-I (110/3 on that
- * suite) and produced frames indistinguishable from the tight one on the
- * emulator, so it is a follow-up for the wave that owns both files, not a
- * silent change bundled into a graphics fix.  See build-ps3-logs/w8i/REPORT.md
- * §9 for the measurement and the patch. */
+ * uint32 shift-left, and a chain sum of levels surely does not. */
 static uint64_t level_bytes(int w, int h)
 {
     return (uint64_t)w * (uint64_t)h * 4u;
+}
+
+/* ------------------------------------------------------------------ */
+/* The chain layout: base pitch, shrinking rows                        */
+/* ------------------------------------------------------------------ */
+/* A GCM_TEXTURE_FORMAT_LIN mip pyramid is described to the RSX by ONE
+ * width/height/pitch/offset (gcmTexture; PSL1GHT gcm_sys.h, "Size of a texture
+ * line in bytes"), so the hardware has to derive every level address from that
+ * single pitch.  It does it by walking the *rows* of the pyramid:
+ *
+ *     addr(level N) = base + pitch * (h0 + h1 + ... + h(N-1))
+ *
+ * i.e. every level is read at the base pitch, with only its row count
+ * shrinking.  Therefore level N's slot is `pitch * h_N` bytes and the chain is
+ * `pitch * (h0 + h1 + ... + hL-1)`.
+ *
+ * Until W8-S4 this file packed the levels tightly (level N at
+ * base + w0*h0*4 + w1*h1*4 + ...).  Tight packing agrees with the hardware
+ * rule for level 1 only; for a square chain level 2 sits at 1.25*w0*h0*4 while
+ * the RSX looks at 1.5*w0*h0*4, so levels >= 2 were read from *past* the block
+ * -- whatever RSX memory happened to follow it (font atlases, other maps'
+ * textures, the sky).  That is the whole of the "minified surfaces turn a flat
+ * wrong colour" family: W8-S2's flat-luma-105 menu panel (fixed in W8-S3 by
+ * capping the LOD range at the two levels the tight layout described, at the
+ * cost of sampling levels 0-1 only) and the pale-blue bands on the minified
+ * parts of world surfaces (build-ps3-logs/w8s4/REPORT.md).
+ *
+ * Two in-tree references state the same rule and both therefore shave a level's
+ * rows down while holding the base pitch:
+ *   - vendor/samples/ps3gl/ps3gl_textures.c: mip_level_offset() =
+ *     sum(pitch * mip_level_dim(h0, i)), mip_total_size() = the same over all
+ *     levels, convert_pixels() takes `dst_stride` = that pitch;
+ *   - vendor/samples/ps3gl-xash/ps3gl_textures.c: tex_level_bytes() =
+ *     (w0 * 4) * mip_level_dim(h0, level), with the comment "LINEAR: RSX
+ *     describes the chain from ONE width/height/pitch/offset, every level uses
+ *     the BASE pitch and only rows shrink -- NOT tightly packed, don't 'fix' it".
+ *
+ * Cost: a padded chain is 1.5x the tight one for a square image (2*h0 rows at
+ * the base pitch instead of 4/3*h0), and every byte of it is a byte the sampler
+ * can legitimately read. */
+
+/* Row pitch shared by every level: bytes per texel row at level 0.  This is
+ * what goes into gcmTexture.pitch, and it is the multiplier in the RSX's own
+ * level arithmetic above -- the two MUST be the same number. */
+static uint32_t chain_pitch(int width)
+{
+    return (uint32_t)width * 4u;
+}
+
+/* Bytes of `level`'s slot: the base pitch times that level's row count. */
+static uint64_t level_slot_bytes(int width, int height, int level)
+{
+    return (uint64_t)chain_pitch(width) * (uint64_t)level_dim(height, level);
 }
 
 static int mip_levels_for(int w, int h)
@@ -103,20 +143,22 @@ uint64_t ps3gl_texture_chain_bytes(int width, int height)
         levels = PS3GL_MAX_MIP_LEVELS;
 
     for (i = 0; i < levels; i++) {
-        total += level_bytes(level_dim(width, i), level_dim(height, i));
+        total += level_slot_bytes(width, height, i);
         if (level_dim(width, i) == 1 && level_dim(height, i) == 1) break;
     }
     return total;
 }
 
-/* Byte offset of `level` inside the block allocated for the whole chain. */
+/* Byte offset of `level` inside the block allocated for the whole chain: the
+ * base pitch times the rows of every level above it.  This is the RSX's own
+ * formula, written once. */
 static uint64_t level_offset(const ps3gl_texture_t *t, int level)
 {
     uint64_t off = 0;
     int i;
 
-    for (i = 1; i <= level; i++)
-        off += level_bytes(level_dim(t->width, i - 1), level_dim(t->height, i - 1));
+    for (i = 0; i < level; i++)
+        off += level_slot_bytes(t->width, t->height, i);
     return off;
 }
 
@@ -151,7 +193,16 @@ static uint16_t gcm_filter(GLenum f)
 }
 
 /* Sampler min filter that is safe for a texture with `levels` uploaded levels:
- * a mip filter is only legal once there is something to interpolate between. */
+ * a mip filter is only legal once there is something to interpolate between.
+ *
+ * This is the ONLY remaining level-count guard, and it is about *uploaded*
+ * levels, not about where the hardware looks: a chain whose levels 1..N never
+ * arrived would let the sampler read slots that still hold another texture's
+ * bytes.  It is not a substitute for the layout.  W8-S3's
+ * ps3gl_samplable_levels() was: it capped the LOD range at 2 for EVERY texture
+ * to hide the tight layout's broken level >= 2 addresses.  With the base-pitch
+ * layout (see chain_pitch()) every level is addressable, so the cap is gone and
+ * `maxlod` states the real level count again. */
 static uint16_t ps3gl_min_filter(uint8_t filter, uint8_t levels)
 {
     if (levels > 1)
@@ -211,14 +262,21 @@ static inline uint32_t ps3gl_pack_texel(uint32_t r, uint32_t g, uint32_t b,
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-/* Convert one source row-range into A8R8G8B8. */
-static void convert_level(uint8_t *dst, const uint8_t *src, int w, int h,
-                          int components, int has_alpha, int luminance,
-                          int bgra)
+/* Convert one source row-range into A8R8G8B8.
+ *
+ * `dst_pitch` is the destination row stride and is NOT always `w * 4`: every
+ * level of a chain keeps the level-0 pitch, so a 128-wide level of a 256x256
+ * image is written as 128 texels at 1024 bytes per row, leaving the rest of each
+ * row as the padding the RSX's own level arithmetic walks over.  Level 0 (and
+ * every sub-image / framebuffer copy, which only ever touch level 0) passes
+ * w * 4 and is byte-for-byte what it always was. */
+static void convert_level(uint8_t *dst, uint32_t dst_pitch, const uint8_t *src,
+                          int w, int h, int components, int has_alpha,
+                          int luminance, int bgra)
 {
     int x, y;
     for (y = 0; y < h; y++) {
-        uint32_t *drow = (uint32_t *)(dst + (size_t)y * w * 4);
+        uint32_t *drow = (uint32_t *)(dst + (size_t)y * dst_pitch);
         const uint8_t *srow = src + (size_t)y * w * components;
         for (x = 0; x < w; x++) {
             uint8_t r, g, b, a;
@@ -413,6 +471,27 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params)
     glTexParameteri(target, pname, (GLint)(params[0] + 0.5f));
 }
 
+/* RSX-memory accounting for the chains this file allocates.
+ *
+ * The base-pitch layout costs 1.5x the tight one for a square image (2*h0 rows
+ * at the base pitch against 4/3*h0), which is the one number that could turn a
+ * working texture budget into allocation failures on a map with many large
+ * textures.  Nothing in the engine asks how much texture memory is live, so this
+ * reports it once every 64 chains: the total is a running sum of what has been
+ * reserved (frees are not subtracted), i.e. an upper bound. */
+static uint64_t s_chain_bytes;
+static unsigned s_chain_count;
+
+static void ps3gl_textures_note_chain(uint64_t bytes)
+{
+    s_chain_bytes += bytes;
+    s_chain_count++;
+    if ((s_chain_count % 64) == 0)
+        ps3gl_log("[ps3gl] texture chains: %u reserved, %.2f MiB RSX "
+                  "(base-pitch layout, frees not subtracted)\n",
+                  s_chain_count, (double)s_chain_bytes / (1024.0 * 1024.0));
+}
+
 /* AC calls glTexImage2D once per mip level with the *level's* dimensions
  * (texture.cpp:uploadtexture halves tw/th each iteration).
  *
@@ -428,7 +507,8 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     int components, luminance, has_alpha, bgra, levels;
     uint8_t *block;
     uint8_t *dst;
-    uint64_t chain = 0, off = 0;
+    uint64_t chain = 0, off = 0, slot = 0;
+    uint32_t pitch = 0;
 
     (void)border;
 
@@ -473,7 +553,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         }
         levels = mip_levels_for(width, height);
         chain = ps3gl_texture_chain_bytes(width, height);
-        if (!chain || chain > (uint64_t)PS3GL_MAX_TEXTURE_BYTES) {
+        if (chain > (uint64_t)PS3GL_MAX_TEXTURE_BYTES) {
             ps3gl_log("[ps3gl] WARNING: texture %d refused: %dx%d needs %llu bytes, "
                       "budget is %u\n", t->glname, (int)width, (int)height,
                       (unsigned long long)chain, (unsigned)PS3GL_MAX_TEXTURE_BYTES);
@@ -503,7 +583,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         rsxAddressToOffset(t->data, &t->offset);
 
         t->gcm_tex.format    = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN;
-        t->gcm_tex.mipmap    = (uint8_t)levels;
+        t->gcm_tex.mipmap    = 1;      /* levels uploaded so far; grows as they land */
         t->gcm_tex.dimension = GCM_TEXTURE_DIMS_2D;
         t->gcm_tex.cubemap   = GCM_FALSE;
         t->gcm_tex.remap     = PS3GL_TEX_REMAP_IDENTITY;
@@ -511,8 +591,12 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         t->gcm_tex.height    = (u16)height;
         t->gcm_tex.depth     = 1;
         t->gcm_tex.location  = GCM_LOCATION_RSX;
-        t->gcm_tex.pitch     = (u32)(width * 4);
+        /* The one pitch of the whole pyramid: the RSX multiplies it by the rows
+         * above a level to find that level (chain_pitch()). */
+        t->gcm_tex.pitch     = chain_pitch(width);
         t->gcm_tex.offset    = t->offset;
+
+        ps3gl_textures_note_chain(chain);
     } else {
         int lw, lh;
 
@@ -527,15 +611,18 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
             return;
         }
 
-        /* The level's slot is [off, off + level_bytes(level dims)); a level
-         * whose own dimensions are larger than its slot would run into the next
-         * one, so it is refused rather than clamped (AC always passes the level
-         * dimensions, so this only ever fires on corrupt input). */
+        /* The level's slot is [off, off + pitch*h_level); a level whose own
+         * dimensions are larger than that slot would run into the next one, so
+         * it is refused rather than clamped (AC always passes the level
+         * dimensions, so this only ever fires on corrupt input).  Both the row
+         * count and the row width have to fit: the row stride is the base pitch,
+         * not this level's own width. */
         lw = level_dim(t->width, level);
         lh = level_dim(t->height, level);
         off = level_offset(t, level);
-        if (off + level_bytes(lw, lh) > chain ||
-            level_bytes(width, height) > level_bytes(lw, lh)) {
+        slot = level_slot_bytes(t->width, t->height, level);
+        if (off + slot > chain || width > lw || height > lh ||
+            level_bytes(width, height) > slot) {
             ps3gl_log("[ps3gl] WARNING: texture %d level %d refused: %dx%d does not "
                       "fit its %dx%d slot at offset %llu of %llu\n",
                       t->glname, (int)level, (int)width, (int)height, lw, lh,
@@ -543,16 +630,22 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
             return;
         }
 
-        if (t->num_levels < (uint8_t)(level + 1))
+        if (t->num_levels < (uint8_t)(level + 1)) {
             t->num_levels = (uint8_t)(level + 1);
+            /* The descriptor is re-loaded at bind time, so the sampler is always
+             * told how many levels actually exist, so a partially uploaded
+             * chain never advertises a slot that still holds foreign bytes. */
+            t->gcm_tex.mipmap = t->num_levels;
+        }
         t->content_dirty = 1;
     }
 
     if (!pixels) return;
 
     dst = t->data + off;
+    pitch = chain_pitch(t->width);
 
-    convert_level(dst, (const uint8_t *)pixels, width, height,
+    convert_level(dst, pitch, (const uint8_t *)pixels, width, height,
                   components, has_alpha, luminance, bgra);
 
     ps3gl.tmu[ps3gl.active_tmu].dirty = 1;
@@ -599,8 +692,11 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
         uint8_t *drow = t->data + ((size_t)(yoff + y) * t->width + xoff) * 4;
         const uint8_t *srow = (const uint8_t *)pixels + (size_t)y * w * components;
         /* Reuse the level converter row by row: convert_level writes whole rows
-         * of a w-wide image, which is exactly one sub-rectangle row here. */
-        convert_level(drow, srow, w, 1, components, has_alpha, luminance, bgra);
+         * of a w-wide image, which is exactly one sub-rectangle row here.  The
+         * destination row stride is level 0's, which is the chain's base pitch,
+         * so level 0 stays byte-identical to the pre-W8-S4 layout. */
+        convert_level(drow, chain_pitch(t->width), srow, w, 1,
+                      components, has_alpha, luminance, bgra);
     }
 
     t->content_dirty = 1;
@@ -778,8 +874,15 @@ void ps3gl_apply_textures(void)
 
         rsxLoadTexture(ctx, (u8)i, &t->gcm_tex);
         {
-            /* maxlod is 4.8 fixed point, not a level count. */
-            uint16_t maxlod = (uint16_t)(((t->num_levels ? t->num_levels : 1) - 1) << 8);
+            /* maxlod is 4.8 fixed point, not a level count:
+             * (levels - 1) << 8.  It states the levels that actually exist, so
+             * the sampler may walk the WHOLE chain -- that is what the base-pitch
+             * layout bought, and it is required: minified 3D textures with a
+             * truncated LOD range sample a level too sharp for their footprint
+             * (W8-S3's cap) instead of the mip that averages them (ps3 skill §3
+             * "Always upload full mipmap chains"). */
+            uint8_t  lv     = t->num_levels ? t->num_levels : 1;
+            uint16_t maxlod = (uint16_t)((lv - 1) << 8);
             rsxTextureControl(ctx, (u8)i, GCM_TRUE, 0, maxlod, GCM_TEXTURE_MAX_ANISO_1);
         }
         /* min filter keeps its mip mode whenever the chain can actually be

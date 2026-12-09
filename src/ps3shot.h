@@ -12,7 +12,8 @@
  *        accessor ps3gl's glReadPixels()/glCopyTexSubImage2D() use)
  *     -> A8R8G8B8 -> RGB24 (rows top to bottom, alpha dropped)
  *     -> minimal PNG encoder on top of zlib (portlibs zlib, -lz)
- *     -> cellFs/sysFs write under the AC install root (acps3_resolve_path)
+ *     -> sysLv2Fs* write (raw lv2 syscalls) under the AC install root
+ *        (acps3_resolve_path)
  *
  * Why not libpng: the tree already links zlib for AC's own gzip/crc32 use and
  * a PNG of a 720p frame is 4 header chunks around one zlib stream.  A local
@@ -20,7 +21,7 @@
  * instead of trusting a library we cannot run on a PS3 here.
  *
  * Host builds: compiled with -DPS3SHOT_HOST_NULL the console readback and the
- * cellFs write are replaced by a caller-supplied A8R8G8B8 buffer
+ * sysLv2Fs write are replaced by a caller-supplied A8R8G8B8 buffer
  * (ps3shot_set_source) and plain stdio, so the encoder and the whole pipeline
  * are exercised byte-for-byte off-console -- that is what
  * tools/tests/shot_test.c does.
@@ -52,7 +53,7 @@ extern "C" {
 #define PS3SHOT_ECOMP      (-3)  /* zlib compress2() did not return Z_OK */
 #define PS3SHOT_ENOMEM     (-4)  /* malloc() failed while building the image */
 #define PS3SHOT_ENOSPC     (-5)  /* PNG does not fit the caller's buffer */
-#define PS3SHOT_EIO        (-6)  /* open/write/close failed (cellFs or stdio) */
+#define PS3SHOT_EIO        (-6)  /* open/write/close failed (sysLv2Fs or stdio) */
 #define PS3SHOT_EBADSRC    (-7)  /* injected source unusable: pitch < width*4 */
 
 /* Longest path this module builds (same budget as ACPS3_MAXPATH). */

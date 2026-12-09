@@ -425,17 +425,77 @@ says which path is live:
 "overbright folded into vertex color (0x808080ff)" check are unaffected: on the
 host null build there is no program data, so the fold path is exercised there.
 
-### 6.5 Fog: uniforms wired, program not (documented stub)
+### 6.5 Fog: implemented, and *measured in the frame* (W8-S1; fixed in W8-S3)
 
-`glFogf/glFogi/glFogfv` are stored and now uploaded *if* a program declares
-`fog_color`/`fog_params`. **No shipped program declares them**, because fog
-cannot be applied from a uniform alone: linear fog needs a per-fragment or
-per-vertex **fog factor**, and ps3gl's shared vertex program passes only
-`color`/`tc0`/`tc1`. The two ways to finish it (both in
-`docs/renderer-architecture.md` §6.4) are a VP permutation that writes the
-factor into a varying, or a CPU fog factor packed into `tc1.y` for the world
-passes — the RSX has no fog unit. This is a **visual** gap (no aerial
-perspective), not a correctness one, and it is counted as open item O3 in §9.
+`glFogf/glFogi/glFogfv` are stored **and applied**. Linear fog needs a
+per-fragment distance, and the shared vertex program did not produce one, so the
+ramp is built in the vertex program and forwarded to every fragment program that
+draws world geometry.
+
+W8-S1 wrote that ramp, but the frame showed no fog at all: `ps3glfogprobe 1`,
+which forces `fogdist 64` and `fogcolour 0x00FF00`, painted **0.00 %** green
+pixels. W8-S3 traced it to two separate defects. Both are written down here
+because neither is visible unless something is measured *in the frame*:
+
+| # | defect | how it was found | fix |
+|---|---|---|---|
+| F1 | The fog coordinate was `oPosition.w`. That is `-z_eye` only for a standard GL perspective matrix; this shim hands the vertex program one **combined** MVP whose last row is `(0, 0, 0, 1)` (logged as `[ps3gl] frame N: world mvp ... 1.00000`, i.e. `m[15] == 1`), so `w` was 1 at every vertex and the factor was `saturate((1 - 136) / span)`, exactly 0, on every surface. | the readout probes (`ps3glfogprobe 2/3`) returned `enabled` = 1 and a distance of ~1, which ruled out the upload path (the log already showed the right numbers, `[ps3gl] fog upload #N: ... enabled 1`) and left the coordinate. | the fog coordinate is now `-dot(mv[2], position)` -- **row 2 of the modelview is `z_eye`**, exact, no extra matrix and no extra constant. `mv` is a uniform (`c[4..7]`) uploaded with the same generation counter as the MVP, so it costs four registers only when the camera or an object transform actually changed. |
+| F2 | The fog data travelled on `TEXCOORD2`/`TEXCOORD3`, and those varyings arrive as **0** in the fragment programs on this stack. With F1 fixed the frame was *still* 0.00 % green, and the readout-switch lerp (gated on `TEXCOORD3.x`) never painted either: both symptoms of one cause. | the same probe frames -- a switch that reads 0 cannot paint, so "the switch is broken" and "the fog is broken" were one measurement, not two. | the fog factor and colour ride the **spare components of `TEXCOORD0`/`TEXCOORD1`**, which demonstrably work: `oTc0 = (tc0.x, tc0.y, ff, fog.r)`, `oTc1 = (tc1.x, tc1.y, fog.g, fog.b)`. Every fogged FP reads `f = tc0.z` and `fogc = (tc0.w, tc1.z, tc1.w, 1)`. |
+
+One more thing had to change shape, and it is a property of the stack rather than
+of fog: the fog state is **one `PARAM_FLOAT4x4` constant**, not two
+`PARAM_FLOAT4`s. `rsxSetVertexProgramParameter()` dispatches `PARAM_FLOAT4` to a
+one-register block upload and `PARAM_FLOAT4x4` to a count-from-the-table upload,
+and only the latter is the path `mvp` has always used.
+
+Final layout (`shaders/q3_vp.vcg`; upload in
+`ps3gl_shaders.c:ps3gl_apply_shader`):
+
+| constant | registers | contents |
+|---|---|---|
+| `mvp` | `c[0..3]` | combined model-view-projection (`proj * mv`), transposed |
+| `mv` | `c[4..7]` | model-view, transposed -- row 2 is `z_eye` |
+| `fog` | `c[8..11]` | row0 `(start, end, enabled, probe)`, row1 `(r, g, b, 1)`, rows 2-3 reserved |
+
+`start`/`end` come from `GL_FOG_START`/`GL_FOG_END` (AC: `(fog+64)/8` ... `fog`,
+i.e. 136 ... 1024 on `ac_desert`), the colour from `GL_FOG_COLOR`, `enabled` from
+`glEnable`/`glDisable(GL_FOG)`, and `probe` is the readout switch of
+`ps3glfogprobe 2/3` -- 0 in every normal frame, which makes the readout lerps in
+the fragment programs no-ops.
+
+Properties worth keeping when this code is touched:
+
+* **`enabled` is a shader input, not a program choice.** The programs multiply
+  the whole fog term by `fog[0].z`, so `glDisable(GL_FOG)` -- which
+  `gl_drawframe()` does around `draw_envbox()` every frame, and `drawminimap()`
+  does around the top-down radar pass -- needs no second program and no
+  recompile. Every program has its own constant bank, so a program switch
+  re-raises the fog dirty bits.
+* **The values are perspective-correct, not per-vertex.** `z_eye` is a linear
+  function of the position over a planar triangle and the RSX interpolates with
+  the perspective divide, so the ramp is the one desktop GL computes per
+  fragment. A triangle crossing the eye plane is the only case that differs, and
+  it is clipped.
+* **Under `glOrtho`** (HUD, menus, the whole 2D pass) `mv` is the ortho
+  model-view, so `z_eye` is a small constant and `f` stays 0 on every AC map
+  (`fog` is 64...1024 and the start is `(fog+64)/8` >= 16): the HUD is unfogged
+  with `GL_FOG` left enabled, exactly as on the control.
+* **Two houses are still not fogged**, tracked in §9 (O3): the two-TMU
+  `q3_fp_modulate2` (lightmap-style dual texture) and the four water programs
+  `ac_fp_interp_*`. Both are additive/blended special passes whose fog needs its
+  own lerp placement; the world, entities, particles, decals and both overbright
+  programs are fogged.
+
+`GL_FOG_MODE` is tracked for `glGetFloatv` but only `GL_LINEAR` is implemented.
+That is not a limitation for AC: `gl_init()` is the only place that sets the
+mode and it sets `GL_LINEAR`.
+
+Measured after the fix (`build-ps3-logs/w8s3/REPORT.md` §2): the forced-green
+probe paints **5.57 %** of the `ac_desert` frame (0.00 % before), with the near
+crates untouched and the whole beyond-the-doorway view at the fog colour, and an
+outdoor capture shows the map's own fog (136...1024, `#9f8255`) hazing the
+distant village.
+
 
 ### 6.6 Water gating
 
@@ -665,13 +725,14 @@ In order of likelihood, from the checks this port can make without a GPU:
 | R1 | **Nothing has run.** All PS3-side code is compile- and inspection-verified only | first boot may fail anywhere in the chain | §8 checklist; the log lines were placed to bracket every stage |
 | R2 | **`ps3video` mode/`videoConfigure` assumptions** (720p first, `vconfig.pitch` accepted) | black screen on some TVs | log lines 3-5; `ps3video_mode_name()` shows what was picked; forcing `VIDEO_RESOLUTION_480` is a one-line change |
 | R3 | **Six new FPs are unvalidated on hardware** (encoding verified, arithmetic derived) | wrong water/explosion colours | all six are per-slot replaceable; setting `waterreflect 0`/`waterrefract 0` removes the water pair from the frame entirely |
-| R4 | **Fog not applied** (uniforms wired, no program consumes them) | no aerial perspective | needs a VP fog varying or a CPU fog factor in `tc1.y`; §6.5 |
+| R4 | ~~**Fog not applied**~~ **closed in W8-S3**: fog blends to GL_FOG_COLOR in the frame (forced-green probe 0.00 % -> 5.57 %) | -- | section 6.5; the two program families still unfogged are item O3 |
 | R5 | **Water texture matrix is CPU-side** (`ps3gl_vertices.c:apply_texmat`) | warping on large water polys | `watersubdiv` already subdivides; proper fix is a `q` attribute + new VP |
 | R6 | **Indexed draws expanded on the PPE** (`ps3gl_draw.c`) | model bandwidth | Wave 4: `rsxDrawIndexArray` path |
 | R7 | **Deep stencil/shadow paths unexercised** | shadow volumes may leak | single-face path only; two-sided extension intentionally unadvertised |
 | R8 | **`build/out` is shared with W2-B's server build** | a `make clean` there deleted a finished client ELF once | client now writes `build/out/ps3client/`; §5.1 |
 | R9 | Two platform-layer symbols are shimmed by `-D` rather than fixed in `src/ps3platform.cpp` (§5.3) | fragile if that file changes | delete the `-D` once `ps3platform.cpp` includes `<lv2/sysfs.h>`/uses `sysProcessExit` |
 | R10 | `PS3GL_MAX_PROGRAMS` 16 slots × 5 const pointers | state size ~2 KB, irrelevant | — |
+| R14 | ~~**A linear (GCM_TEXTURE_FORMAT_LIN) mip chain is addressed by the RSX as base + pitch * (h0 + h1 + ...), while ps3gl_textures.c packs the levels tightly**~~ **closed in W8-S4**: the chain is now built at the base pitch (level N at `pitch * (h0+…+h(N-1))`), every level is addressable, and the W8-S3 two-level cap is gone (`maxlod = (num_levels-1) << 8`) | the tight layout only agreed with the hardware rule at level 1: levels >= 2 were read from past the block, which was the W8-S2 menu panel (flat luma ~105) and the W8-S4 pale-blue bands on minified world surfaces (flat-blue share 3.28 % capped / 6.09 % pre-cap -> 0.00 %; host 0.00 %) | section 16 has the addressing math, the before/after table and the tint probe; the only size class the 32 MB budget no longer covers is 2048^2 (33.5 MB padded) |
 
 ### Open items handed back
 
@@ -679,7 +740,7 @@ In order of likelihood, from the checks this port can make without a GPU:
 |---|---|---|
 | O1 | `src/ps3platform.cpp` calls `sys_process_exit()` (not a PSL1GHT symbol) and `sysFsGetFreeSize()` without `<lv2/sysfs.h>` — currently bridged by `-D`/`-include` in `build/config-client.mk` | W2-B |
 | O2 | `ps3platform.h`'s `#define lstat(p,s) acps3_lstat(p,s)` makes `acps3_lstat`'s own `lstat()` call (its `#else` branch) recurse into itself — a stack overflow if anything calls it on PS3 | W2-B |
-| O3 | Fog program (§6.5) | wave 3/4 |
+| O3 | Fog: the world is done (W8-S3, section 6.5). Still unfogged: `q3_fp_modulate2` (two-TMU dual texture) and the four `ac_fp_interp_*` water programs | ps3gl |
 | O4 | First frame on RPCS3/hardware (§8) | wave 3 (W2-C harness or a human) |
 | O5 | Input: `main.cpp` still drives SDL2 events/keyboard for the host; the PS3 pad/kb path is W2-E's module, to be wired in wave 3 | W2-E |
 | O6 | `ACWP`/`glGenerateMipmap`-style shortcuts: AC never calls them, but `texture.cpp`'s `GL_TEXTURE_MAX_ANISOTROPY_EXT` probe relies on ps3gl *not* advertising the extension — keep it that way until the RSX filter path is revisited | future |
@@ -1448,17 +1509,24 @@ When it *is* enabled, the per-frame cost is not the fragment program, it is
 `watersubdiv` (`water.cpp`), and the map flag `MHF_DISABLEWATERREFLECT`. Take the
 12.4 budget before and after.
 
-**Fog**: AC sets `GL_FOG` mode/density once (`gl_init()`) and start/end/colour
-every frame in `gl_drawframe()` from the map's `fog`/`fogcolour`, plus the
-underwater variant. ps3gl tracks all of it faithfully and applies none of it
-(`ps3gl_states.c`, fog section; renderer-architecture.md 6.4), so the desktop's
-aerial perspective is missing. What that looks like: the horizon is the *clear
-colour*, which AC sets to the fog colour, so a map reads as a hard horizon rather
-than a wrong-coloured one, and geometry stays fully lit out to `farplane`
-(= `fog*5/2`), which makes the far-plane pop a little more visible. Nothing
-engine-side fixes that -- it needs the fog uniform/permutation in the fragment
-programs. No engine change made here, and no `#ifdef PS3` added: don't "fix" it by
-turning `GL_FOG` off, `glClearColor` is the only fog cue there is.
+**Fog** (W8-S1 — resolved; the paragraph this replaces said "applied none of
+it"): AC sets `GL_FOG` mode/density once (`gl_init()`) and start/end/colour every
+frame in `gl_drawframe()` from the map's `fog`/`fogcolour`, plus the underwater
+variant. That is now a real RSX path: `q3_vp.vcg` writes the eye distance (the
+clip-space `w`, which *is* `-z_eye`) plus the fog colour and parameters into
+`TEXCOORD2`/`TEXCOORD3`, and every world/entity fragment program lerps to the fog
+colour by the `GL_LINEAR` factor. Mechanism, the constant-upload trap that the
+first attempt fell into, and the two passes still unfogged are in §6.5.
+
+Two practical notes for anyone measuring it:
+
+* the official maps pin `fog 1024` from their **embedded** map config
+  (`MHF_AUTOMAPCONFIG`), applied at map load, so `autoexec.cfg` cannot override
+  it — use the `ps3glfogprobe 1` diagnostic in `src/rendergl.cpp`, which forces
+  `fog 64` and a green fog colour from inside the frame;
+* at `fog 1024` the ramp starts at 136 world units, so an indoor view has a fog
+  factor of exactly 0 and looks identical with and without the fog path. Judge it
+  on an outdoor view with a long sightline, not on a corridor.
 
 ### 12.4 Frame-time budget (PS3 only)
 
@@ -2110,3 +2178,126 @@ per-vertex factor, which would have to be CPU-side in `ps3gl_vertices.c`.
 | 15-D | `dynshadow` stays 0 on PS3: `genshadow()` is `src/vertmodel.h` and needs a `GL_RED` readback (`ps3gl_glapi.c`); the `readdepth()` half was done in §12.2 | ps3gl |
 | 15-E | `ps3shot` gives no way to skip the loading frames after `mapready` (`warm` only helps *before* the map), and dumps after a rebuild silently use the previous `EBOOT.BIN` unless `rpcs3-stage-data.sh` is re-run | ps3shot owner / harness |
 | 15-F | a camera that scripts can pin (a `gotoposition` that works outside edit mode, or `editing` becoming writable) would collapse the 21.8/0.023 noise floor to ~0 and make pixel parity a gate instead of a survey | engine / testing |
+
+---
+
+## 16. Texture mip chains: the base-pitch layout (wave 8, W8-S4)
+
+### 16.1 The rule
+
+A `GCM_TEXTURE_FORMAT_LIN` mip pyramid is described to the RSX by **one**
+width/height/pitch/offset (`gcmTexture`; PSL1GHT `gcm_sys.h`, "Size of a texture
+line in bytes"). The hardware therefore has to derive every level from that one
+pitch, and it does it by walking *rows*:
+
+```
+addr(level N) = offset + pitch * (h0 + h1 + ... + h(N-1))
+```
+
+so every level is read at the **base pitch** with only its row count shrinking,
+level N's slot is `pitch * h_N` bytes, and the whole chain is
+`pitch * (h0 + h1 + ... + h_{L-1})`. Two references in this tree state the same
+rule and are worth reading before touching the layout again:
+
+* `vendor/samples/ps3gl/ps3gl_textures.c` — `mip_level_offset(pitch, h0, level)`
+  sums `pitch * mip_level_dim(h0, i)`, `mip_total_size()` sums that over the
+  levels, and `convert_pixels()` takes a `dst_stride` that is that pitch;
+* `vendor/samples/ps3gl-xash/ps3gl_textures.c` — `tex_level_bytes()` is
+  `(w0 * 4) * mip_level_dim(h0, level)` with the comment *"LINEAR: RSX describes
+  the chain from ONE width/height/pitch/offset, every level uses the BASE pitch
+  and only rows shrink -- NOT tightly packed, don't 'fix' it"*.
+
+### 16.2 What the shim did instead, and why it only half-worked
+
+Until W8-S4 `ps3gl_textures.c` packed the levels tightly (level N at
+`base + w0*h0*4 + w1*h1*4 + ...`). For a square chain that coincides with the
+hardware rule at level 1 and diverges above it:
+
+| chain, 256×256 A8R8G8B8 | tight (pre-W8-S4) | RSX (base pitch) |
+|---|---|---|
+| level 0 | 0 | 0 |
+| level 1 | 262 144 | 262 144 |
+| level 2 | 327 680 | **393 216** |
+| level 3 | 360 448 | 458 752 |
+| total | 349 504 B | **523 264 B** |
+
+Levels ≥ 2 were therefore read from *past* the block — from whatever RSX memory
+followed it. Two measured consequences, in the same family:
+
+* W8-S2/W8-S3: the menu panel (a 256×256 `menu.jpg` minified ~2.5×, so LOD ~1.3
+  → it fetches levels 1 **and 2**) came out a flat luma ~105 uncorrelated with
+  the asset. W8-S3 hid that by capping `maxlod` at the two levels the tight
+  layout described (`ps3gl_samplable_levels()`), which pinned LOD to 1.0 — the
+  panel then sampled level 1 exactly and looked right. The cap could not make
+  level 2 legal, it could only stop asking for it.
+* W8-S4: on the minified parts of *world* surfaces (grazing angles, distance,
+  i.e. LOD 2…8) the same out-of-block read shows up as flat pale-blue bands on
+  stone walls — the flat blue of AC's sand skybox (`skymaps/makke/sand_up.jpg`,
+  top rows 58/78/121) read under interior lighting, i.e. **the cap halved the
+  artefact but could not remove it** (flat-blue share of the frame's lower two
+  thirds: 6.09 % pre-cap → 3.28 % capped → 0.00 % fixed; host control 0.00 %).
+
+### 16.3 The fix
+
+`ps3gl_textures.c` now builds the chain the RSX addresses:
+
+| helper | before | after |
+|---|---|---|
+| `chain_pitch(width)` | — | `width * 4`, the one pitch of the whole pyramid, and `gcmTexture.pitch` |
+| `level_slot_bytes(w, h, L)` | `w_L * h_L * 4` | `chain_pitch(w) * h_L` |
+| `level_offset(t, L)` | sum of tight slots above L | sum of `chain_pitch * h_i` above L (the hardware formula, written once) |
+| `ps3gl_texture_chain_bytes()` | sum of tight slots | sum of padded slots |
+| `convert_level()` | row stride `w*4` | row stride `= dst_pitch`, i.e. the base pitch for levels ≥ 1 (level 0 and every sub-image/copy path pass `w*4` and stay byte-identical) |
+| `maxlod` in `ps3gl_apply_textures()` | `(min(2, levels) - 1) << 8` | `(num_levels - 1) << 8` — the whole chain |
+| `gcmTexture.mipmap` | levels *allocated* | levels *uploaded* (`num_levels`), kept in sync as they land |
+
+`ps3gl_samplable_levels()` is gone. What remains is `ps3gl_min_filter()`, which
+collapses a mip min filter to its base filter only when the texture has a single
+uploaded level (a mipless HUD atlas) — a statement about uploaded data, not
+about where the hardware looks.
+
+Cost: a padded chain is **1.5×** the tight one for a square image (2·h0 rows at
+the base pitch instead of 4/3·h0) and 2× for a 1×N strip. AC's largest texture is
+1024×1024 (6 skybox faces): 8.4 MB padded against 5.6 MB tight, well inside
+`PS3GL_MAX_TEXTURE_BYTES` (32 MB); a 2048² chain would be 33.5 MB and is refused,
+which is the one size class the budget no longer covers. Live RSX texture memory
+is logged every 64 chains (`[ps3gl] texture chains: N reserved, X MiB RSX
+(base-pitch layout, ...)`): 61.5 MiB after 64 chains on `ac_desert`, no
+allocation failures in any capture.
+
+### 16.4 Measured
+
+Evidence, all on RPCS3 at 1280×720, comparator `build-ps3-logs/w8j/compare.py`
+(same reader as every wave-8 number) plus `build-ps3-logs/w8s4/mipstats.py`
+(flat-blue share) and `build-ps3-logs/w8s4/tintstats.py` (per-level tint probe):
+
+| what | before | after | host |
+|---|---|---|---|
+| flat-blue share, `ac_desert`, lower 2/3 | 3.28 % (cap) / 6.09 % (no cap) | **0.00 %** | 0.00 % |
+| panel interior luma, median | 28.0 | 27.1 | 27.4 |
+| panel interior luma, mean | 53.9 | **29.3** | 29.1 |
+| hue TV, `ac_desert` vs control | 0.125 | **0.036** | floor 0.023 |
+| `glshim_test.sh` | 116/0 | 120/0 | — |
+
+The panel is the view-independent one: a fixed on-screen rectangle (645,300 …
+706,425) showing one texture at a fixed minification in every frame, so those
+numbers are directly comparable. Its **mean** is what the cap got wrong (53.9
+against the host's 29.1: LOD pinned at 1.0 keeps the glyph edges un-averaged);
+with the full chain it matches the host to 0.2 luma.
+
+World-level parity against the host control stays a lottery for the reason 15-F
+already records: the spawn is random per boot, so `ac_desert`/`ac_urban` frames
+are different views of the map. `build-ps3-logs/w8s4/REPORT.md` §5 tabulates
+every capture with its grid correlation so the reader can see which pairs are
+comparable at all.
+
+### 16.5 Verification
+
+| gate | result |
+|---|---|
+| `sh tools/tests/glshim_test.sh` | **120 checks, 0 failures** (was 116/0; the three tight-layout pins are restated against the base-pitch model, plus one check each for the descriptor's level count, the 64×64 padded size, the base-pitch row stride and the untouched row padding) |
+| `shot_test.sh` | 47 checks, 0 failures |
+| `render_smoke.sh` | PASS |
+| PS3 cross-build | `BUILD_EXIT=0`, `TOC: .got 19568 bytes, r2off 0` |
+| RPCS3 captures | `w8s4-desert`, `w8s4-urban`, `w8s4-aqueous`, 6 frames each, 0 shim warnings, 0 allocation failures, 61-63 fps |
+| per-level tint probe | with the base pitch the frame shows an ordered red→green→blue→yellow LOD ramp and 53.5 % of its pixels carry a level's colour; on the old tight layout the ramp breaks at LOD >= 2 and only 25.6 % do (`build-ps3-logs/w8s4/REPORT.md` §3) |

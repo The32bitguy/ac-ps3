@@ -1,19 +1,55 @@
 /*
  * q3_fp_add.fcg -- Fragment program: texture0 + color
  *
- * PS3GL_TENV_ADD: output = tex2D(tex0, tc0) + vertexColor
+ * PS3GL_TENV_ADD: output = tex2D(tex0, tc0.xy) + vertexColor
  *
  * Compiled with: cgcomp -f q3_fp_add.fcg q3_fp_add.fpo
  */
 
 void main(
     float4 color : COLOR0,
-    float2 tc0   : TEXCOORD0,
+    float4 tc0   : TEXCOORD0,   /* .xy texcoord, .z fog factor, .w fog rgb.r */
+    float4 tc1   : TEXCOORD1,   /* .xy texcoord, .z fog rgb.g, .w fog rgb.b */
+
+    /* Fog (W8-S1).  Both values arrive as *varyings* from q3_vp.vcg, never as
+     * fragment-program constants: on this stack a fragment constant is a patch
+     * to the microcode image, and the image is what identifies the program, so a
+     * patched value never reaches the RSX (see q3_vp.vcg and
+     * build-ps3-logs/w8o/REPORT.md F2).  A vertex constant is loaded by a FIFO
+     * command instead, and the vertex program forwards it here unchanged. */
+    float4 vDbg  : TEXCOORD3,   /* .x readout switch (ps3glfogprobe) */
 
     uniform sampler2D tex0,
 
     out float4 oColor : COLOR
 )
 {
-    oColor = tex2D(tex0, tc0) + color;
+    float4 c = tex2D(tex0, tc0.xy) + color;
+
+    /* Fog (W8-S3).  0 is desktop GL, 1 is the fog colour exactly as desktop GL
+     * would blend to it.  Both arrive as *varyings* in the spare components of
+     * TEXCOORD0/TEXCOORD1 -- q3_vp.vcg explains why not TEXCOORD2/3 and why not
+     * fragment-program constants. */
+    float  f    = tc0.z;
+    float4 fogc = float4(tc0.w, tc1.z, tc1.w, 1.0f);
+
+    oColor = float4(lerp(c.rgb, fogc.rgb, f), c.a);
+    /* W8-S3 readouts (ps3glfogprobe).  vDbg.x is row0.w of the vertex
+     * program's `fog` matrix: a switch, NOT fog state, 0 in every normal frame
+     * (both lerps below are then no-ops).
+     *
+     *   probe 1  (ps3glfogprobe 2)  shows the fog factor f itself:
+     *                               (f, f, 1-f) -- blue = f 0, yellow = f 1.
+     *   probe 2  (ps3glfogprobe 3)  shows the raw fog varyings, which is what
+     *                               tells "the constants never arrived" apart
+     *                               from "the varyings were dropped":
+     *                                 red   = fog factor f
+     *                                 green = fog colour r
+     *                                 blue  = fog colour g
+     *                               A black frame therefore means the fog path
+     *                               carries nothing at all. */
+    float p1 = saturate(1.0f - abs(vDbg.x - 1.0f));
+    float p2 = saturate(1.0f - abs(vDbg.x - 2.0f));
+    oColor = lerp(oColor, float4(f, f, 1.0f - f, 1.0f), p1);
+    oColor = lerp(oColor, float4(f, tc0.w, tc1.z, 1.0f), p2);
 }

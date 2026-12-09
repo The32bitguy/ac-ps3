@@ -338,7 +338,14 @@ typedef struct {
         float  density;
         float  start, end;
         float  color[4];
+        /* Fog-factor readout (`ps3glfogprobe 2`): uploaded as row0.w of the
+         * vertex program's `fog` matrix and used by the fragment programs to
+         * draw the fog factor itself instead of the shaded fragment.  0 in
+         * every normal frame. */
+        int    probe;
     } fog;
+    int fog_uploads;               /* diagnostic: distinct fog uploads logged */
+    float fog_last[16];            /* last logged fog constant block */
 
     int              active_tmu;
     int              client_active_tmu;
@@ -396,6 +403,9 @@ typedef struct {
         void               *vp_ucode;
         uint32_t            vp_ucode_size;
         rsxProgramConst    *mvp_const;
+        /* Model-view (W8-S3): the fog coordinate is -z_eye, which only the
+         * model-view matrix carries -- see q3_vp.vcg and ps3gl_matrices.c. */
+        rsxProgramConst    *mv_const;
         rsxFragmentProgram *fp;
         void               *fp_ucode;
         uint32_t            fp_ucode_size;
@@ -406,8 +416,19 @@ typedef struct {
         rsxProgramConst    *env0_const;
         rsxProgramConst    *env1_const;
         rsxProgramConst    *scale_const;
-        rsxProgramConst    *fog_color_const;
-        rsxProgramConst    *fog_params_const;
+        /* Fog is a *vertex*-program uniform, not a fragment one: see q3_vp.vcg.
+         * Vertex constants are loaded by a FIFO command and are patchable at
+         * run time; a fragment constant is part of the microcode image, which is
+         * also what identifies the program, so a patched value never reaches the
+         * RSX.  The value is forwarded to the fragment program as the
+         * TEXCOORD2/TEXCOORD3 varyings.
+         *
+         * W8-S3: ONE PARAM_FLOAT4x4 constant ("fog", four registers) instead of
+         * two PARAM_FLOAT4 ones (W8-S1).  A single-register upload never lands
+         * on this stack while the four-register block upload that `mvp` uses
+         * does -- build-ps3-logs/w8s3/REPORT.md §3.  Layout:
+         *   row0 = (start, end, enabled, probe)   row1 = (fog r, g, b, 1) */
+        rsxProgramConst    *vp_fog_const;
     } programs[PS3GL_MAX_PROGRAMS];
     int  active_program;
     int  shader_key;
@@ -532,6 +553,8 @@ void ps3gl_apply_states(void);
 void ps3gl_apply_matrices(void);
 void ps3gl_apply_textures(void);
 void ps3gl_apply_shader(void);
+/* Fog-factor readout switch -- see ps3gl.fog.probe and q3_vp.vcg. */
+void ps3gl_fog_probe(int mode);
 
 /* Vertex ring. Returns NULL when the current segment is full. */
 ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset);
@@ -621,6 +644,8 @@ void  ps3gl_stats_reset_frame(void);
 int   ps3gl_matrix_depth(GLenum mode);
 const float *ps3gl_matrix_current(GLenum mode);
 const float *ps3gl_get_mvp(void);
+/* Transposed model-view matrix -- the fog coordinate source (W8-S3). */
+const float *ps3gl_get_mv(void);
 uint32_t ps3gl_get_mvp_generation(void);
 int   ps3gl_shader_key_current(void);
 const char *ps3gl_shader_name_current(void);

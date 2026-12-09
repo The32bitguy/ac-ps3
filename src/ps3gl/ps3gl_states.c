@@ -243,6 +243,61 @@ void ps3gl_states_shutdown(void)
 {
 }
 
+/* The rectangle the RSX may actually keep, in window (top-left origin) rows.
+ *
+ * GL has no separate "viewport clip" command, but a GL viewport DOES clip: no
+ * fragment outside it is ever produced.  On the RSX the only clipping rectangle
+ * that is certainly correct is the scissor (it is already converted from GL's
+ * bottom-left origin), so the GL viewport is folded into it: the effective
+ * scissor is the caller's scissor (or the whole surface when the test is off)
+ * intersected with the viewport rectangle.
+ *
+ * For every pass that uses the whole surface - the world, the HUD, the menus,
+ * all of them - that intersection is the caller's scissor unchanged, so this
+ * cannot regress them.  The two sub-viewport passes are the water mirror
+ * (glViewport(0,0,size,size) with a scissor that is already a sub-rectangle of
+ * that same size x size box) and the minimap mapshot, whose scissor is off - and
+ * the mapshot is the pass that needs it: with nothing clipping it, the envbox
+ * it draws covered the whole 1280x720 frame and the 512x512 readback came back
+ * with sky-coloured pixels over the map
+ * (build-ps3-logs/w8s7/png/ps3-diag1-w8s7-minimap-precopy-view.png). */
+static void ps3gl_emit_scissor(gcmContextData *ctx)
+{
+    int x0 = 0, x1 = (int)ps3gl.screen_w;
+    int y0 = 0, y1 = (int)ps3gl.screen_h;   /* GL: y is measured from the bottom */
+    int vx0, vy0, vx1, vy1, ry;
+
+    if (ps3gl.rs.scissor_enable) {
+        x0 = ps3gl.rs.scissor_x;
+        y0 = ps3gl.rs.scissor_y;
+        x1 = x0 + (int)ps3gl.rs.scissor_w;
+        y1 = y0 + (int)ps3gl.rs.scissor_h;
+    }
+
+    vx0 = ps3gl.rs.vp_x;
+    vy0 = ps3gl.rs.vp_y;
+    vx1 = vx0 + (int)ps3gl.rs.vp_w;
+    vy1 = vy0 + (int)ps3gl.rs.vp_h;
+
+    if (vx0 > x0) x0 = vx0;
+    if (vx1 < x1) x1 = vx1;
+    if (vy0 > y0) y0 = vy0;
+    if (vy1 < y1) y1 = vy1;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)ps3gl.screen_w) x1 = (int)ps3gl.screen_w;
+    if (y1 > (int)ps3gl.screen_h) y1 = (int)ps3gl.screen_h;
+    if (x1 <= x0) x1 = x0 + 1;
+    if (y1 <= y0) y1 = y0 + 1;
+
+    /* One conversion, on the already-intersected rectangle. */
+    ry = (int)ps3gl.screen_h - y1;
+    rsxSetScissor(ctx, (uint16_t)x0, (uint16_t)ry,
+                  (uint16_t)(x1 - x0), (uint16_t)(y1 - y0));
+    w8k_rec('S', x1 - x0, y1 - y0, x0, ry, ps3gl.rs.scissor_enable ? 1 : 0);
+}
+
 void ps3gl_apply_states(void)
 {
     gcmContextData *ctx = ps3gl_get_ctx();
@@ -276,20 +331,8 @@ void ps3gl_apply_states(void)
         rsxSetFrontFace(ctx, ps3gl.rs.front_face == GL_CW ? GCM_FRONTFACE_CW : GCM_FRONTFACE_CCW);
     }
     if (d & PS3GL_DIRTY_SCISSOR) {
-        /* GL scissors are bottom-left origin; GCM is top-left. */
         w8k_frame_check();
-        if (ps3gl.rs.scissor_enable) {
-            int16_t y = (int16_t)((int)ps3gl.screen_h - (int)ps3gl.rs.scissor_y
-                                  - (int)ps3gl.rs.scissor_h);
-            rsxSetScissor(ctx, ps3gl.rs.scissor_x, y,
-                          ps3gl.rs.scissor_w, ps3gl.rs.scissor_h);
-            w8k_rec('S', ps3gl.rs.scissor_w, ps3gl.rs.scissor_h,
-                    ps3gl.rs.scissor_x, y, 1);
-        } else {
-            rsxSetScissor(ctx, 0, 0,
-                          (uint16_t)ps3gl.screen_w, (uint16_t)ps3gl.screen_h);
-            w8k_rec('S', (int)ps3gl.screen_w, (int)ps3gl.screen_h, 0, 0, 0);
-        }
+        ps3gl_emit_scissor(ctx);
     }
     if (d & PS3GL_DIRTY_VIEWPORT) {
         /* PSL1GHT: rsxSetViewport(ctx, x, y, w, h, zmin, zmax, scale[4],
@@ -309,9 +352,23 @@ void ps3gl_apply_states(void)
          * 0..1 range (glDepthRange is a no-op, ps3gl_states.c). */
         static const float zn = 0.0f, zf = 1.0f;
         float scale[4], offset[4];
-        int vx = ps3gl.rs.vp_x, vy = ps3gl.rs.vp_y;
+        int vx = ps3gl.rs.vp_x, vy_gl = ps3gl.rs.vp_y;
         int vw = ps3gl.rs.vp_w, vh = ps3gl.rs.vp_h;
-        int cx, cy, cw, ch;
+        int vy, cx, cy, cw, ch;
+
+        /* W8-S7: GL measures the viewport's y from the BOTTOM of the window, the
+         * RSX window origin is its TOP row, so the same rectangle sits
+         * `screen_h - y - h` rows from the top.  Missing this conversion is
+         * invisible while every pass uses the whole surface (both give y == 0),
+         * which is why it survived until now: the only two sub-viewports in AC
+         * are the water mirror (rendergl.cpp:805) and the big minimap mapshot
+         * (rendergl.cpp:961), and both drew their picture into the *mirrored*
+         * half of the screen.  The minimap's 512x512 mapshot is then read back
+         * with glCopyTexSubImage2D(0,0, 0,0, size,size), i.e. from GL row 0, so
+         * it came out as the bottom 304 of the map's 512 rows stretched over the
+         * whole 540x540 HUD box - the "offset/stretched big minimap" of
+         * showmap 1 on every map (build-ps3-logs/w8s7/REPORT.md). */
+        vy = (int)ps3gl.screen_h - vy_gl - vh;
 
         scale[0]  = vw * 0.5f;
         scale[1]  = vh * -0.5f;
@@ -337,7 +394,15 @@ void ps3gl_apply_states(void)
 
         rsxSetViewport(ctx, (uint16_t)cx, (uint16_t)cy,
                        (uint16_t)cw, (uint16_t)ch, zn, zf, scale, offset);
+        /* W8-S7: the viewport is now part of the clip.  rsxSetViewportClip()
+         * stays at the whole surface (that is what every reference port hands
+         * it, and changing it changed nothing measurable: the minimap mapshot
+         * still had the envbox painted over the whole frame), so the GL
+         * viewport's clipping is folded into the scissor in ps3gl_emit_scissor()
+         * instead - see the comment there.  Both are re-emitted here because the
+         * clip depends on both rectangles. */
         rsxSetViewportClip(ctx, 0, ps3gl.screen_w, ps3gl.screen_h);
+        ps3gl_emit_scissor(ctx);
 
         w8k_frame_check();
         w8k_vp_total++;
@@ -396,7 +461,14 @@ void glEnable(GLenum cap)
     case GL_SCISSOR_TEST:          ps3gl.rs.scissor_enable = 1;    ps3gl.dirty |= PS3GL_DIRTY_SCISSOR; break;
     case GL_STENCIL_TEST:          ps3gl.rs.stencil_enable = 1;    ps3gl.dirty |= PS3GL_DIRTY_STENCIL; break;
     case GL_POLYGON_OFFSET_FILL:   ps3gl.rs.polyoffset_fill = 1;   ps3gl.dirty |= PS3GL_DIRTY_POLYOFFSET; break;
-    case GL_FOG:                   ps3gl.fog.enabled = 1;          break;
+    /* W8-S1: the fog *state* reaches the fragment programs through the
+     * `fog_params` uniform (bit 1 of fog_dirty: x=start, y=end, z=enabled), so a
+     * change of the enabled flag has to mark it.  Only on an actual change --
+     * rendergl.cpp toggles GL_FOG around the skybox every frame, and an
+     * unconditional mark would re-patch and re-publish a fragment program twice
+     * per frame for no visual difference. */
+    case GL_FOG:                   if (!ps3gl.fog.enabled) { ps3gl.fog.enabled = 1; ps3gl.fog_dirty |= 2u; }
+                                   break;
     case GL_TEXTURE_2D:            ps3gl.tmu[ps3gl.active_tmu].enabled = 1;
                                    ps3gl.tmu[ps3gl.active_tmu].dirty = 1; break;
     case GL_STENCIL_TEST_TWO_SIDE_EXT:
@@ -418,7 +490,8 @@ void glDisable(GLenum cap)
     case GL_SCISSOR_TEST:          ps3gl.rs.scissor_enable = 0;    ps3gl.dirty |= PS3GL_DIRTY_SCISSOR; break;
     case GL_STENCIL_TEST:          ps3gl.rs.stencil_enable = 0;    ps3gl.dirty |= PS3GL_DIRTY_STENCIL; break;
     case GL_POLYGON_OFFSET_FILL:   ps3gl.rs.polyoffset_fill = 0;   ps3gl.dirty |= PS3GL_DIRTY_POLYOFFSET; break;
-    case GL_FOG:                   ps3gl.fog.enabled = 0;          break;
+    case GL_FOG:                   if (ps3gl.fog.enabled) { ps3gl.fog.enabled = 0; ps3gl.fog_dirty |= 2u; }
+                                   break;
     case GL_TEXTURE_2D:            ps3gl.tmu[ps3gl.active_tmu].enabled = 0;
                                    ps3gl.tmu[ps3gl.active_tmu].dirty = 1; break;
     case GL_STENCIL_TEST_TWO_SIDE_EXT:
@@ -813,19 +886,37 @@ void glFlush(void)
 /* ---------------------------------------------------------------- */
 /* Fog                                                              */
 /* ---------------------------------------------------------------- */
-/* AC: rendergl.cpp:140-142 sets GL_LINEAR + density, :1036-1052 sets start/end
- * and colour per frame from the map's fog setting. State is tracked faithfully so
- * the values are inspectable (and glGetFloatv answers), but it is NOT applied to
- * any draw yet -- that needs a fog uniform in the fragment programs, see
- * docs/renderer-architecture.md §6.4. A visual gap, not a correctness gap. */
+/* AC: rendergl.cpp gl_init() sets GL_LINEAR + density once, and glView() sets
+ * start/end and colour every frame from the map's `fog` / `fogcolour`
+ * (rendergl.cpp:1856-1860), plus a water variant while the camera is under the
+ * surface.
+ *
+ * These values are now *applied* (W8-S1), not just recorded: the fog models the
+ * fragment programs in src/ps3gl/shaders/ read is
+ *
+ *     TEXCOORD2.x   eye-space distance, written by q3_vp.vcg as clip w
+ *     fog_params    (start, end, enabled)  -- this block
+ *     fog_color     GL_FOG_COLOR           -- this block
+ *
+ * and `f` = saturate((eyeZ - start) / (end - start)) * enabled, with the final
+ * colour lerped to fog_color.  Every setter below therefore has to raise the
+ * matching fog_dirty bit, which is what actually pushes the value to a program
+ * (ps3gl_shaders.c:ps3gl_apply_shader()); without it a mid-frame change -- the
+ * underwater switch is exactly that -- would not arrive until the next program
+ * switch.
+ *
+ * GL_FOG_MODE is tracked for glGetFloatv but the shaders implement GL_LINEAR
+ * only.  That is not a limitation for AC: `gl_init()` is the single place that
+ * sets the mode and it sets GL_LINEAR, so an EXP/EXP2 value can only come from
+ * code that does not exist here. */
 
 void glFogf(GLenum pname, GLfloat param)
 {
     if (!ps3gl_ptr) return;
     switch (pname) {
     case GL_FOG_DENSITY: ps3gl.fog.density = param; break;
-    case GL_FOG_START:   ps3gl.fog.start   = param; break;
-    case GL_FOG_END:     ps3gl.fog.end     = param; break;
+    case GL_FOG_START:   ps3gl.fog.start   = param; ps3gl.fog_dirty |= 2u; break;
+    case GL_FOG_END:     ps3gl.fog.end     = param; ps3gl.fog_dirty |= 2u; break;
     case GL_FOG_MODE:    ps3gl.fog.mode    = (GLenum)(GLint)param; break;
     default: break;
     }
@@ -843,6 +934,7 @@ void glFogfv(GLenum pname, const GLfloat *params)
     if (pname == GL_FOG_COLOR) {
         for (i = 0; i < 4; i++)
             ps3gl.fog.color[i] = params[i];
+        ps3gl.fog_dirty |= 1u;
         return;
     }
     glFogf(pname, params[0]);

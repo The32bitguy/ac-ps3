@@ -11,10 +11,49 @@ font *curfont = NULL;
 
 VARP(allowblinkingtext, 0, 0, 1); // if you're so inclined
 
+/* Why a font atlas is loaded with mipmapping OFF on PS3
+ * ------------------------------------------------------------------
+ * A glyph atlas is a packing, not an image: config/font_*.cfg lays the glyphs
+ * out 1-4 px apart (`font default ... 32 64 0 2 0 -2` -> a 23x62 cell every
+ * 24-66 px of a 512x512 sheet). Every mip level above 0 therefore averages
+ * *neighbouring glyphs* into each texel, so a level never holds a smaller
+ * glyph, it holds a smear of the whole neighbourhood.
+ *
+ * That is harmless on a desktop driver because `draw_text()` picks its blend
+ * from the atlas depth: the grayscale+alpha `chars_default.png` arrives as
+ * 16 bpp, takes the additive branch (`bpp != 32` -> GL_SRC_ALPHA/GL_ONE) and a
+ * smeared alpha only adds a faint glow around the glyph.
+ *
+ * On this build the same PNG arrives through SDL2_image as 32 bpp RGBA, so
+ * `draw_text()` takes GL_ONE_MINUS_SRC_ALPHA instead, and the HUD draws text at
+ * FONTH = 64 virtual units of a VIRTW x VIRTH = 3200 x 1800 space -- about 13 px
+ * of a 720p frame, i.e. a 5x minification, LOD ~= 2.3. At that LOD the sampler
+ * returns a cell-wide alpha of ~0.4, which an alpha blend paints as a solid
+ * rectangle of the text colour. That is the reported symptom exactly: a grey
+ * panel whose "text" is a row of tinted blocks, unreadable, with the per-line
+ * console colours still faintly visible inside them.
+ *
+ * Sampling a packed glyph atlas from level 0 is the fix, not a workaround: it
+ * is the only level that contains a glyph. `GL_LINEAR` (no mip) still gives
+ * bilinear minification, which is what a 5x-reduced bitmap font wants.
+ *
+ * Geometry is unaffected: resizetexture() rounds a non-power-of-two sheet up
+ * whether or not mipmapping is on, so chars_default (512x512), chars_serif
+ * (690x690 -> 1024x1024) and huddigits (400x64 -> 512x64) all keep the
+ * dimensions their `fontchar` UVs were authored against.
+ *
+ * Measured on ac_desert, menu open (build-ps3-logs/w8s2/REPORT.md): the
+ * console strip goes from "6 rows of tinted blocks, 0 readable glyphs" to the
+ * engine's own boot text, pixel-legible, and the menu panel from blocks to
+ * "[ main menu ] / Multiplayer / Singleplayer / Settings / ...". */
 void newfont(char *name, char *tex, int *defaultw, int *defaulth, int *offsetx, int *offsety, int *offsetw, int *offseth)
 {
     if(*defaulth < 10) return;          // (becomes FONTH)
+#ifdef PS3
+    Texture *_tex = textureload(tex, 0, false);
+#else
     Texture *_tex = textureload(tex);
+#endif
     if(_tex == notexture || !_tex->xs || !_tex->ys) return;
     font *f = fonts.access(name);
     if(!f)
@@ -473,7 +512,19 @@ void addigraph(char *fname)
     if(mnem && *mnem && !igraphs.access(mnem))
     { // new mnem
         defformatstring(filename)("%s%s.png", IGRAPHPATH, fname);
+        /* Same reasoning as newfont(): an igraph is a tile strip sampled inside
+         * one frame (`render_igraphs` uses `fw = ys/xs` UVs) and drawn at
+         * FONTH*igraphsize/100 -- 13 px of a 720p frame for the menu's key-hint
+         * icons, from a sheet authored at 32-64 px. A mip chain of a strip
+         * blends neighbouring frames, so the hints became grey striped blocks
+         * ("ladders") instead of keys. Level 0 + bilinear is what a tile strip
+         * sampled at 2-5x reduction wants. PS3 only: the host build keeps its
+         * chain, which the host control captures are the reference for. */
+#ifdef PS3
+        Texture *tex = textureload(filename, 0, false);
+#else
         Texture *tex = textureload(filename);
+#endif
         if(tex != notexture && tex->xs && tex->ys)
         {
             igraph &ig = igraphs[newstring(mnem)];

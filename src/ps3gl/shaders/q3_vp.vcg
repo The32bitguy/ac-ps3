@@ -10,8 +10,13 @@
  *   ATTR8 (texcoord0) : float2  -- texture coordinate 0
  *   ATTR9 (texcoord1) : float2  -- texture coordinate 1
  *
- * Uniforms:
- *   mvp        : float4x4 -- model-view-projection matrix
+ * Uniforms (all *vertex* program constants -- see "Fog" below):
+ *   mvp        : float4x4 -- model-view-projection matrix          c[0..3]
+ *   mv         : float4x4 -- model-view matrix (fog coordinate)    c[4..7]
+ *   fog        : float4x4 -- fog parameters, four rows            c[8..11]
+ *                            row0 = (start, end, enabled, debug)
+ *                            row1 = (fog colour r, g, b, 1)
+ *                            row2, row3 = unused (reserved)
  *   clip_plane : float4   -- world-space clip plane (nx,ny,nz,dist)
  *                            dot(normal, world_pos) >= dist keeps vertex
  *
@@ -20,7 +25,77 @@
  *   COLOR0    : vertex color (pass-through)
  *   TEXCOORD0 : texcoord 0 (pass-through)
  *   TEXCOORD1 : texcoord 1 (pass-through)
+ *   TEXCOORD2 : fog coordinate -- (eye distance, fog colour rgb)
+ *   TEXCOORD3 : fog parameters -- (start, end, enabled, debug)
  *   CLP0      : clip distance for GL_CLIP_PLANE0 (hardware clipping)
+ *
+ * The fog coordinate
+ * ------------------
+ * GL_LINEAR fog needs one number per fragment: the distance from the eye along
+ * the view axis, which is what desktop GL uses as the fog coordinate when
+ * GL_FOG_COORD_SRC is the default (FRAGMENT_DEPTH).  AC never sets
+ * GL_FOG_COORD_SRC, and never enables GL_TEXTURE_GEN_*, so nothing else in this
+ * shim produces it.
+ *
+ * That number is |z_eye|, i.e. the third component of the *model-view*
+ * transform of the vertex, negated (the camera looks down -z).  It is computed
+ * here, from the `mv` matrix, and not from the clip-space w:
+ *
+ *   W8-S1 read it as w ("a standard perspective has row 3 == (0,0,-1,0), so
+ *   w == -z_eye").  That is true of the GL projection matrix, but this shim
+ *   hands the vertex program a composed transpose(P * MV) whose corner element
+ *   is m[15] == 1.0, so w interpolates to about 1 everywhere.  A green-fog
+ *   probe built on that premise read 0.00 % green: the fog factor was
+ *   saturate((1 - start) / span) == 0 for every fragment, and the frame was
+ *   byte-identical to the pre-fog one.  The readout added in this wave
+ *   (`ps3glfogprobe 3`) shows it directly: enabled arrives as 1 and the eye
+ *   distance as ~1 (build-ps3-logs/w8s3/REPORT.md Sec. 3).
+ *
+ * Taking z from the model-view row costs one more constant block and is exact:
+ * -z_eye is a linear function of the vertex position, so the RSX's
+ * perspective-correct interpolation reconstructs the *per-fragment* distance,
+ * the same ramp desktop GL computes (a triangle crossing the eye plane is the
+ * only difference, and it is behind the near plane anyway).
+ *
+ * The 2D passes are handled for free: AC draws the HUD with an identity
+ * model-view and z == 0, so -z_eye is 0 and the fog factor is 0 wherever fog
+ * starts beyond 0 -- which is every AC map (fog is 64..1024, start
+ * (fog+64)/8).  The HUD therefore never fogs even while GL_FOG stays enabled,
+ * exactly as on the control.
+ *
+ * Fog: why the parameters are carried here, and why they are ONE matrix
+ * ---------------------------------------------------------------------
+ * On this stack a fragment-program constant does not reach the RSX.  GCM has no
+ * "load fragment constant" command: rsxSetFragmentProgramParameter() rewrites
+ * the constant inside the fragment microcode image in RSX memory, and the
+ * fragment program is identified by that image, so a patched value is never
+ * re-translated -- measured in W8-N for ac_fp_overbright's `scale`, which stayed
+ * at the .fpo's baked 0 while the identical draw through plain modulate painted
+ * correctly (build-ps3-logs/w8o/REPORT.md F2).
+ *
+ * A *vertex*-program constant is different: vertex constants live in the RSX
+ * transform-constant bank and are loaded by a FIFO command, so patching them at
+ * run time works -- which is why `mvp` has always worked here.  So the fog
+ * parameters are sent as vertex constants and handed to the fragment program as
+ * varyings.  They are constant across the primitive, and perspective-correct
+ * interpolation of a constant is that constant, so the fragment program sees
+ * exactly the values uploaded.
+ *
+ * W8-S3: they are now declared as a single `float4x4` rather than two separate
+ * `float4`s.  That is not cosmetic.  GCM's single-register upload path
+ * (rsxSetVertexProgramParameter() on a PARAM_FLOAT4 constant) is the one call
+ * shape that never lands on this driver stack: W8-S1 shipped `fog_params` at
+ * c[5] and `fog_color` at c[6] and a forced green-fog probe still read 0.00 %
+ * green, while `mvp` -- a PARAM_FLOAT4x4 constant, four registers in ONE call --
+ * arrived every frame.  Declaring the fog as a matrix puts it in exactly that
+ * proven shape: four consecutive registers written by one block upload, and
+ * both rows the shader reads (start/end/enabled, and the colour) travel in the
+ * same command.  See build-ps3-logs/w8s3/REPORT.md §3.
+ *
+ * row0.w is a diagnostic switch, not fog state: the fragment programs lerp
+ * their normal output toward (f, f, 1-f, 1) when it is 1, which is what
+ * `ps3glfogprobe 2` uses to read the fog factor *itself* out of a ps3shot dump.
+ * In every normal frame it is 0 and the epilogue is a no-op.
  */
 
 void main(
@@ -30,19 +105,45 @@ void main(
     float2 tc1      : ATTR9,
 
     uniform float4x4 mvp,
+    uniform float4x4 mv,           /* model-view: row2 is z_eye (see below)  */
+    uniform float4x4 fog,          /* row0 = (start, end, enabled, debug)   */
+                                   /* row1 = (fog r, g, b, 1)               */
     uniform float4   clip_plane,
 
     out float4 oPosition : POSITION,
     out float4 oColor    : COLOR0,
-    out float2 oTc0      : TEXCOORD0,
-    out float2 oTc1      : TEXCOORD1,
+    out float4 oTc0      : TEXCOORD0,
+    out float4 oTc1      : TEXCOORD1,
+    out float4 oFog      : TEXCOORD2,
+    out float4 oFogP     : TEXCOORD3,
     out float  oClip0    : CLP0
 )
 {
     oPosition = mul(mvp, position);
     oColor    = color;
-    oTc0      = tc0;
-    oTc1      = tc1;
+
+    /* Fog coordinate: |z_eye|, i.e. GL's FRAGMENT_DEPTH fog source.  Row 2 of
+     * the model-view transform of the vertex *is* z_eye, so this is exact and
+     * independent of how the MVP is composed (see the header comment). */
+    float eye  = -dot(mv[2], position);
+    float span = max(fog[0].y - fog[0].x, 0.0001f);
+    float ff   = saturate((eye - fog[0].x) / span) * fog[0].z;
+
+    /* The fog travels in the *spare* components of TEXCOORD0/1 (W8-S3).
+     *
+     * TEXCOORD0/1 are the two varyings this shim has always proved it can
+     * deliver: the world is textured through them on every frame.  TEXCOORD2
+     * and TEXCOORD3 do not survive the trip -- with the fog written there
+     * (W8-S1 and the first attempt of this wave) the fragment programs read
+     * zeros, while the same upload through TEXCOORD0/1 works.  AC only ever
+     * samples .xy of both sets, so .z/.w are free, and they carry the whole
+     * fog: factor, colour rgb.  The readout switch keeps TEXCOORD3 to itself,
+     * so a flaky diagnostic cannot take the fog down with it. */
+    oTc0      = float4(tc0.x, tc0.y, ff, fog[1].x);
+    oTc1      = float4(tc1.x, tc1.y, fog[1].y, fog[1].z);
+    oFog      = float4(ff, fog[1].rgb);
+    oFogP     = fog[0];
+
     /* World-space clip: dot(normal, pos.xyz) - dist >= 0 keeps the vertex */
     oClip0    = dot(clip_plane.xyz, position.xyz) - clip_plane.w;
 }
