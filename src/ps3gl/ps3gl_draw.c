@@ -35,6 +35,26 @@ static void w8l_mul(float *out, const float *a, const float *b)
     for (r = 0; r < 16; r++) out[r] = t[r];
 }
 
+/* Emitter label for the FIFO trace, which costs one branch chain per batch and
+ * is a string the trace history keeps (so it must stay a literal, not a
+ * formatted buffer).  W9: a switch instead of the comparison chain that
+ * ps3gl_submit() used to evaluate inline; same three strings, same choice. */
+static const char *prim_emitter(GLenum prim)
+{
+    switch (prim) {
+    case GL_QUADS:
+    case GL_QUAD_STRIP:
+        return "submit/quads";
+    case GL_TRIANGLES:
+    case GL_TRIANGLE_STRIP:
+    case GL_TRIANGLE_FAN:
+    case GL_POLYGON:
+        return "submit/tri";
+    default:
+        return "submit/other";
+    }
+}
+
 /* verts already live in the ring at `offset`; just bind, state, draw. */
 void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenum prim)
 {
@@ -203,10 +223,7 @@ void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenu
      * itself) must fit inside the command buffer, or librsx drops whichever
      * command hits `end` and the RSX is left with a stream that does not match
      * what ps3gl believes it issued -- the R12 desync.  See ps3gl_main.c. */
-    ps3gl_fifo_guard(prim == GL_QUADS || prim == GL_QUAD_STRIP ? "submit/quads"
-                     : prim == GL_TRIANGLES || prim == GL_TRIANGLE_STRIP
-                       || prim == GL_TRIANGLE_FAN || prim == GL_POLYGON
-                       ? "submit/tri" : "submit/other");
+    ps3gl_fifo_guard(prim_emitter(prim));
     ps3gl.fifo.group_batches++;
 
     ps3gl_apply_states();
@@ -394,18 +411,300 @@ void glActiveTextureARB(GLenum texture)
     glActiveTexture(texture);
 }
 
+/* ---------------------------------------------------------------- */
+/* Client-array index validation (W9)                               */
+/* ---------------------------------------------------------------- */
+
+/* Is every index of `indices` inside [0, limit)?
+ *
+ * One pass over the index array, no pointer arithmetic and no stores.  The
+ * well-formed case -- every frame the client actually draws -- now costs one
+ * compare per index, and the branch that used to sit in front of *every*
+ * attribute read of *every* vertex is gone.  A malformed array is still refused
+ * with the same message as before; that path just runs the ordered walk below
+ * instead of the copy loop.
+ *
+ * `limit` is a positive int, so `hi < limit` also proves every index fits an
+ * int: an index of 0x80000000 or above fails this test and the refusal path
+ * picks the exact message the old loop printed for it. */
+static int index_array_in_range(GLenum type, const void *indices,
+                                int count, int limit)
+{
+    int i;
+
+    if (!indices)
+        return 1;
+
+    switch (type) {
+    case GL_UNSIGNED_SHORT:
+    {
+        const uint16_t *p = (const uint16_t *)indices;
+        int hi = 0;
+
+        for (i = 0; i < count; i++)
+            if (p[i] > hi) hi = p[i];
+        return hi < limit;
+    }
+    case GL_UNSIGNED_INT:
+    {
+        const uint32_t *p = (const uint32_t *)indices;
+        uint32_t hi = 0;
+
+        for (i = 0; i < count; i++)
+            if (p[i] > hi) hi = p[i];
+        return hi < (uint32_t)limit;
+    }
+    case GL_UNSIGNED_BYTE:
+    {
+        const uint8_t *p = (const uint8_t *)indices;
+        int hi = 0;
+
+        for (i = 0; i < count; i++)
+            if (p[i] > hi) hi = p[i];
+        return hi < limit;
+    }
+    default:
+        /* Unsupported index type: refused, exactly as the old `default:
+         * return -1;` inside the loop did. */
+        return 0;
+    }
+}
+
+/* The refusal.  Walks the index array in element order and reports the *first*
+ * offending element with the message the original per-vertex loop printed --
+ * same text, same element, same order of precedence between "does not fit an
+ * int" and "outside the array".  Only reached after index_array_in_range() has
+ * already rejected the array, so no well-formed draw executes it. */
+static int reject_index_array(GLenum type, const void *indices, int count,
+                              int limit)
+{
+    int i;
+
+    for (i = 0; i < count; i++) {
+        int idx;
+
+        switch (type) {
+        case GL_UNSIGNED_SHORT: idx = (int)((const uint16_t *)indices)[i]; break;
+        case GL_UNSIGNED_INT:
+        {
+            uint32_t u = ((const uint32_t *)indices)[i];
+            if (u > 0x7FFFFFFFu) {
+                ps3gl_log("[ps3gl] WARNING: draw refused: 32-bit index 0x%08x "
+                          "does not fit an int\n", (unsigned)u);
+                return -1;
+            }
+            idx = (int)u;
+            break;
+        }
+        case GL_UNSIGNED_BYTE: idx = (int)((const uint8_t *)indices)[i]; break;
+        default: return -1;
+        }
+
+        if (idx < 0 || idx >= limit) {
+            ps3gl_log("[ps3gl] WARNING: draw refused: index %d of %d is outside "
+                      "the %d-vertex array\n", idx, (int)count, limit);
+            return -1;
+        }
+    }
+
+    return -1;      /* unreachable: the caller only calls this after a failure */
+}
+
+/* ---------------------------------------------------------------- */
+/* Client-array expansion                                           */
+/* ---------------------------------------------------------------- */
+
+/* The two specialised copies below cover the layout AC's world pass actually
+ * binds (rendercubes.cpp:setupstrips): float3 positions, one float2 texcoord
+ * set, ubyte4 colours, all in the same strided `vertex` array.  Everything the
+ * generic path has to test per vertex -- which arrays exist, what stride they
+ * use, whether the colour is ubyte or float, whether it has an alpha byte -- is
+ * fixed by the caller's choice of function, so these loops are straight loads,
+ * stores and pointer bumps.
+ *
+ * `overbright` is the client's overbright factor (ps3gl_rs_scale_rgb()); it is
+ * the only per-vertex arithmetic the world path needs.  Nothing about the
+ * emitted vertices changes: same fields, same order, same values. */
+static void expand_world_seq(const uint8_t *pv, int vstride,
+                             const uint8_t *pt0, int t0stride,
+                             const uint8_t *pc, int cstride,
+                             ps3gl_vertex_t *out, int count, float overbright)
+{
+    int i;
+
+    for (i = 0; i < count; i++) {
+        ps3gl_vertex_t *o = &out[i];
+        const float *pf = (const float *)pv;
+        const float *pt = (const float *)pt0;
+
+        o->x = pf[0];
+        o->y = pf[1];
+        o->z = pf[2];
+        o->w = 1.0f;
+        o->u0 = pt[0];
+        o->v0 = pt[1];
+        o->u1 = 0.0f;
+        o->v1 = 0.0f;
+        o->color = ps3gl_scale_color(
+                       ps3gl_pack_color_ub(pc[0], pc[1], pc[2], pc[3]),
+                       overbright);
+
+        pv += vstride;
+        pt0 += t0stride;
+        pc += cstride;
+    }
+}
+
+static void expand_world_idx(const uint8_t *vptr, int vstride,
+                             const uint8_t *t0ptr, int t0stride,
+                             const uint8_t *cptr, int cstride,
+                             const void *indices, GLenum type,
+                             ps3gl_vertex_t *out, int count, float overbright)
+{
+    int i;
+
+    /* One loop per index width instead of a switch per vertex. */
+    if (type == GL_UNSIGNED_SHORT) {
+        const uint16_t *ib = (const uint16_t *)indices;
+
+        for (i = 0; i < count; i++) {
+            size_t idx = (size_t)ib[i];
+            ps3gl_vertex_t *o = &out[i];
+            const float *pf = (const float *)(vptr + idx * (size_t)vstride);
+            const float *pt = (const float *)(t0ptr + idx * (size_t)t0stride);
+            const uint8_t *c = cptr + idx * (size_t)cstride;
+
+            o->x = pf[0];
+            o->y = pf[1];
+            o->z = pf[2];
+            o->w = 1.0f;
+            o->u0 = pt[0];
+            o->v0 = pt[1];
+            o->u1 = 0.0f;
+            o->v1 = 0.0f;
+            o->color = ps3gl_scale_color(
+                           ps3gl_pack_color_ub(c[0], c[1], c[2], c[3]),
+                           overbright);
+        }
+        return;
+    }
+    if (type == GL_UNSIGNED_INT) {
+        const uint32_t *ib = (const uint32_t *)indices;
+
+        for (i = 0; i < count; i++) {
+            size_t idx = (size_t)ib[i];
+            ps3gl_vertex_t *o = &out[i];
+            const float *pf = (const float *)(vptr + idx * (size_t)vstride);
+            const float *pt = (const float *)(t0ptr + idx * (size_t)t0stride);
+            const uint8_t *c = cptr + idx * (size_t)cstride;
+
+            o->x = pf[0];
+            o->y = pf[1];
+            o->z = pf[2];
+            o->w = 1.0f;
+            o->u0 = pt[0];
+            o->v0 = pt[1];
+            o->u1 = 0.0f;
+            o->v1 = 0.0f;
+            o->color = ps3gl_scale_color(
+                           ps3gl_pack_color_ub(c[0], c[1], c[2], c[3]),
+                           overbright);
+        }
+        return;
+    }
+    {
+        const uint8_t *ib = (const uint8_t *)indices;
+
+        for (i = 0; i < count; i++) {
+            size_t idx = (size_t)ib[i];
+            ps3gl_vertex_t *o = &out[i];
+            const float *pf = (const float *)(vptr + idx * (size_t)vstride);
+            const float *pt = (const float *)(t0ptr + idx * (size_t)t0stride);
+            const uint8_t *c = cptr + idx * (size_t)cstride;
+
+            o->x = pf[0];
+            o->y = pf[1];
+            o->z = pf[2];
+            o->w = 1.0f;
+            o->u0 = pt[0];
+            o->v0 = pt[1];
+            o->u1 = 0.0f;
+            o->v1 = 0.0f;
+            o->color = ps3gl_scale_color(
+                           ps3gl_pack_color_ub(c[0], c[1], c[2], c[3]),
+                           overbright);
+        }
+    }
+}
+
+/* One expanded vertex for the general case.  Every array layout it needs is a
+ * hoisted local of the caller (vstride, t0stride, have_t0, color_u8,
+ * overbright...), so what is left inside the loop is the loads, the stores and
+ * one predictable branch per optional array -- no repeated state reads, no
+ * bounds check.  The emitted bytes are identical to the old loop's. */
+#define PS3GL_EXPAND_AT(dst, pvx, pt0x, pt1x, pcx)                             \
+    do {                                                                       \
+        ps3gl_vertex_t *vo_ = (dst);                                           \
+        const uint8_t  *pv_ = (pvx);                                           \
+                                                                               \
+        vo_->x = ((const float *)pv_)[0];                                      \
+        vo_->y = ((const float *)pv_)[1];                                      \
+        vo_->z = vcount > 2 ? ((const float *)pv_)[2] : 0.0f;                  \
+        vo_->w = 1.0f;                                                         \
+                                                                               \
+        if (have_t0) {                                                         \
+            const float *t_ = (const float *)(pt0x);                           \
+            vo_->u0 = t_[0];                                                   \
+            vo_->v0 = t_[1];                                                   \
+        } else {                                                               \
+            vo_->u0 = 0.0f;                                                    \
+            vo_->v0 = 0.0f;                                                    \
+        }                                                                      \
+        if (have_t1) {                                                         \
+            const float *t_ = (const float *)(pt1x);                           \
+            vo_->u1 = t_[0];                                                   \
+            vo_->v1 = t_[1];                                                   \
+        } else {                                                               \
+            vo_->u1 = 0.0f;                                                    \
+            vo_->v1 = 0.0f;                                                    \
+        }                                                                      \
+                                                                               \
+        if (have_c) {                                                          \
+            const uint8_t *pc_ = (pcx);                                        \
+            if (color_u8) {                                                    \
+                vo_->color = ps3gl_pack_color_ub(pc_[0], pc_[1], pc_[2],       \
+                                                 csize > 3 ? pc_[3] : 255);    \
+            } else {                                                           \
+                const float *cf_ = (const float *)pc_;                          \
+                vo_->color = ps3gl_pack_color(cf_[0], cf_[1], cf_[2],          \
+                                              csize > 3 ? cf_[3] : 1.0f);      \
+            }                                                                  \
+            /* AC's overbright pass: see ps3gl_shaders.c:ps3gl_rs_scale_rgb(). */ \
+            vo_->color = ps3gl_scale_color(vo_->color, overbright);            \
+        } else {                                                               \
+            /* Loop-invariant: the immediate colour scaled once, not 7623      \
+             * times a frame. */                                               \
+            vo_->color = const_color;                                          \
+        }                                                                      \
+    } while (0)
+
 /* Expand the bound client arrays into ps3gl_vertex_t.
  * `indices` != NULL selects indexed mode; `first` is the base vertex otherwise.
  * Returns the vertex count written, or -1 if it would not fit in max_out.
  *
- * Every index is validated before it becomes a pointer. Unlike a GPU-side driver
- * this loop dereferences the client arrays on the PPE, so an out-of-range index
- * from a downloaded .md2/.md3/.cgz (vertmodel.h:553, map auto-download is on by
- * default) would be a direct out-of-bounds read at an attacker-chosen offset: a
- * 16-bit index reaches 64 KB past the array, a 32-bit one gigabytes. The bound is
- * the element count the caller declared for the array, or PS3GL_MAX_ARRAY_VERTS
- * when it declared none. The non-indexed path has no index to validate, but its
- * base is still checked so a wild `first` cannot walk off the array either. */
+ * Every index is still validated before it becomes a pointer. Unlike a GPU-side
+ * driver this code dereferences the client arrays on the PPE, so an out-of-range
+ * index from a downloaded .md2/.md3/.cgz (vertmodel.h:553, map auto-download is
+ * on by default) would be a direct out-of-bounds read at an attacker-chosen
+ * offset: a 16-bit index reaches 64 KB past the array, a 32-bit one gigabytes.
+ * The bound is the element count the caller declared for the array, or
+ * PS3GL_MAX_ARRAY_VERTS when it declared none. The non-indexed path has no
+ * index to validate, but its base is still checked so a wild `first` cannot walk
+ * off the array either.
+ *
+ * W9: the validation is a separate pass over the index array (see
+ * index_array_in_range) instead of a check inside the copy loop, and the copy
+ * loop itself is specialised for the layout the world pass binds. */
 int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
                                const void *indices, GLint first,
                                ps3gl_vertex_t *out, int max_out)
@@ -415,10 +714,16 @@ int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
     const uint8_t *t0ptr = (const uint8_t *)ps3gl.va_texcoord[0].ptr;
     const uint8_t *t1ptr = (const uint8_t *)ps3gl.va_texcoord[1].ptr;
     int vstride = ps3gl.va_vertex.stride;
+    int csize = ps3gl.va_color.size;
+    int cstride = ps3gl.va_color.stride;
+    int t0stride = ps3gl.va_texcoord[0].stride;
+    int t1stride = ps3gl.va_texcoord[1].stride;
+    int have_c, have_t0, have_t1, color_u8;
     int vcount;
     int idx_limit;
     int i;
     float overbright = ps3gl_rs_scale_rgb();
+    uint32_t const_color = ps3gl.imm.color;
 
     (void)mode;
 
@@ -432,6 +737,10 @@ int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
     if (indices) {
         idx_limit = ps3gl.va_vertex.count > 0 ? ps3gl.va_vertex.count
                                               : PS3GL_MAX_ARRAY_VERTS;
+        /* One scan for the whole array; the refusal path (same messages, first
+         * offending element) runs only if it fails. */
+        if (!index_array_in_range(type, indices, count, idx_limit))
+            return reject_index_array(type, indices, count, idx_limit);
     } else {
         /* glDrawArrays: the vertices touched are [first, first+count), never more
          * than one ring segment's worth. */
@@ -443,74 +752,71 @@ int ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
         }
     }
 
-    for (i = 0; i < count; i++) {
-        int idx = first + i;
-        const float *v;
-        ps3gl_vertex_t *o = &out[i];
+    /* Everything the copy needs about the bound layout, read once.  A zero
+     * stride means "tightly packed" for that array (the same defaulting the old
+     * loop did per vertex). */
+    have_c  = cptr && (ps3gl.client_state & PS3GL_CS_COLOR);
+    have_t0 = t0ptr && (ps3gl.client_state & PS3GL_CS_TEX0);
+    have_t1 = t1ptr && (ps3gl.client_state & PS3GL_CS_TEX1);
+    color_u8 = ps3gl.va_color.type == GL_UNSIGNED_BYTE;
+    if (cstride <= 0)
+        cstride = 4;
+    if (t0stride <= 0)
+        t0stride = 8;
+    if (t1stride <= 0)
+        t1stride = 8;
+    if (!have_c)
+        const_color = ps3gl_scale_color(const_color, overbright);
 
-        if (indices) {
-            switch (type) {
-            case GL_UNSIGNED_SHORT: idx = (int)((const uint16_t *)indices)[i]; break;
-            case GL_UNSIGNED_INT:
-            {
-                uint32_t u = ((const uint32_t *)indices)[i];
-                if (u > 0x7FFFFFFFu) {
-                    ps3gl_log("[ps3gl] WARNING: draw refused: 32-bit index 0x%08x "
-                              "does not fit an int\n", (unsigned)u);
-                    return -1;
-                }
-                idx = (int)u;
-                break;
-            }
-            case GL_UNSIGNED_BYTE:  idx = (int)((const uint8_t *)indices)[i]; break;
-            default: return -1;
-            }
-
-            if (idx < 0 || idx >= idx_limit) {
-                ps3gl_log("[ps3gl] WARNING: draw refused: index %d of %d is outside "
-                          "the %d-vertex array\n", idx, (int)count, idx_limit);
-                return -1;
-            }
-        }
-
-        v = (const float *)(vptr + (size_t)idx * (size_t)vstride);
-        o->x = v[0];
-        o->y = v[1];
-        o->z = vcount > 2 ? v[2] : 0.0f;
-        o->w = 1.0f;
-
-        o->u0 = o->v0 = 0.0f;
-        if (t0ptr && (ps3gl.client_state & PS3GL_CS_TEX0)) {
-            const uint8_t *t = t0ptr + (size_t)idx *
-                (ps3gl.va_texcoord[0].stride > 0 ? ps3gl.va_texcoord[0].stride : 8);
-            o->u0 = ((const float *)t)[0];
-            o->v0 = ((const float *)t)[1];
-        }
-        o->u1 = o->v1 = 0.0f;
-        if (t1ptr && (ps3gl.client_state & PS3GL_CS_TEX1)) {
-            const uint8_t *t = t1ptr + (size_t)idx *
-                (ps3gl.va_texcoord[1].stride > 0 ? ps3gl.va_texcoord[1].stride : 8);
-            o->u1 = ((const float *)t)[0];
-            o->v1 = ((const float *)t)[1];
-        }
-
-        if (cptr && (ps3gl.client_state & PS3GL_CS_COLOR)) {
-            int cstride = ps3gl.va_color.stride;
-            const uint8_t *c = cptr + (size_t)idx * (size_t)(cstride > 0 ? cstride : 4);
-            if (ps3gl.va_color.type == GL_UNSIGNED_BYTE) {
-                o->color = ps3gl_pack_color_ub(c[0], c[1], c[2],
-                                               ps3gl.va_color.size > 3 ? c[3] : 255);
-            } else {
-                const float *cf = (const float *)c;
-                o->color = ps3gl_pack_color(cf[0], cf[1], cf[2],
-                                            ps3gl.va_color.size > 3 ? cf[3] : 1.0f);
-            }
+    /* AC's world/model layout: float3 positions, one float2 texcoord set, no
+     * second texcoord, ubyte4 colours with alpha.  This is the strips path. */
+    if (vcount == 3 && have_t0 && !have_t1 && have_c && color_u8 && csize >= 4) {
+        if (!indices) {
+            expand_world_seq(vptr + (size_t)first * (size_t)vstride, vstride,
+                             t0ptr + (size_t)first * (size_t)t0stride, t0stride,
+                             cptr + (size_t)first * (size_t)cstride, cstride,
+                             out, count, overbright);
         } else {
-            o->color = ps3gl.imm.color;
+            expand_world_idx(vptr, vstride, t0ptr, t0stride, cptr, cstride,
+                             indices, type, out, count, overbright);
+        }
+        return count;
+    }
+
+    if (!indices) {
+        const uint8_t *pv  = vptr + (size_t)first * (size_t)vstride;
+        const uint8_t *pt0 = t0ptr ? t0ptr + (size_t)first * (size_t)t0stride
+                                   : t0ptr;
+        const uint8_t *pt1 = t1ptr ? t1ptr + (size_t)first * (size_t)t1stride
+                                   : t1ptr;
+        const uint8_t *pc  = cptr ? cptr + (size_t)first * (size_t)cstride
+                                  : cptr;
+
+        for (i = 0; i < count; i++) {
+            PS3GL_EXPAND_AT(&out[i], pv, pt0, pt1, pc);
+            pv += vstride;
+            if (have_t0) pt0 += t0stride;
+            if (have_t1) pt1 += t1stride;
+            if (have_c)  pc  += cstride;
+        }
+        return count;
+    }
+
+    for (i = 0; i < count; i++) {
+        int idx;
+
+        switch (type) {
+        case GL_UNSIGNED_SHORT: idx = (int)((const uint16_t *)indices)[i]; break;
+        case GL_UNSIGNED_INT:   idx = (int)((const uint32_t *)indices)[i]; break;
+        case GL_UNSIGNED_BYTE:  idx = (int)((const uint8_t *)indices)[i]; break;
+        default: return -1;     /* already refused by index_array_in_range() */
         }
 
-        /* AC's overbright pass: see ps3gl_shaders.c:ps3gl_rs_scale_rgb(). */
-        o->color = ps3gl_scale_color(o->color, overbright);
+        PS3GL_EXPAND_AT(&out[i],
+                        vptr + (size_t)idx * (size_t)vstride,
+                        t0ptr + (size_t)idx * (size_t)t0stride,
+                        t1ptr + (size_t)idx * (size_t)t1stride,
+                        cptr + (size_t)idx * (size_t)cstride);
     }
 
     return count;

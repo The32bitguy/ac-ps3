@@ -536,39 +536,102 @@ static void note_texenv_signature(uint64_t sig0, uint64_t sig1, int prog,
               registered ? "" : " (UNREGISTERED: drawing with modulate)");
 }
 
+/* Per-batch key memo (W9).
+ *
+ * ps3gl_apply_shader() resolves the program once per batch, and the world pass
+ * is ~1268 batches a frame of six vertices each: that was 1268 texenv-signature
+ * walks (two canonicalisations and two bit-packs per call) plus a registry
+ * search, for a texenv state AC changes a handful of times a frame.  The cache
+ * key is exactly the input the resolution reads -- which TMUs are active and
+ * both env structs, compared word-wise -- so a hit returns the program the
+ * search would have returned.  The search's two side effects (the bounded
+ * distinct-signature log, and texenv_unknown for an unregistered signature) are
+ * reproduced per call from the cached verdict, so the counters and the log lines
+ * are unchanged.
+ *
+ * Nothing here alters what is drawn: the same program is selected, and
+ * ps3gl_apply_shader()'s own dirty flags still drive every RSX command. */
+static struct {
+    int            valid;
+    int            act0;
+    int            act1;
+    int            unknown;   /* last verdict came from the fallback */
+    int            prog;
+    ps3gl_texenv_t env0;
+    ps3gl_texenv_t env1;
+} s_key_memo;
+
+static int env_same(const ps3gl_texenv_t *a, const ps3gl_texenv_t *b)
+{
+    /* All-float/int members, 4-byte aligned, no padding: a byte compare is a
+     * bit compare, which is all this needs (not an equality of values). */
+    return !memcmp(a, b, sizeof(*a));
+}
+
 int ps3gl_shader_key(void)
 {
     uint64_t sig0 = 0, sig1 = 0;
-    int i;
+    int i, act0, act1, prog, unknown = 0;
 
     if (!ps3gl_ptr)
         return PS3GL_PROG_COLORONLY;
 
-    if (tmu_active(0))
+    act0 = tmu_active(0);
+    act1 = tmu_active(1);
+
+    if (s_key_memo.valid && s_key_memo.act0 == act0 && s_key_memo.act1 == act1
+        && (!act0 || env_same(&s_key_memo.env0, &ps3gl.tmu[0].env))
+        && (!act1 || env_same(&s_key_memo.env1, &ps3gl.tmu[1].env))) {
+        if (s_key_memo.unknown)
+            ps3gl.stats.texenv_unknown++;
+        return s_key_memo.prog;
+    }
+
+    if (act0)
         sig0 = ps3gl_texenv_signature(&ps3gl.tmu[0].env);
-    if (tmu_active(1))
+    if (act1)
         sig1 = ps3gl_texenv_signature(&ps3gl.tmu[1].env);
 
-    if (!sig0 && !sig1)
-        return PS3GL_PROG_COLORONLY;
+    if (!sig0 && !sig1) {
+        prog = PS3GL_PROG_COLORONLY;
+    } else {
+        int registered = 0;
 
-    for (i = 0; i < s_registry_count; i++) {
-        const ps3gl_texenv_program_t *e = &s_registry[i];
-        if (e->sig0 == sig0 && e->sig1 == sig1) {
-            note_texenv_signature(sig0, sig1, e->prog, 1);
-            return e->prog;
+        prog = PS3GL_PROG_MODULATE;
+        for (i = 0; i < s_registry_count; i++) {
+            const ps3gl_texenv_program_t *e = &s_registry[i];
+            if (e->sig0 == sig0 && e->sig1 == sig1) {
+                note_texenv_signature(sig0, sig1, e->prog, 1);
+                prog = e->prog;
+                registered = 1;
+                break;
+            }
+        }
+
+        if (!registered) {
+            /* Unregistered: keep drawing (with modulate) and count it, so "no
+             * texenv fallbacks" is measurable instead of assumed.
+             * ps3gl_apply_shader() used to be the only place that incremented
+             * this, and only when the *selected* program had no blob -- which a
+             * fallback never is, so the counter stayed at 0 for exactly the case
+             * it was meant to measure (W7-A). */
+            note_texenv_signature(sig0, sig1, PS3GL_PROG_MODULATE, 0);
+            ps3gl.stats.texenv_unknown++;
+            unknown = 1;
         }
     }
 
-    /* Unregistered: keep drawing (with modulate) and count it, so "no texenv
-     * fallbacks" is measurable instead of assumed.  ps3gl_apply_shader() used
-     * to be the only place that incremented this, and only when the *selected*
-     * program had no blob -- which a fallback never is, so the counter stayed
-     * at 0 for exactly the case it was meant to measure (W7-A). */
-    note_texenv_signature(sig0, sig1, PS3GL_PROG_MODULATE, 0);
-    ps3gl.stats.texenv_unknown++;
+    s_key_memo.valid = 1;
+    s_key_memo.act0 = act0;
+    s_key_memo.act1 = act1;
+    s_key_memo.prog = prog;
+    s_key_memo.unknown = unknown;
+    if (act0)
+        s_key_memo.env0 = ps3gl.tmu[0].env;
+    if (act1)
+        s_key_memo.env1 = ps3gl.tmu[1].env;
 
-    return PS3GL_PROG_MODULATE;
+    return prog;
 }
 
 void ps3gl_shader_select(int prog)
