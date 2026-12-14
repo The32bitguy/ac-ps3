@@ -60,6 +60,11 @@ extern const unsigned char spu_music_elf[];
 
 #define JOB_TIMEOUT_MICROSECONDS   100000L  /* halo's bound: a job this slow is dead */
 #define READ_TIMEOUT_MICROSECONDS  100000L  /* one starvation wait                   */
+/* Upper bound for topping one mixer buffer up to the ring's worth of PCM.  Only
+ * paid at the start of a stream (the ring is normally full by the time the
+ * mixer asks), and it replaces a much worse failure: a starved OpenAL source
+ * that stops the music for good. */
+#define READ_FILL_MICROSECONDS     200000L
 #define PCM_SLOTS      16                   /* ring depth, in jobs                   */
 #define PCM_SLOT_BYTES SPU_MUSIC_OUT_MAX    /* 16 KB = 8 192 stereo frames           */
 #define PCM_RING_BYTES ((size_t)PCM_SLOTS * PCM_SLOT_BYTES)
@@ -91,7 +96,6 @@ struct ps3music {
     int      flush_posted;           /* the final (empty) flush job is out   */
     int      eos_logged;             /* the end-of-stream line was written    */
     unsigned next_stat;              /* echo->jobs value for the next status   */
-    unsigned reads;                  /* ps3music_read() calls that returned    */
 
     int      spe;                    /* 1 = the SPE decodes this stream     */
     long     rate;
@@ -678,30 +682,41 @@ void ps3music_service(ps3music *m)
 
 int ps3music_read(ps3music *m, unsigned char *dst, int want)
 {
-    int out = 0;
+    int out = 0, target;
+    uint64_t fill_deadline = 0;
 
     if (!m) return -1;
     if (want <= 0) return 0;
 
+    /* Fill a whole mixer buffer rather than "whatever happens to be decoded
+     * right now".  oggstream::update() only asks for a new buffer when a queued
+     * one has been *played*, so answering with 16 KB (0.09 s of 44.1 kHz
+     * stereo) leaves the OpenAL source with ~0.2 s of slack; one slow frame and
+     * it runs dry, OpenAL stops the source, `playing()` turns false and
+     * update() never refills again -- that is the "plays a fraction of a second
+     * and then stops for good" failure.  The SPE ring is the natural granule:
+     * up to PCM_RING_BYTES (~1.5 s), which is the same order as the 512 KB the
+     * libvorbis path hands over.
+     *
+     * In the steady state this wait is not taken: ps3music_service() has been
+     * keeping the ring full all along, so the data is already there.  It only
+     * waits at the start of a stream, where the ring is still filling, and then
+     * never longer than READ_FILL_MICROSECONDS. */
+    target = want < (int)PCM_RING_BYTES ? want : (int)PCM_RING_BYTES;
+    if (m->spe) fill_deadline = now_ticks() + ticks_from_us(READ_FILL_MICROSECONDS);
+
     for (;;)
     {
         /* drain whatever is ready, in job order */
-        while (out < want && m->consumed < jobs_done(m))
+        while (out < target && m->consumed < jobs_done(m))
         {
-            int got = drain_slot(m, m->consumed, dst + out, want - out);
+            int got = drain_slot(m, m->consumed, dst + out, target - out);
             out += got;
         }
-        if (out > 0)
+        if (out > 0 && (out >= target || !m->spe || m->flush_posted ||
+                        now_ticks() >= fill_deadline))
         {
-            if (m->reads < 3)
-                acps3_bootlogf("ACPS3-SPU read %u: %d bytes (jobs=%u pkts=%u pcm=%u)\n",
-                               m->reads, out, (unsigned)m->echo->jobs,
-                               (unsigned)m->echo->packets,
-                               (unsigned)m->echo->pcm_bytes);
-            m->reads++;
-            m->rate = md_rate(&m->pump.ppu_dec);
-            m->channels = md_frame_bytes(&m->pump.ppu_dec) / 2;
-            return out;
+            break;
         }
 
         if (m->spe)
@@ -720,6 +735,7 @@ int ps3music_read(ps3music *m, unsigned char *dst, int want)
                                    m->pump.eof, m->pump.err,
                                    m->posted, jobs_done(m));
                 }
+                if (out > 0) break;                                      /* short tail */
                 return 0;                                                /* EOS */
             }
             if (jobs_flight(m) == 0 && !m->flush_posted)
@@ -739,12 +755,17 @@ int ps3music_read(ps3music *m, unsigned char *dst, int want)
                                        (unsigned)m->echo->pcm_bytes,
                                        m->pump.eof, m->pump.err);
                     }
+                    if (out > 0) break;
                     return 0;
                 }
             }
             if (!wait_for_pcm(m))
             {
                 if (!m->spe) { ppu_catch_up(m); continue; }
+                /* Latching off with PCM already in hand would throw that PCM
+                 * away for nothing: hand back what we have, the next read
+                 * takes the PPE path. */
+                if (out > 0) break;
                 return -1;
             }
             continue;
@@ -766,24 +787,45 @@ int ps3music_read(ps3music *m, unsigned char *dst, int want)
             if (m->pump.eof && pk == 0) return music_pump_ppu_drain(&m->pump, dst, want);
         }
     }
+
+    /* Only the SPE branch breaks out of the loop with PCM in hand.
+     *
+     * rate/channels come from the stream's identification header, read by
+     * music_pump_peek() in ps3music_open() -- NOT from the PPE fallback decoder:
+     * while the SPE does the work that decoder has never seen a packet, so it
+     * reports 0 channels and 0 Hz, and oggstream::stream() then handed
+     * alBufferData() MONO16 instead of STEREO16 and the mixer finished the
+     * buffer immediately (the music stopped after the first buffers).  The
+     * fallback values are only used to fill a genuine hole. */
+    if (!m->rate)     m->rate     = md_rate(&m->pump.ppu_dec);
+    if (!m->channels) m->channels = md_frame_bytes(&m->pump.ppu_dec) / 2;
+    return out;
 }
 
 void ps3music_rewind(ps3music *m)
 {
     if (!m) return;
+
+    /* Let jobs that are still in flight finish before the stream is restarted:
+     * they write their PCM and their job record (jobs[seq & 3]) back, and the
+     * first job of the restarted stream may reuse the same ring slot.  Bounded,
+     * exactly like every other wait on this path. */
+    if (m->spe && jobs_flight(m) > 0)
+    {
+        uint64_t deadline = now_ticks() + ticks_from_us(JOB_TIMEOUT_MICROSECONDS);
+        while (jobs_flight(m) > 0 && m->echo->state != SPU_MUSIC_EXITED &&
+               now_ticks() < deadline)
+            sysUsleep(50);
+        if (m->echo->state == SPU_MUSIC_EXITED) m->spe = 0;
+    }
+
     music_pump_rewind(&m->pump);
     m->eof = 0;
     m->flush_posted = 0;
-    if (m->spe)
-    {
-        /* everything posted is now stale; the next job carries FIRST so the SPE
-         * drops its decoder state */
-        m->consumed = m->posted;
-    }
-    else
-    {
-        m->consumed = m->posted;
-    }
+    m->eos_logged = 0;
+    /* everything posted is now stale; the next job carries FIRST so the SPE
+     * drops its decoder state */
+    m->consumed = m->posted;
 }
 
 int  ps3music_using_spe(const ps3music *m) { return m ? m->spe : 0; }
