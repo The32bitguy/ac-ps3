@@ -213,6 +213,10 @@ public:
 
 // audio streaming
 
+// PS3: the SPE music decoder's opaque stream type (src/ps3audio/ps3music_spu.h).
+// Forward declared so every build compiles the same class layout.
+struct ps3music;
+
 class oggstream : sourceowner
 {
 public:
@@ -226,6 +230,12 @@ public:
     double totalseconds;
     static const int BUFSIZE = 1024 * 512; // 512kb buffer, heap (see chunk below): it does not fit a PPU thread stack
     char *chunk; // the BUFSIZE decode buffer, allocated on first use and freed with the stream
+
+    // PS3: the SPE music decoder (src/ps3audio/ps3music_spu.c).  NULL when the
+    // stream is decoded on the PPU instead -- either because `spu=0`, because
+    // the SPE failed, or because this file is not something the SPE can take.
+    // See build-ps3-logs/w8p/r44/agent-spu-music.md.
+    ps3music *spumusic;
 
     // OpenAL resources
     ALuint bufferids[2];

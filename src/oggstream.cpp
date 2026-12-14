@@ -2,6 +2,33 @@
 
 #include "cube.h"
 
+#ifdef PS3
+// W9: the SPE music decoder.  oggstream's own decode (ov_read below) is what
+// costs 86-92 ms on the frame thread once or twice a minute (ACPS3-HITW
+// audio=~90ms); with the SPE the frame thread only copies PCM out of a ring the
+// SPE fills.  Everything about the SPE -- protocol, LS budget, the fallback to
+// this file's own libvorbis path -- is in src/ps3audio/ps3music_spu.c and
+// build-ps3-logs/w8p/r44/agent-spu-music.md.
+#include "ps3audio/ps3music_spu.h"
+
+// The demuxer reads through AC's own stream class (zip-aware, path-wrapped),
+// which is what ov_open_callbacks gets as well.  Both are absolutely
+// positioned, so the two readers never fight over the file position: the SPE
+// path only starts after this stream has been rewound to 0, and once it is
+// running libvorbis is not used at all for this file.
+static int oggspu_read(void *ctx, unsigned char *dst, int n)
+{
+    stream *s = (stream *)ctx;
+    return s ? s->read(dst, n) : -1;
+}
+
+static int oggspu_seek(void *ctx, long pos)
+{
+    stream *s = (stream *)ctx;
+    return s && s->seek(pos, SEEK_SET) ? 0 : -1;
+}
+#endif
+
 #define DEBUGCOND (audiodebug==1)
 
 // ogg compat
@@ -51,7 +78,7 @@ static bool oggnativeorder()
 
 // ogg audio streaming
 
-oggstream::oggstream() : valid(false), isopen(false), chunk(NULL), src(NULL)
+oggstream::oggstream() : valid(false), isopen(false), chunk(NULL), spumusic(NULL), src(NULL)
 {
     reset();
 
@@ -102,6 +129,16 @@ oggstream::~oggstream()
 void oggstream::reset()
 {
     name[0] = '\0';
+
+#ifdef PS3
+    // the SPE stream owns its own demuxer position; drop it before the file
+    // handle below is closed by ov_clear()
+    if(spumusic)
+    {
+        ps3music_close(spumusic);
+        spumusic = NULL;
+    }
+#endif
 
     // stop playing
     if(src)
@@ -158,6 +195,42 @@ bool oggstream::open(const char *f)
         totalseconds = ov_time_total(&oggfile, -1);
         copystring(name, f);
 
+#ifdef PS3
+        // Hand the stream to the SPE.  ov_open_callbacks() left the file
+        // position at the end of the headers, so rewind before the SPE path's
+        // demuxer takes over; from here on libvorbis is not used for this file
+        // unless the SPE is latched off (ps3music_read() falls back itself and
+        // says so in the log).
+        if(file->seek(0, SEEK_SET))
+        {
+            ps3music_io spuio;
+            spuio.read = oggspu_read;
+            spuio.seek = oggspu_seek;
+            spumusic = ps3music_open(spuio, file);
+            if(!spumusic)
+            {
+                // The SPE path declined this stream (spu=0, SPE latched off after
+                // a failure, out of memory, unsupported block size, ...).  The
+                // rewind above left libvorbis's state pointing at the old
+                // position, and decoding from a rewound file yields nothing but
+                // errors ("could not play music"), so hand the file back to
+                // libvorbis by reopening it from the start.  ov_clear() closes
+                // and deletes `file` through oggcallbacks.close.
+                ov_clear(&oggfile);
+                file = openfile(path(filepath), "rb");
+                if(!file || ov_open_callbacks(file, &oggfile, NULL, 0, oggcallbacks))
+                {
+                    if(file) delete file;
+                    isopen = false;
+                    return false;
+                }
+                info = ov_info(&oggfile, -1);
+                format = info->channels == 2 ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16;
+                totalseconds = ov_time_total(&oggfile, -1);
+            }
+        }
+#endif
+
         return true;
     }
     return false;
@@ -188,6 +261,39 @@ bool oggstream::stream(ALuint bufid)
         chunk = (char *)malloc(BUFSIZE);
         if(!chunk) return false;
     }
+
+#ifdef PS3
+    // SPE path: the PCM comes out of the SPE-fed ring, so this call is a
+    // memcpy() -- not a decode -- and the frame thread never pays the 86-92 ms
+    // ov_read() bite.  A short read at the start of a track is normal (the ring
+    // is still filling); alBufferData() takes whatever length it is given.
+    if(spumusic)
+    {
+        long rate = ps3music_rate(spumusic);
+        int size = ps3music_read(spumusic, (unsigned char *)chunk, BUFSIZE);
+
+        if(size == 0 && looping)
+        {
+            ps3music_rewind(spumusic);
+            size = ps3music_read(spumusic, (unsigned char *)chunk, BUFSIZE);
+        }
+        if(size < 0)
+        {
+            // Hard error: keep playing through libvorbis rather than going
+            // silent, and say so once (the SPE path is latched off by then).
+            conoutf("\f3oggstream: SPE decode failed for %s, falling back", name);
+            ps3music_close(spumusic);
+            spumusic = NULL;
+            return false;
+        }
+        if(size == 0) return false;   // end of stream, not looping
+
+        alclearerr();
+        alBufferData(bufid, ps3music_channels(spumusic) == 2 ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16,
+                     chunk, (ALsizei)size, rate > 0 ? (ALsizei)rate : (ALsizei)info->rate);
+        return !ALERR;
+    }
+#endif
 
     loopi(2)
     {
@@ -220,6 +326,13 @@ bool oggstream::update()
 {
     ASSERT(valid);
     if(!isopen || !playing()) return false;
+
+#ifdef PS3
+    // Keep the SPE-fed PCM ring topped up.  This never blocks: it posts at
+    // most two jobs and returns, so the decode runs beside the frame instead
+    // of inside it.  See src/ps3audio/ps3music_spu.c.
+    if(spumusic) ps3music_service(spumusic);
+#endif
 
     // update buffer queue
     ALint processed;
@@ -329,6 +442,15 @@ void oggstream::seek(double offset)
 {
     ASSERT(valid);
     if(!totalseconds) return;
+#ifdef PS3
+    // A seek is a one-off at track start; hand the file back to libvorbis
+    // rather than teaching the SPE path to seek (see the README).
+    if(spumusic)
+    {
+        ps3music_close(spumusic);
+        spumusic = NULL;
+    }
+#endif
     ov_time_seek_page(&oggfile, fmod(totalseconds-5.0f, totalseconds));
 }
 

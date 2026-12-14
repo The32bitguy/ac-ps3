@@ -62,7 +62,53 @@ $(OBJ_DIR)/ps3video_%.o: $(SRC_DIR)/%.c
 
 $(OBJ_DIR)/ps3audio_%.o: $(SRC_DIR)/ps3audio/%.c
 	@mkdir -p $(OBJ_DIR)
-	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) -c -o $@ $<
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) $(MUSIC_INC) -c -o $@ $<
+
+# ---------------------------------------------------------------------------
+# W9: the SPE music decoder
+# ---------------------------------------------------------------------------
+# The PPE half (src/ps3audio/{music_pump,music_ogg,ps3music_spu}.c) is built
+# by the ps3audio_%.o rule above, which is the only rule that carries
+# $(MUSIC_INC), so those three objects are the only src/*.c files that see
+# third_party/{tremor,ogg}/include.  src/openal.cpp keeps portlibs' headers,
+# because portlibs' libvorbisfile is a different ABI.
+# -O2, not -Os: ppu-gcc 7.2 dies on oggpack_writeinit() at -Os (an ICE in
+# rs6000_savres_routine_name); the encoder half of bitwise.c is linked but
+# never run, correctness first.
+$(OBJ_DIR)/tremor_%.o: $(REPO_DIR)/third_party/tremor/%.c
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(DEPFLAGS) $(MUSIC_INC) -c -o $@ $<
+
+$(OBJ_DIR)/oggbitwise.o: $(REPO_DIR)/third_party/ogg/lib/bitwise.c
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(DEPFLAGS) $(MUSIC_INC) -c -o $@ $<
+
+# The decoder wrapper shared by both halves: src/ps3audio/spu/music_dec.c is
+# plain C compiled for the PPE (the SPE half compiles the same file with
+# spu-gcc, see scripts/spu/build-spu-music.sh).  Same flags as the Tremor
+# objects, because it includes the Tremor headers.
+$(OBJ_DIR)/music_dec.o: $(SRC_DIR)/ps3audio/spu/music_dec.c
+	@mkdir -p $(OBJ_DIR)
+	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(DEPFLAGS) $(MUSIC_INC) -c -o $@ $<
+
+# The SPE program itself.  scripts/spu/build-spu-music.sh is the single place
+# that knows how to build it (it is also the SPE half of the music gate), so
+# this rule just calls it and lets make depend on the sources it reads.
+MUSIC_SPU_DEPS := $(wildcard $(REPO_DIR)/third_party/tremor/*.c \
+                             $(REPO_DIR)/third_party/tremor/*.h \
+                             $(REPO_DIR)/third_party/ogg/lib/*.c \
+                             $(REPO_DIR)/src/ps3audio/spu/*) \
+                  $(REPO_DIR)/scripts/spu/build-spu-music.sh
+
+$(MUSIC_SPU_ELF): $(MUSIC_SPU_DEPS)
+	@mkdir -p $(dir $@)
+	SPU_OUT=$(OUT_DIR)/spu bash $(REPO_DIR)/scripts/spu/build-spu-music.sh
+
+# bin2s -a 64 names the symbols after the file: spu_music.elf ->
+# _binary_spu_music_elf_start, which ps3music_spu.c declares.
+$(MUSIC_SPU_OBJ): $(MUSIC_SPU_ELF)
+	@mkdir -p $(OBJ_DIR)
+	cd $(dir $<) && $(BIN2S) -a 64 spu_music.elf | $(PPU_AS) -o $(abspath $@)
 
 # The platform layer needs a PSL1GHT prototype its source does not include yet
 # (build/ps3compat/acps3_platform_force.h explains which and why).

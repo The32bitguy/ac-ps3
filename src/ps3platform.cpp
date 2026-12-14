@@ -25,6 +25,9 @@ includes ps3platform.h under #ifdef PS3.
 #define ACPS3_NO_PATH_WRAP  /* we implement the wrappers themselves */
 
 #include "ps3platform.h"
+#ifdef PS3
+#include "ps3audio/ps3audio.h"   /* W8-R21: ps3audio_dev_close() in the shutdown path */
+#endif
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -98,7 +101,11 @@ includes ps3platform.h under #ifdef PS3.
 /* ------------------------------------------------------------------------- */
 
 static volatile int acps3_ready = 0;
-static volatile int acps3_shutting_down = 0;
+/* W8-R21: exported (C linkage) so the platform threads -- the cellAudio feeder
+ * and the hardware watchdog in ps3video.c -- can see teardown and stop before
+ * the log files and the RSX resources go away. */
+extern "C" volatile int acps3_shutting_down = 0;
+extern "C" int acps3_trace = 0;   /* W8-R21: ACPS3-TR traces off unless enabled */
 static volatile int acps3_exit_req = 0;
 static int acps3_net_state = 0;          /* 0 = not tried, 1 = up, <0 = error */
 static int acps3_log_ok = 0;
@@ -860,6 +867,23 @@ before it.
 #define ACPS3_UDPLOG_PORT 18194
 #endif
 
+/* W8-R24: the UDP sink is OFF by default.
+ *
+ * It has never delivered a datagram on this console.  Every line of a session
+ * shows up in all three files and none in `nc -ul 18194`, with the socket
+ * reported up and netSendTo() not failing -- and the file paths are what we
+ * actually read, every round, by pulling them over FTP.  Keeping a
+ * SYSMODULE_NET load + netInitialize() + a socket in the boot path buys
+ * nothing and costs boot time and one more lv2 service in the way of the very
+ * first code the console runs (that combination is what bounced the image in
+ * W8-R14).
+ *
+ * The code is kept, not deleted: -DACPS3_UDPLOG_ENABLE=1 brings it back, and
+ * then ACPS3_UDPLOG_IP/PORT choose the destination as before. */
+#ifndef ACPS3_UDPLOG_ENABLE
+#define ACPS3_UDPLOG_ENABLE 0
+#endif
+
 /* -1 = not opened yet, >= 0 = live fd, -2 = latched off for this boot (so an
    unwritable path costs exactly one failed sysLv2FsOpen, not one per line). */
 #define ACPS3_BOOTLOG_DEAD (-2)
@@ -979,12 +1003,16 @@ static void acps3_bootlog_file(int which, const char *msg, size_t len)
     sysLv2FsWrite(acps3_bootlog_fd[which], msg, len, &written);
 }
 
-void acps3_bootlog(const char *msg)
-{
-    size_t len;
+/* ------------------------------------------------------------------------- */
+/* the write itself: three files + one datagram                               */
+/* ------------------------------------------------------------------------- */
 
-    if(!msg || !*msg) return;
-    len = strlen(msg);
+/* Everything that the log has to reach, in one call.  Split out of
+   acps3_bootlog() in W8-R24 so the asynchronous writer below can hand it a
+   *batch* of queued lines instead of one line per call. */
+static void acps3_bootlog_write(const char *msg, size_t len)
+{
+    if(!len) return;
 
     /* Files first: even if bringing the network up below wedges, both files
        already hold this line -- and for the "did the constructor run at all?"
@@ -992,16 +1020,337 @@ void acps3_bootlog(const char *msg)
     for(int which = 0; which < ACPS3_BOOTLOG_COUNT; which++)
         acps3_bootlog_file(which, msg, len);
 
+#if ACPS3_UDPLOG_ENABLE
     if(acps3_udplog_state < 0) return;
     if(acps3_udplog_sock < 0 && !acps3_udplog_open()) return;
     netSendTo(acps3_udplog_sock, msg, len, 0,
               (struct sockaddr *)&acps3_udplog_addr,
               (socklen_t)sizeof(acps3_udplog_addr));
+#else
+    (void)len;   /* W8-R24: UDP compiled out (ACPS3_UDPLOG_ENABLE); the three files are the log */
+#endif
+}
+
+/* ------------------------------------------------------------------------- */
+/* W8-R24: the asynchronous writer                                            */
+/* ------------------------------------------------------------------------- */
+/*
+ * What was wrong.  Until this round every acps3_bootlog() call wrote the line
+ * to all three files *and* sent a datagram from whichever thread called it --
+ * the render thread for ACPS3-WD/ACPS3-HITCH/ACPS3-PASS, the watchdog thread
+ * for ACPS3-WDT.  Three sysLv2FsWrite calls per line, on the thread that is
+ * trying to keep a 16.7 ms frame budget.
+ *
+ * W8-R23's census on hardware made that visible: of the first 400 overrun
+ * frames (CPU >= 25 ms), 64 landed exactly on f % 60 == 0 -- the frames that
+ * write the ACPS3-WD line -- and those frames ran 22-38 ms against a 16.7 ms
+ * baseline.  One in four of the once-a-second watchdog lines cost 5-13 ms of
+ * render-thread time just to reach the HDD.
+ *
+ * What happens now.  acps3_bootlog() becomes a memcpy into a lock-free-ish ring
+ * (a trylock, so a contended queue drops a line instead of ever blocking the
+ * frame), and one writer thread drains it with a single write per path.  The
+ * frame thread never touches sys_fs or the socket again.
+ *
+ * The lines whose survival is the whole point of the log -- ACPS3-BOOT (what a
+ * missing log means), acps3_fatal(), and any FAULT marker -- stay synchronous:
+ * they drain the queue first, then write themselves immediately.  A hard freeze
+ * can therefore lose at most one writer-thread sleep (ACPS3_LOGQ_US) of tail
+ * lines, and the WDT thread keeps filling the queue while the render thread is
+ * wedged, so a hang still shows its last second of watchdog lines.
+ */
+#define ACPS3_LOGQ_SLOTS 128
+#define ACPS3_LOGQ_LINE  512   /* W8-R24: ACPS3-PASS/HITP lines carry 17 passes */
+#define ACPS3_LOGQ_BATCH 1024
+#define ACPS3_LOGQ_US    8000   /* writer wake-up period: <= 8 ms of tail risk */
+
+static char acps3_logq[ACPS3_LOGQ_SLOTS][ACPS3_LOGQ_LINE];
+static volatile unsigned acps3_logq_head;                     /* producers: fetch_and_add */
+static unsigned acps3_logq_tail;                              /* writer thread only */
+static volatile unsigned acps3_logq_ready[ACPS3_LOGQ_SLOTS];   /* slot fully written */
+static volatile unsigned acps3_logq_dropped;
+static volatile int acps3_logq_busy;   /* writer is inside acps3_bootlog_write() */
+static volatile int acps3_logq_run;
+static pthread_t acps3_logq_tid;
+
+/* Urgent: written synchronously, ahead of the queue.  Prefix match, no strlen
+   scan beyond the fixed prefix lengths. */
+static int acps3_bootlog_urgent(const char *msg)
+{
+    if(!strncmp(msg, "ACPS3-BOOT", 10)) return 1;
+    if(!strncmp(msg, "ACPS3: FATAL", 12)) return 1;
+    if(!strncmp(msg, "ACPS3-FAULT", 11)) return 1;
+    return 0;
+}
+
+/* W8-R25: a *lock-free* multi-producer push.
+ *
+ * R24 used a pthread mutex with trylock.  On hardware the once-a-second
+ * ACPS3-WD frame then cost 30-60 ms (ACPS3-HITCH f=60/120/180/1140/1800, every
+ * one of them a multiple of 60), which is more than the 5-13 ms the synchronous
+ * path cost in R23 -- consistent with `trylock` not being the cheap EBUSY the
+ * name promises on this pthread implementation, and the frame thread ending up
+ * behind the writer thread's HDD write.
+ *
+ * So there is no mutex any more.  Producers take a slot with an atomic
+ * fetch-and-add on the head, write it, and publish it with a `ready` flag; the
+ * single consumer (the writer thread) walks slots in order and stops at the
+ * first one that is not ready yet.  The frame thread's whole cost is a memcpy
+ * and two atomics -- no lock, no syscall, no way to wait for a disk. */
+static void acps3_logq_push(const char *msg, size_t len)
+{
+    unsigned h, slot;
+
+    if(len >= ACPS3_LOGQ_LINE) len = ACPS3_LOGQ_LINE - 1;
+    h = __sync_fetch_and_add(&acps3_logq_head, 1u);
+    if(h - acps3_logq_tail >= ACPS3_LOGQ_SLOTS)
+    {
+        acps3_logq_dropped++;   /* queue full: drop, never block the caller */
+        return;
+    }
+    slot = h % ACPS3_LOGQ_SLOTS;
+    memcpy(acps3_logq[slot], msg, len);
+    acps3_logq[slot][len] = 0;
+    __sync_synchronize();
+    acps3_logq_ready[slot] = 1;
+}
+
+/* Everything pending, coalesced into as few writes as the batch buffer allows.
+   Single consumer: the writer thread, or a caller that has already stopped it
+   (acps3_bootlog_stop()), so no locking is needed on this side either. */
+static void acps3_logq_drain(void)
+{
+    char batch[ACPS3_LOGQ_BATCH];
+    size_t blen = 0;
+
+    for(;;)
+    {
+        unsigned t, slot;
+        const char *line;
+        size_t len;
+
+        t = acps3_logq_tail;
+        if(t == acps3_logq_head) break;
+        slot = t % ACPS3_LOGQ_SLOTS;
+        if(!acps3_logq_ready[slot]) break;   /* producer still filling it */
+        line = acps3_logq[slot];
+        len = strlen(line);
+        acps3_logq_ready[slot] = 0;
+        __sync_synchronize();
+        acps3_logq_tail = t + 1;
+        if(!len) continue;
+        if(blen + len > sizeof(batch))
+        {
+            acps3_bootlog_write(batch, blen);
+            blen = 0;
+        }
+        memcpy(batch + blen, line, len);
+        blen += len;
+    }
+    if(blen) acps3_bootlog_write(batch, blen);
+}
+
+static void *acps3_logq_thread(void *arg)
+{
+    (void)arg;
+    while(acps3_logq_run)
+    {
+        if(acps3_logq_head == acps3_logq_tail)
+        {
+            usleep(ACPS3_LOGQ_US);
+            continue;
+        }
+        acps3_logq_busy = 1;
+        acps3_logq_drain();
+        acps3_logq_busy = 0;
+    }
+    acps3_logq_busy = 1;
+    acps3_logq_drain();   /* whatever arrived between the test and the stop */
+    acps3_logq_busy = 0;
+    return NULL;
+}
+
+static void acps3_bootlog_start(void)
+{
+    if(acps3_logq_run) return;
+    acps3_logq_head = acps3_logq_tail = 0;
+    memset((void *)acps3_logq_ready, 0, sizeof(acps3_logq_ready));
+    acps3_logq_run = 1;
+    if(pthread_create(&acps3_logq_tid, NULL, acps3_logq_thread, NULL) != 0)
+        acps3_logq_run = 0;   /* no thread: stay synchronous, the log still works */
+}
+
+/* Joins the writer thread.  Called from acps3_platform_shutdown() *before*
+   acps3_shutting_down is raised, so the final BOOT line still gets out. */
+static void acps3_bootlog_stop(void)
+{
+    if(!acps3_logq_run) return;
+    acps3_logq_run = 0;
+    pthread_join(acps3_logq_tid, NULL);
+    acps3_logq_drain();
+}
+
+/* ------------------------------------------------------------------------- */
+/* W8-R25: runtime debug switches, read from a file at start-up              */
+/* ------------------------------------------------------------------------- */
+/*
+ * Why a file and not a build: the once-a-second 30-60 ms stall that R24's log
+ * exposed (every ACPS3-HITCH frame is a multiple of 60) has four candidate
+ * causes, and each one would otherwise be a rebuild plus a console round trip.
+ * A text file the user can edit over FTP turns that into four short sessions on
+ * ONE package.
+ *
+ *   /dev_hdd0/tmp/acps3-dbg.cfg      (or <install root>/acps3-dbg.cfg)
+ *
+ *   wf=60       ACPS3-WD line every N frames; 0 = off
+ *   wdt=1       hardware watchdog thread (the ACPS3-WDT line)
+ *   ctrl=1      read the RSX control register (gcmGetControlRegister) in that line
+ *   log=0       1 = write log lines synchronously from the caller (the R23 path)
+ *   audio=1     0 = skip audiomanager::updateaudio() for this session
+ *   spu=1       1 = decode the music on an SPE (src/ps3audio/ps3music_spu.c);
+ *               0 = the PPU path (libvorbis on the frame thread, the pre-W9
+ *               behaviour).  Use it for the A/B the README describes.
+ *
+ * A missing file, a missing key or an unreadable value all mean "use the
+ * default", i.e. the shipped behaviour.  The values in force are written to the
+ * boot log at every start, so any log says which configuration produced it. */
+int acps3_dbg_wf      = 60;
+int acps3_dbg_wdt     = 1;
+int acps3_dbg_ctrl    = 1;
+int acps3_dbg_logsync = 0;
+int acps3_dbg_audio   = 1;
+/* W8-R27: on by default.  R26's log compared the two directly on hardware and
+   the histogram settled it -- `blockflip=0` reads `pace 9/31/10 of 60 [2 47 9 2]`
+   (two-frame rhythm), `blockflip=1` reads `[0 58 1 1]` (one bucket).  `blockflip=0`
+   in acps3-dbg.cfg brings the old behaviour back for a comparison. */
+int acps3_dbg_blockflip = 1;
+/* W8-R28: presentation model.  0 (the default as of this round) is "no vsync":
+   the main loop never blocks on the display -- a frame is drawn only when a
+   colour buffer is actually free, and it is simply skipped otherwise (see
+   ps3video_frame_begin()).  That is what makes the loop's own frame time the
+   work it costs (~10 ms) instead of the display's 16.7 ms quantum, which is
+   what the player felt as hitching in movement.  1 restores exactly R27: wait
+   for the previous flip before drawing, then gcmSetWaitFlip + flip, i.e. one
+   presented frame per vsync. */
+int acps3_dbg_vsync = 0;
+/* W8-R44: `inlog=1` in acps3-dbg.cfg turns on verbose input logging: one
+   ACPS3-IN line per poll with the per-stage microsecond split (kb/mouse/pad/
+   osk+repeat) and the event counters, one ACPS3-IE line per emitted event
+   (capped), and poll/checkinput as separate ACPS3-PASS buckets ("inp"/"inc").
+   Off by default: the format calls are not free in a 16.7 ms frame. */
+int acps3_dbg_inlog = 0;
+/* W9: music decode on an SPE.  1 (the default) hands the music stream to
+   src/ps3audio/ps3music_spu.c; 0 keeps the whole decode on the PPU.
+   The SPE path falls back to the PPU by itself when it cannot run or fails,
+   so this switch is for the A/B on hardware, not a safety net. */
+int acps3_dbg_spu = 1;
+static char acps3_dbg_src[ACPS3_MAXPATH + 16] = "absent (defaults)";
+
+static void acps3_dbg_kv(char *key, int value)
+{
+    char *p = key;
+
+    while(*p == ' ' || *p == '\t') p++;
+    if(!*p) return;
+    if(!strcmp(p, "wf"))         acps3_dbg_wf = value;
+    else if(!strcmp(p, "wdt"))   acps3_dbg_wdt = value;
+    else if(!strcmp(p, "ctrl"))  acps3_dbg_ctrl = value;
+    else if(!strcmp(p, "log"))   acps3_dbg_logsync = value;
+    else if(!strcmp(p, "audio")) acps3_dbg_audio = value;
+    else if(!strcmp(p, "blockflip")) acps3_dbg_blockflip = value;
+    else if(!strcmp(p, "vsync")) acps3_dbg_vsync = value;
+    else if(!strcmp(p, "inlog")) acps3_dbg_inlog = value;
+    else if(!strcmp(p, "spu"))   acps3_dbg_spu = value ? 1 : 0;
+}
+
+void acps3_dbg_load(void)
+{
+    char path[ACPS3_MAXPATH + 32];
+    char line[192];
+    int which;
+
+    for(which = 0; which < 2; which++)
+    {
+        FILE *fp;
+        int lines = 0;
+
+        if(which == 0)
+            snprintf(path, sizeof(path), "/dev_hdd0/tmp/acps3-dbg.cfg");
+        else
+            snprintf(path, sizeof(path), "%sacps3-dbg.cfg", acps3_root());
+        fp = fopen(path, "rb");
+        if(!fp) continue;
+        snprintf(acps3_dbg_src, sizeof(acps3_dbg_src), "%s", path);
+        while(lines++ < 64 && fgets(line, (int)sizeof(line), fp))
+        {
+            char *s = line, *eq, *tail;
+
+            while(*s == ' ' || *s == '\t') s++;
+            if(!*s || *s == '#' || *s == '\r' || *s == '\n') continue;
+            eq = strchr(s, '=');
+            if(!eq) continue;
+            *eq = 0;
+            tail = eq;
+            while(tail > s && (tail[-1] == ' ' || tail[-1] == '\t')) *--tail = 0;
+            acps3_dbg_kv(s, atoi(eq + 1));
+        }
+        fclose(fp);
+        break;   /* the first readable path wins, same as the boot log */
+    }
+
+    acps3_bootlogf("ACPS3-BOOT: dbg cfg %s: wf=%d wdt=%d ctrl=%d log=%d audio=%d "
+                   "blockflip=%d vsync=%d inlog=%d spu=%d\n",
+                   acps3_dbg_src, acps3_dbg_wf, acps3_dbg_wdt, acps3_dbg_ctrl,
+                   acps3_dbg_logsync, acps3_dbg_audio, acps3_dbg_blockflip,
+                   acps3_dbg_vsync, acps3_dbg_inlog, acps3_dbg_spu);
+}
+
+void acps3_bootlog(const char *msg)
+{
+    size_t len;
+
+    if(!msg || !*msg) return;
+    /* W8-R21 (exit path): once teardown started, the boot-log files and the UDP
+     * socket are being closed.  The feeder thread and the hardware watchdog
+     * thread can still be inside a log call at that moment; writing through a
+     * closed FILE* / socket there is a fault *during exit*, which the console
+     * reports as the "triple beep" (application closed due to an error) instead
+     * of a normal return to the XMB.  Dropping late lines is the fix. */
+    if(acps3_shutting_down) return;
+    /* W8-R21: the per-frame "ACPS3-TR ..." pass traces used to find the
+     * stencil-shadow freeze are compiled in but off by default -- they cost a
+     * formatted write per pass per frame (~1.5 MB/min) and nothing in normal
+     * play needs them.  Flip acps3_trace to 1 (or set ACPS3_TRACE=1 in the
+     * build) to bring them back without a code change. */
+    if(!acps3_trace && msg[0]=='A' && msg[1]=='C' && msg[2]=='P' && msg[3]=='S' &&
+       msg[4]=='3' && msg[5]=='-' && msg[6]=='T' && msg[7]=='R') return;
+    len = strlen(msg);
+
+    /* W8-R24/R25: the two classes of line.
+     *
+     * Urgent (ACPS3-BOOT / FATAL / FAULT): the ones a missing log is read as
+     * evidence about, plus everything when `log=1` asks for the R23 behaviour
+     * back.  They go out from this thread immediately.  The writer thread may
+     * be mid-write, so wait for it to finish its batch first: one spin that
+     * happens a handful of times per boot, never on the frame path.
+     *
+     * Everything else (ACPS3-WD, ACPS3-WDT, ACPS3-HITCH, ACPS3-PASS, texture
+     * census, engine chatter): into the lock-free ring, and the writer thread
+     * does the sysLv2FsWrite calls.  Before the thread exists, or when
+     * pthread_create() failed, the call falls through to the direct write --
+     * the log is never *lost* by this change, only deferred. */
+    if(acps3_bootlog_urgent(msg) || !acps3_logq_run || acps3_dbg_logsync)
+    {
+        while(acps3_logq_run && acps3_logq_busy) usleep(500);
+        acps3_bootlog_write(msg, len);
+        return;
+    }
+    acps3_logq_push(msg, len);
 }
 
 void acps3_bootlogf(const char *fmt, ...)
 {
-    char line[256];
+    char line[512];   /* W8-R24: was 256; ACPS3-PASS and ACPS3-HITP do not fit */
     va_list ap;
 
     va_start(ap, fmt);
@@ -1041,7 +1390,11 @@ void acps3_bootlog_flush(void)
     /* Bring the UDP channel up first, so the very first line already reports on
        it truthfully (and so the network init is ordered here in main rather
        than inside a socket send).  One shot: a failure latches it off. */
+    /* W8-R24: not at all unless the sink is compiled in -- see
+       ACPS3_UDPLOG_ENABLE above; the console has never delivered a datagram. */
+#if ACPS3_UDPLOG_ENABLE
     acps3_udplog_open();
+#endif
 
     /* The two lines that decide what a missing log means.  If neither file nor
        the UDP trace shows the first one, no code of ours ran: the loader
@@ -1049,10 +1402,26 @@ void acps3_bootlog_flush(void)
        loaded.  If it shows, everything after it was ours. */
     acps3_bootlog("ACPS3-BOOT: constructor (pre-main) ran; log deferred to main"
                   " (W8-R15 fix)\n");
+#if ACPS3_UDPLOG_ENABLE
     snprintf(line, sizeof(line), "ACPS3-BOOT: udp log %s:%d %s\n",
              ACPS3_UDPLOG_IP, (int)ACPS3_UDPLOG_PORT,
              acps3_bootlog_net_ready() ? "up" : "off (no socket; file log only)");
+#else
+    snprintf(line, sizeof(line), "ACPS3-BOOT: udp log off -- compiled out (W8-R24)\n");
+    (void)acps3_bootlog_net_ready;
+#endif
     acps3_bootlog(line);
+
+    /* W8-R24: from here on the high-rate lines (ACPS3-WD/WDT/HITCH/PASS) are
+       written by a thread of their own instead of by the frame thread.  Started
+       here and nowhere earlier: this is the first point in main() where libc
+       locks, the heap and lv2 threads all exist. */
+    acps3_bootlog_start();
+
+    /* W8-R25: the runtime switches (see acps3_dbg_load()), read once, after the
+       writer thread exists so the "which configuration is this?" line lands in
+       the same log as the session it describes. */
+    acps3_dbg_load();
 }
 #else
 void acps3_bootlog(const char *msg)
@@ -1188,11 +1557,32 @@ bool acps3_platform_init(void)
 void acps3_platform_shutdown(void)
 {
     if(!acps3_ready || acps3_shutting_down) return;
-    acps3_shutting_down = 1;
 
     acps3_log("ACPS3: platform shutdown");
 #ifdef PS3
+    /* W8-R24: order matters.  This line used to be written *after*
+       acps3_shutting_down had already been raised, i.e. it was silently
+       dropped by acps3_bootlog()'s own shutdown guard, and no log has ever
+       shown a clean exit.  Write it, let the writer thread join, and only
+       then raise the flag: every line queued before this point lands on the
+       HDD, and a log that ends without this line means the process did not
+       exit cleanly. */
     acps3_bootlog("ACPS3-BOOT: platform shutdown (clean exit)\n");
+    acps3_bootlog_stop();
+#endif
+    /* W8-R24: raised here, not at the top: acps3_bootlog() drops every line
+     * once this is set, so raising it before the two writes above is what
+     * kept a clean exit out of every log this project has produced. */
+    acps3_shutting_down = 1;
+#ifdef PS3
+    /* W8-R21: (1) drop the sysutil callback before the RSX and the log files go
+     * away -- the callback can fire from the system thread at any time, and a
+     * callback landing after teardown is another "closed due to an error" exit.
+     * (2) take down the cellAudio port here rather than leaving it to atexit
+     * ordering: its feeder thread is joined inside ps3audio_dev_close(), and it
+     * must be gone before the RSX teardown that follows. */
+    sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
+    ps3audio_dev_close();
 #endif
     acps3_net_shutdown();
     acps3_log_shutdown();

@@ -156,6 +156,47 @@ extern void acps3_bootlog(const char *msg);
    No-op off-console. */
 extern void acps3_bootlogf(const char *fmt, ...);
 
+#ifdef PS3
+/* W8-R21: the "ACPS3-TR …" per-pass traces are compiled in but off unless this
+   is set (a formatted write per pass per frame is ~1.5 MB/min, and nothing in
+   normal play needs them).  Defined in src/ps3platform.cpp. */
+extern int acps3_trace;
+
+/* W8-R25: runtime debug switches, read once from /dev_hdd0/tmp/acps3-dbg.cfg
+   (or <root>/acps3-dbg.cfg) at start-up -- see acps3_dbg_load().  Defaults are
+   the shipped behaviour: watchdog line every 60 frames, watchdog thread on, RSX
+   control register read, asynchronous log, audio update on.  Every start writes
+   the values in force into the boot log. */
+extern int acps3_dbg_wf;        /* ACPS3-WD cadence in frames, 0 = off */
+extern int acps3_dbg_wdt;       /* hardware watchdog thread */
+extern int acps3_dbg_ctrl;      /* gcmGetControlRegister() in the ACPS3-WD line */
+extern int acps3_dbg_logsync;   /* 1 = synchronous logging (the pre-R24 path) */
+extern int acps3_dbg_audio;     /* 0 = skip audiomanager::updateaudio() */
+/* W8-R26: 1 = wait for the previous flip before drawing, i.e. lock every frame
+   to one vsync (even pacing, up to one frame of latency).  Defined in
+   src/ps3video.c. */
+extern int acps3_dbg_blockflip;
+/* W8-R28: 0 = no vsync (default; the loop never waits on the display),
+   1 = R27 behaviour (one presented frame per vsync).  */
+extern int acps3_dbg_vsync;
+/* W8-R44: 1 = verbose input logging (ACPS3-IN / ACPS3-IE lines), 0 = off. */
+extern int acps3_dbg_inlog;
+/* W9: 1 = decode the music on an SPE (src/ps3audio/ps3music_spu.c), 0 = PPU.
+   `spu=0` in acps3-dbg.cfg is the A/B switch. */
+extern int acps3_dbg_spu;
+/* W8-R26: per-pass split of the frame that was just closed, printed next to the
+   video layer's own measurement as ACPS3-HITF.  Defined in src/rendergl.cpp. */
+extern void acps3_hitch_dump(unsigned cpu_ms);
+extern void acps3_dbg_load(void);
+
+/* W8-R24: closes a main-loop stage for the per-pass frame timing that
+   src/rendergl.cpp prints as ACPS3-PASS (300-frame average) and ACPS3-HITP /
+   ACPS3-HITW (overrun frames only).  Defined in src/rendergl.cpp.  Stage names:
+   "in", "upd", "srv", "audio", "flip", "present", "shot"; anything else lands
+   in the "engine" bucket. */
+extern void acps3_pass_mark(const char *stage);
+#endif
+
 /* "PS3 (PSL1GHT)" on the console, "host check" off-console.  For the boot log. */
 extern const char *acps3_platform_name(void);
 
