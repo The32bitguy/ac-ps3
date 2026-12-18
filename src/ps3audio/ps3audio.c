@@ -45,6 +45,10 @@
 #include "AL/al.h"
 #include "AL/alc.h"
 #include "ps3audio.h"
+#include "spumix_shared.h"
+#if !defined(PS3AUDIO_HOST_NULL)
+#include "ps3audio_spu.h"
+#endif
 
 #if !defined(PS3AUDIO_HOST_NULL)
 /* ps3audio_device.c: cellAudio blocks the feeder has consumed.  Declared here
@@ -74,7 +78,8 @@ typedef char ps3audio_staticassert_s16_is_short[(sizeof(short) == 2 && sizeof(AL
 typedef struct
 {
     ALuint  id;          /* 0 = slot free */
-    short  *data;        /* S16, native endian, interleaved */
+    short  *data;        /* S16, native endian, interleaved; 16-byte aligned (R78) */
+    void   *raw;         /* R78: the allocation; data + 32 bytes of slack are inside it */
     int     frames;      /* sample frames */
     int     channels;    /* 1 or 2 */
     int     rate;        /* source rate in Hz */
@@ -117,6 +122,10 @@ struct ALCcontext_struct
 };
 
 static ps3_buffer buffers[PS3AUDIO_MAX_BUFFERS];
+static void quiesceJobs(void);   /* R78: wait for an SPU job before PCM is freed */
+#if !defined(PS3AUDIO_HOST_NULL)
+static void sndNotePlay(ps3_source *s);   /* R80: first/idle sound start log */
+#endif
 static ps3_source sources[PS3AUDIO_MAX_SOURCES];
 
 static ALCdevice  theDevice;
@@ -484,6 +493,351 @@ int ps3audio_render(int frames)
     return done;
 }
 
+/* ---- R78: segment jobs (SPU mixer, and the same jobs rendered on the PPU) ----
+
+   ps3audio_pump() in mix mode 1 or 2 does not mix samples itself.  For each
+   256-frame chunk it walks every playing source exactly as mixSource() would
+   (same gains, ramps, buffer advance, loop and stop rules) but only records
+   runs of output frames ("segments", spumix_shared.h) and advances the source
+   state with 0.32 fixed-point positions.  The segments are then mixed by
+   spumix_kernel(): on an SPU in mode 1, on this thread in mode 2 (and in the
+   recovery after an SPU failure).  Mode 0 is the pre-R78 mixer, untouched.
+
+   A pump can always fall back to mixSource() for itself (a source with tiny
+   buffers whose segment count could exceed the job's records): the source
+   state is the same struct in both paths. */
+
+#define SPUMIX_JOB_BOUND_US 20000u   /* a job is ~0.1-1 ms; 20 ms late = broken */
+
+static int mixMode = 0;
+static spumix_seg hostSegs[SPUMIX_MAX_SEGS];
+static int jobInFlight;
+#if !defined(PS3AUDIO_HOST_NULL)
+static spumix_job curJob;
+static unsigned long long jobKickUs;
+static unsigned spuBadSeen;
+#endif
+
+static struct
+{
+    unsigned pumps, jobs, chunks, segs, segovf, oldPumps, alignRenders, fails, limited;
+    unsigned totJobs, totSegs, totInvalid, totOld;
+    unsigned long long mixUs, mixUsMax, waitUsMax;
+    int ringMin;
+} mst;
+
+static unsigned fracToFixed(float f)
+{
+    double d = (double)f * 4294967296.0;
+    if(!(d > 0.0)) return 0u;
+    if(d >= 4294967295.0) return 0xffffffffu;
+    return (unsigned)d;
+}
+
+static float sourceStep(const ps3_source *s, const ps3_buffer *b)
+{
+    float step = s->pitch * (float)b->rate / OUT_RATE;
+    if(!(step > 0.0f)) step = 1.0f;
+    if(step > 16.0f) step = 16.0f;
+    return step;
+}
+
+/* upper bound of segments one source can need in one chunk (see the builder) */
+static int segEstimate(ps3_source *s)
+{
+    int q, minFrames = 0x7fffffff, ch = 1;
+    float step = 1.0f, wmax;
+    ps3_buffer *b;
+
+    if(!queueValid(s)) return 4;
+    for(q = s->qstart; q < s->qend; q++)
+    {
+        b = findBuffer(s->queue[QUEUE_SLOT(q)]);
+        if(!b) continue;
+        if(b->frames < minFrames) minFrames = b->frames;
+        if(b->channels > ch) ch = b->channels;
+        if(sourceStep(s, b) > step) step = sourceStep(s, b);
+    }
+    if(minFrames == 0x7fffffff) return 4;
+    wmax = (float)((SPUMIX_WIN_MAX - 16) / (ch * 2) - 3);
+    return (int)((float)SPUMIX_CHUNK_FRAMES * step / (float)minFrames +
+                 (float)SPUMIX_CHUNK_FRAMES * step / wmax) + 4;
+}
+
+/* mixSource() for one chunk, recording segments instead of mixing */
+static void buildSource(ps3_source *s, unsigned chunk, spumix_seg *segs, int *ns, int cap)
+{
+    const int frames = SPUMIX_CHUNK_FRAMES;
+    float targetL, targetR, gl, gr, rampL, rampR, right[3];
+    int done = 0, guard = 0;
+
+    listenerRight(right);
+    sourceTargetGains(s, right, &targetL, &targetR);
+    if(!s->haveApplied)
+    {
+        s->appliedL = targetL;
+        s->appliedR = targetR;
+        s->haveApplied = 1;
+    }
+    gl = s->appliedL;
+    gr = s->appliedR;
+    rampL = (targetL - gl) / (float)frames;
+    rampR = (targetR - gr) / (float)frames;
+
+    while(done < frames && s->state == AL_PLAYING && guard++ < 4096)
+    {
+        ps3_buffer *b = currentBuffer(s);
+        unsigned long long step, pos, nend, n, ncap, end;
+        unsigned f0, lastf, w, valid, ch, wmax;
+
+        if(!b)
+        {
+            setState(s, AL_STOPPED);
+            s->allProcessed = 1;
+            break;
+        }
+        if(s->frame >= b->frames || s->frame < 0)
+        {
+            advanceBuffer(s);
+            continue;
+        }
+
+        step = (unsigned long long)((double)sourceStep(s, b) * 4294967296.0 + 0.5);
+        if(!step) step = 1;
+        ch = (unsigned)b->channels;
+        pos = ((unsigned long long)(unsigned)s->frame << 32) | fracToFixed(s->frac);
+        end = (unsigned long long)(unsigned)b->frames << 32;
+
+        nend = (end - pos + step - 1) / step;
+        n = (unsigned long long)(frames - done);
+        if(n > nend) n = nend;
+        wmax = (SPUMIX_WIN_MAX - 16) / (ch * 2u);
+        ncap = (((unsigned long long)(wmax - 2u) << 32) - (pos & 0xffffffffull)) / step + 1u;
+        if(n > ncap) n = ncap;
+
+        f0 = (unsigned)s->frame;
+        lastf = (unsigned)((pos + (n - 1u) * step) >> 32);
+        w = lastf - f0 + 2u;
+        valid = w;
+        if(valid > (unsigned)b->frames - f0) valid = (unsigned)b->frames - f0;
+
+        if(*ns < cap)
+        {
+            spumix_seg *sg = &segs[(*ns)++];
+            uintptr_t a = (uintptr_t)(b->data + (size_t)f0 * ch);
+            memset(sg, 0, sizeof(*sg));
+            sg->src_ea = (unsigned long long)(a & ~(uintptr_t)15);
+            sg->src_skip = (unsigned)(a & 15u);
+            sg->src_bytes = (sg->src_skip + valid * ch * 2u + 15u) & ~15u;
+            sg->chunk = chunk;
+            sg->out_off = (unsigned)done;
+            sg->nout = (unsigned)n;
+            sg->channels = ch;
+            sg->monosum = (ch == 2 && !s->sourceRelative) ? 1u : 0u;
+            sg->valid = valid;
+            sg->frac = (unsigned)pos;
+            sg->step_whole = (unsigned)(step >> 32);
+            sg->step_frac = (unsigned)step;
+            sg->gl = gl; sg->gr = gr; sg->rl = rampL; sg->rr = rampR;
+        }
+        else mst.segovf++;   /* never expected (segEstimate); these frames stay silent */
+
+        gl += rampL * (float)n;
+        gr += rampR * (float)n;
+        pos += n * step;
+        done += (int)n;
+        s->frame = (int)(pos >> 32);
+        s->frac = (float)((double)(unsigned)pos * (1.0 / 4294967296.0));
+        if(s->frac >= 1.0f) s->frac = 0.99999994f;
+        if(s->frame >= b->frames) advanceBuffer(s);
+    }
+
+    s->appliedL = gl;
+    s->appliedR = gr;
+}
+
+/* render chunks [first, nchunks) of a job on this thread into the ring */
+static void renderJobPPU(const spumix_job *j, const spumix_seg *segs, unsigned first)
+{
+    unsigned c;
+    int i;
+
+    for(c = first; c < j->nchunks; c++)
+    {
+        short *dst;
+        int got;
+
+        for(i = 0; i < SPUMIX_CHUNK_FRAMES * 2; i++) mixAccum[i] = 0.0f;
+        for(i = 0; i < (int)j->nsegs; i++)
+            if(segs[i].chunk != c) continue;
+            else if(spumix_seg_check(&segs[i], j->nchunks)) mst.totInvalid++;
+            else spumix_kernel(mixAccum, (const short *)(uintptr_t)(segs[i].src_ea + segs[i].src_skip), &segs[i]);
+        got = ps3audio_dev_ring_begin(&dst, SPUMIX_CHUNK_FRAMES);
+        if(got < SPUMIX_CHUNK_FRAMES) break;   /* cannot happen: space was checked at build */
+        clipToS16(mixAccum, dst, SPUMIX_CHUNK_FRAMES * 2);
+        ps3audio_dev_ring_end(SPUMIX_CHUNK_FRAMES);
+    }
+}
+
+#if !defined(PS3AUDIO_HOST_NULL)
+extern void acps3_bootlogf(const char *fmt, ...);
+extern unsigned long long acps3_microseconds(void);
+extern int acps3_dbg_spumix;
+
+/* the SPU failed: stop it, render what it did not, mix on the PPU from now on */
+static void recoverJob(const char *why)
+{
+    short *r16; float *rf; volatile unsigned *wp; int rf_frames;
+    unsigned done;
+
+    spumix_fail(why);
+    ps3audio_dev_ring_layout(&r16, &rf, &wp, &rf_frames);
+    done = (*wp - curJob.write_start) / SPUMIX_CHUNK_FRAMES;
+    if(done > curJob.nchunks) done = curJob.nchunks;
+    renderJobPPU(&curJob, spumix_segbuf(), done);
+    jobInFlight = 0;
+    mixMode = 0;
+    mst.fails++;
+}
+
+/* finish the job in flight; bounded by SPUMIX_JOB_BOUND_US from its kick */
+static void collectJob(void)
+{
+    unsigned long long t0, el;
+    unsigned budget;
+
+    if(!jobInFlight) return;
+    t0 = acps3_microseconds();
+    el = t0 - jobKickUs;
+    budget = el < SPUMIX_JOB_BOUND_US ? (unsigned)(SPUMIX_JOB_BOUND_US - el) : 0u;
+    if(!spumix_done() && !spumix_wait(budget))
+    {
+        recoverJob("job-late");
+        return;
+    }
+    {
+        unsigned long long w = acps3_microseconds() - t0;
+        if(w > mst.waitUsMax) mst.waitUsMax = w;
+    }
+    jobInFlight = 0;
+    if(spumix_bad() != spuBadSeen)
+    {
+        spuBadSeen = spumix_bad();
+        recoverJob("bad-record");   /* every chunk is in the ring; just stop trusting it */
+    }
+}
+#else
+static void collectJob(void) { }
+#endif
+
+/* before anything frees or rewrites PCM a job may still read */
+static void quiesceJobs(void)
+{
+    if(jobInFlight) collectJob();
+}
+
+void ps3audio_set_mixmode(int mode)
+{
+    quiesceJobs();
+#if defined(PS3AUDIO_HOST_NULL)
+    if(mode == 1) mode = 2;   /* no SPU on the host: the same jobs on this thread */
+#endif
+    mixMode = mode;
+}
+
+int ps3audio_get_mixmode(void) { return mixMode; }
+
+void ps3audio_mixstats(unsigned *jobs, unsigned *segs, unsigned *segovf, unsigned *invalid, unsigned *ppuPumps)
+{
+    *jobs = mst.totJobs; *segs = mst.totSegs; *segovf = mst.segovf; *invalid = mst.totInvalid; *ppuPumps = mst.totOld;
+}
+
+static void pumpJobs(int available)
+{
+    short *r16; float *rf; volatile unsigned *wp; int ringFrames;
+    int need, chunks, est = 0, s, ns = 0, spaceChunks;
+    unsigned c, misalign;
+    spumix_seg *segs;
+    spumix_job j;
+
+    collectJob();
+    if(mixMode == 0)   /* the collect failed over to the PPU mixer */
+    {
+        need = PS3AUDIO_MIXAHEAD_FRAMES - ps3audio_dev_ring_available();
+        if(need > 0) ps3audio_render(need);
+        return;
+    }
+
+    ps3audio_dev_ring_layout(&r16, &rf, &wp, &ringFrames);
+    available = ps3audio_dev_ring_available();
+    need = PS3AUDIO_MIXAHEAD_FRAMES - available;
+    if(need <= 0) return;
+
+    /* chunks must start on a 256-frame boundary of the ring */
+    misalign = *wp & (SPUMIX_CHUNK_FRAMES - 1u);
+    if(misalign)
+    {
+        ps3audio_render((int)(SPUMIX_CHUNK_FRAMES - misalign));
+        mst.alignRenders++;
+        need = PS3AUDIO_MIXAHEAD_FRAMES - ps3audio_dev_ring_available();
+        if(need <= 0 || (*wp & (SPUMIX_CHUNK_FRAMES - 1u))) return;
+    }
+
+    for(s = 0; s < PS3AUDIO_MAX_SOURCES; s++)
+        if(sources[s].id && sources[s].state == AL_PLAYING) est += segEstimate(&sources[s]);
+    if(est > SPUMIX_MAX_SEGS)
+    {
+        ps3audio_render(need);   /* this pump only: the PPU mixer takes it */
+        mst.oldPumps++;
+        mst.totOld++;
+        return;
+    }
+
+    chunks = (need + SPUMIX_CHUNK_FRAMES - 1) / SPUMIX_CHUNK_FRAMES;
+    if(chunks > SPUMIX_MAX_CHUNKS) chunks = SPUMIX_MAX_CHUNKS;
+    spaceChunks = ps3audio_dev_ring_space() / SPUMIX_CHUNK_FRAMES;
+    if(chunks > spaceChunks) chunks = spaceChunks;
+    if(est > 0 && chunks * est > SPUMIX_MAX_SEGS) { chunks = SPUMIX_MAX_SEGS / est; mst.limited++; }
+    if(chunks <= 0) return;
+
+#if !defined(PS3AUDIO_HOST_NULL)
+    segs = mixMode == 1 ? spumix_segbuf() : hostSegs;
+#else
+    segs = hostSegs;
+#endif
+    for(c = 0; c < (unsigned)chunks; c++)
+        for(s = 0; s < PS3AUDIO_MAX_SOURCES; s++)
+            if(sources[s].id && sources[s].state == AL_PLAYING)
+                buildSource(&sources[s], c, segs, &ns, SPUMIX_MAX_SEGS);
+
+    memset(&j, 0, sizeof(j));
+    j.segs_ea = (unsigned long long)(uintptr_t)segs;
+    j.ring_ea = (unsigned long long)(uintptr_t)r16;
+    j.ringf_ea = (unsigned long long)(uintptr_t)rf;
+    j.write_ea = (unsigned long long)(uintptr_t)wp;
+    j.nchunks = (unsigned)chunks;
+    j.nsegs = (unsigned)ns;
+    j.write_start = *wp;
+    j.ring_frames = (unsigned)ringFrames;
+    mst.jobs++;
+    mst.chunks += (unsigned)chunks;
+    mst.segs += (unsigned)ns;
+    mst.totJobs++;
+    mst.totSegs += (unsigned)ns;
+
+#if !defined(PS3AUDIO_HOST_NULL)
+    if(mixMode == 1)
+    {
+        curJob = j;
+        jobKickUs = acps3_microseconds();
+        spumix_post(&j);
+        jobInFlight = 1;
+        return;
+    }
+#endif
+    renderJobPPU(&j, segs, 0);
+}
+
 void ps3audio_pump(void)
 {
     int available = ps3audio_dev_ring_available();
@@ -495,7 +849,35 @@ void ps3audio_pump(void)
     static int idleWarned;
 #endif
 
-    if(need > 0) written = ps3audio_render(need);
+#if !defined(PS3AUDIO_HOST_NULL)
+    unsigned long long pumpT0 = acps3_microseconds();
+#endif
+    mst.pumps++;
+    if(mst.pumps == 1 || available < mst.ringMin) mst.ringMin = available;
+    if(mixMode != 0) pumpJobs(available);
+    else if(need > 0) written = ps3audio_render(need);
+#if !defined(PS3AUDIO_HOST_NULL)
+    {
+        unsigned long long us = acps3_microseconds() - pumpT0;
+        mst.mixUs += us;
+        if(us > mst.mixUsMax) mst.mixUsMax = us;
+    }
+    if(mst.pumps % 600u == 0u)
+    {
+        unsigned sl = 0, pa = 0, sj = 0, sc = 0, ss = 0, sb = 0;
+        static unsigned slPrev, paPrev;
+        ps3audio_dev_stats(&sl, &pa);
+        spumix_counters(&sj, &sc, &ss, &sb);
+        acps3_bootlogf("ACPS3-AUDIO n=600 mode=%d pump mean %.3fms max %.3fms | jobs %u chunks %u segs %u limited %u segovf %u ppu-pumps %u align %u wait max %.3fms | ring min %d | feeder silent +%u short +%u | spu jobs %u chunks %u segs %u bad %u fails %u\n",
+                       mixMode, (double)mst.mixUs / 600.0 / 1000.0, (double)mst.mixUsMax / 1000.0,
+                       mst.jobs, mst.chunks, mst.segs, mst.limited, mst.segovf, mst.oldPumps, mst.alignRenders,
+                       (double)mst.waitUsMax / 1000.0, mst.ringMin, sl - slPrev, pa - paPrev, sj, sc, ss, sb, mst.fails);
+        slPrev = sl; paPrev = pa;
+        mst.mixUs = mst.mixUsMax = mst.waitUsMax = 0;
+        mst.jobs = mst.chunks = mst.segs = mst.limited = mst.oldPumps = mst.alignRenders = 0;
+        mst.ringMin = 0x7fffffff;
+    }
+#endif
 
 #ifndef PS3AUDIO_HOST_NULL
     /* Console-build counter (see PS3AUDIO_PUMP_LOG_EVERY in ps3audio.h): the
@@ -628,6 +1010,7 @@ void ps3audio_shutdown(void)
 {
     int i;
 
+    quiesceJobs();
     for(i = 0; i < PS3AUDIO_MAX_SOURCES; i++)
     {
         if(sources[i].id)
@@ -641,7 +1024,8 @@ void ps3audio_shutdown(void)
     {
         if(buffers[i].id)
         {
-            free(buffers[i].data);
+            free(buffers[i].raw);
+            buffers[i].raw = NULL;
             buffers[i].data = NULL;
             buffers[i].id = 0;
         }
@@ -752,7 +1136,8 @@ void alDeleteBuffers(ALsizei n, const ALuint *ids)
             continue;
         }
 
-        free(b->data);
+        quiesceJobs();
+        free(b->raw);
         memset(b, 0, sizeof(*b));
     }
 }
@@ -767,6 +1152,7 @@ void alBufferData(ALuint buffer, ALenum format, const ALvoid *data, ALsizei size
     ps3_buffer *b = findBuffer(buffer);
     int channels, bits, frames, i;
     short *dst;
+    void *raw;
     const unsigned char *src = (const unsigned char *)data;
 
     if(!b)
@@ -798,7 +1184,10 @@ void alBufferData(ALuint buffer, ALenum format, const ALvoid *data, ALsizei size
         return;
     }
 
-    dst = (short *)malloc((size_t)frames * channels * sizeof(short));
+    /* R78: 16-byte aligned with 32 bytes of slack after the samples, so an SPU
+       window DMA (16-byte granules) never reads outside this allocation */
+    raw = malloc((size_t)frames * channels * sizeof(short) + 48);
+    dst = raw ? (short *)(((uintptr_t)raw + 15) & ~(uintptr_t)15) : NULL;
     if(!dst)
     {
         setError(AL_OUT_OF_MEMORY);
@@ -820,7 +1209,9 @@ void alBufferData(ALuint buffer, ALenum format, const ALvoid *data, ALsizei size
         else dst[i] = (short)(((int)(signed char)src[i]) << 8); /* AL_FORMAT_*8 is signed */
     }
 
-    free(b->data);
+    quiesceJobs();
+    free(b->raw);
+    b->raw = raw;
     b->data = dst;
     b->frames = frames;
     b->channels = channels;
@@ -1178,6 +1569,9 @@ void alSourcePlay(ALuint source)
 
     s->allProcessed = 0;
     setState(s, AL_PLAYING);
+#if !defined(PS3AUDIO_HOST_NULL)
+    sndNotePlay(s);
+#endif
     ps3audio_pump();
 }
 
@@ -1348,6 +1742,10 @@ ALCboolean alcCloseDevice(ALCdevice *device)
     if(!device || device != &theDevice || !device->opened) return ALC_FALSE;
 
     ps3audio_shutdown();
+#if !defined(PS3AUDIO_HOST_NULL)
+    spumix_stop();
+    mixMode = 0;
+#endif
     ps3audio_dev_close();
     device->opened = 0;
     currentContext = NULL;
@@ -1385,6 +1783,20 @@ ALCboolean alcMakeContextCurrent(ALCcontext *context)
         }
     }
 #endif
+#if !defined(PS3AUDIO_HOST_NULL)
+    /* R78: the SPU mixer (`spumix` in acps3-dbg.cfg: 1 = SPU, default; 0 = the
+       PPU mixer as before; 2 = SPU jobs rendered on the PPU, for diagnosis) */
+    {
+        static int spumixTried;
+        if(context && !spumixTried)
+        {
+            spumixTried = 1;
+            if(acps3_dbg_spumix == 2) ps3audio_set_mixmode(2);
+            else if(acps3_dbg_spumix == 1 && spumix_start()) ps3audio_set_mixmode(1);
+            acps3_bootlogf("ACPS3-SPUMIX mode %d (cfg spumix=%d)\n", mixMode, acps3_dbg_spumix);
+        }
+    }
+#endif
 
     return ALC_TRUE;
 }
@@ -1411,6 +1823,71 @@ void alcSuspendContext(ALCcontext *context)
     if(context && context == &theContext) context->suspended = 1;
 }
 
+#if !defined(PS3AUDIO_HOST_NULL)
+/* R80: "a brief freeze the first time a sound plays, and again after it has not
+   played for a while" (the owner, r79).  Per buffer: when it was last started.  A start
+   that is the buffer's first, or comes after more than 10 s idle, is logged with the
+   frame it happened in and the frame after it (frame interval, ring level, pump
+   time), so the log shows whether such starts line up with long frames or with an
+   empty ring.  Frames longer than 50 ms are logged too.  Both capped per session. */
+static unsigned long long sndLastPlay[PS3AUDIO_MAX_BUFFERS];
+static struct { unsigned id; int frames, rate, ch; double idle; } sndEv[8];
+static int sndNev, sndAfter, sndLines;
+static unsigned long long sndPrevFrame, sndFrameNo;
+
+volatile int acps3_snd_mark;   /* R81: read and cleared by rendergl.cpp's frame close (ACPS3-SNDF) */
+
+static void sndNotePlay(ps3_source *s)
+{
+    ps3_buffer *b = currentBuffer(s);
+    unsigned long long now = acps3_microseconds();
+    int slot;
+    if(!b) return;
+    slot = (int)(b - buffers);
+    if(slot < 0 || slot >= PS3AUDIO_MAX_BUFFERS) return;
+    if((!sndLastPlay[slot] || now - sndLastPlay[slot] > 10000000ull) && sndNev < 8)
+    {
+        sndEv[sndNev].id = b->id; sndEv[sndNev].frames = b->frames;
+        sndEv[sndNev].rate = b->rate; sndEv[sndNev].ch = b->channels;
+        sndEv[sndNev].idle = sndLastPlay[slot] ? (double)(now - sndLastPlay[slot]) / 1e6 : -1.0;
+        sndNev++;
+        acps3_snd_mark = 1;
+    }
+    sndLastPlay[slot] = now;
+}
+
+static void sndFrameLog(unsigned long long pumpUs)
+{
+    unsigned long long now = acps3_microseconds();
+    double frameMs = sndPrevFrame ? (double)(now - sndPrevFrame) / 1000.0 : 0.0;
+    int ring = ps3audio_dev_ring_available(), i;
+    unsigned sl = 0, pa = 0;
+    sndPrevFrame = now;
+    sndFrameNo++;
+    if(sndLines >= 1500) { sndNev = 0; sndAfter = 0; return; }
+    ps3audio_dev_stats(&sl, &pa);
+    if(sndAfter)
+    {
+        acps3_bootlogf("ACPS3-SND after n=%llu frame=%.1fms ring=%d pump=%.2fms silent=%u\n", sndFrameNo, frameMs, ring, (double)pumpUs / 1000.0, sl);
+        sndLines++;
+        sndAfter = 0;
+    }
+    for(i = 0; i < sndNev; i++)
+    {
+        acps3_bootlogf("ACPS3-SND play n=%llu buf=%u frames=%d rate=%d ch=%d idle=%.1fs frame=%.1fms ring=%d pump=%.2fms silent=%u\n",
+                       sndFrameNo, sndEv[i].id, sndEv[i].frames, sndEv[i].rate, sndEv[i].ch, sndEv[i].idle, frameMs, ring, (double)pumpUs / 1000.0, sl);
+        sndLines++;
+        sndAfter = 1;
+    }
+    sndNev = 0;
+    if(frameMs > 50.0 && !sndAfter)
+    {
+        acps3_bootlogf("ACPS3-SND long n=%llu frame=%.1fms ring=%d pump=%.2fms silent=%u\n", sndFrameNo, frameMs, ring, (double)pumpUs / 1000.0, sl);
+        sndLines++;
+    }
+}
+#endif
+
 void alcProcessContext(ALCcontext *context)
 {
     if(!context || context != &theContext) return;
@@ -1420,7 +1897,15 @@ void alcProcessContext(ALCcontext *context)
 
     /* render what the feeder consumed since last frame - the one place the
        mixer runs, once per frame, always ahead of the playback pointer */
+#if !defined(PS3AUDIO_HOST_NULL)
+    {
+        unsigned long long t0 = acps3_microseconds();
+        ps3audio_pump();
+        sndFrameLog(acps3_microseconds() - t0);
+    }
+#else
     ps3audio_pump();
+#endif
 }
 
 ALCboolean alcIsExtensionPresent(ALCdevice *device, const ALCchar *extname)

@@ -60,9 +60,11 @@
  * conversion happens in ps3audio_dev_ring_end(), i.e. on the mixer thread, so
  * the feeder only has to memcpy a finished block. Converting in the feeder was
  * a 512-iteration scalar loop inside the 5.33 ms deadline (W8-H §15c). */
-static short ring[RING_FRAMES * CHANNELS];
-static float ringF[RING_FRAMES * CHANNELS];
-static volatile unsigned ringWrite;
+/* R78: 128-byte aligned and the write counter 16-byte aligned, so the SPU mixer
+   can DMA chunks into both rings and the counter behind them (spumix_shared.h). */
+static short ring[RING_FRAMES * CHANNELS] __attribute__((aligned(128)));
+static float ringF[RING_FRAMES * CHANNELS] __attribute__((aligned(128)));
+static volatile unsigned ringWrite __attribute__((aligned(16)));
 static volatile unsigned ringRead;
 
 static int ringInitialised;
@@ -321,6 +323,22 @@ void ps3audio_dev_close(void)
 #endif /* PS3AUDIO_HOST_NULL */
 
 /* ---- ring buffer, shared by both builds ---- */
+
+/* R78: the ring's memory for the SPU mixer, which writes chunks and then the
+   counter itself while a job runs (the PPU does not touch the ring meanwhile). */
+void ps3audio_dev_ring_layout(short **ring16, float **ringf, volatile unsigned **write, int *frames)
+{
+    if(!ringInitialised)
+    {
+        memset(ring, 0, sizeof(ring));
+        ringInitialised = 1;
+    }
+    *ring16 = ring;
+    *ringf = ringF;
+    *write = &ringWrite;
+    *frames = RING_FRAMES;
+}
+
 
 int ps3audio_dev_ring_space(void)
 {

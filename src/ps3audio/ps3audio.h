@@ -65,12 +65,20 @@ void  ps3audio_dev_ring_end(int frames);                              /* commit 
 int   ps3audio_dev_ring_available(void);                              /* frames ready to play */
 int   ps3audio_dev_ring_read(short *dst, int frames);                 /* consume (feeder / test tap) */
 void  ps3audio_dev_stats(unsigned *silent, unsigned *partial);        /* starvation counters */
+void  ps3audio_dev_ring_layout(short **ring16, float **ringf, volatile unsigned **write, int *frames); /* R78: for the SPU mixer */
 
 /* ---- mixer / AL front end (ps3audio.c) ---- */
 
 int   ps3audio_render(int frames);  /* mix frames into the ring; returns frames written */
 void  ps3audio_pump(void);          /* render up to PS3AUDIO_MIXAHEAD_FRAMES */
 void  ps3audio_shutdown(void);      /* free all AL objects and reset the mixer */
+
+/* R78: how ps3audio_pump() mixes.  0 = the PPU mixer (mixSource, as before R78);
+   1 = SPU jobs (console only; falls back to 0 on any failure);
+   2 = the same jobs rendered on the PPU by the SPU's kernel (host tests, diagnostics). */
+void  ps3audio_set_mixmode(int mode);
+int   ps3audio_get_mixmode(void);
+void  ps3audio_mixstats(unsigned *jobs, unsigned *segs, unsigned *segovf, unsigned *invalid, unsigned *ppuPumps); /* R78: since start (tests) */
 
 #if defined(__cplusplus)
 }
