@@ -7,7 +7,9 @@
 #ifdef PS3
 /* R79: music events in the boot log (main thread only).  r78 crashed ~28 s after the
    last-minute music started and the log had nothing about music at all. */
+#ifndef ACPS3_RELEASE
 extern "C" void acps3_bootlogf(const char *fmt, ...);
+#endif
 #define MUSICLOG(...) acps3_bootlogf(__VA_ARGS__)
 #else
 #define MUSICLOG(...) ((void)0)

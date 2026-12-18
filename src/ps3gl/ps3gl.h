@@ -533,7 +533,9 @@ int ps3gl_fxaa_grab(GLuint tex);  /* r104: GPU copy of the current colour buffer
 /* Module init / frame                                              */
 /* ---------------------------------------------------------------- */
 gcmContextData *ps3gl_get_ctx(void);
+#ifndef ACPS3_RELEASE
 void ps3gl_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#endif
 
 int  ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h);
 void ps3gl_shutdown(void);

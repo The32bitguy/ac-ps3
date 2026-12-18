@@ -680,7 +680,9 @@ static void renderJobPPU(const spumix_job *j, const spumix_seg *segs, unsigned f
 }
 
 #if !defined(PS3AUDIO_HOST_NULL)
+#ifndef ACPS3_RELEASE
 extern void acps3_bootlogf(const char *fmt, ...);
+#endif
 extern unsigned long long acps3_microseconds(void);
 extern int acps3_dbg_spumix;
 

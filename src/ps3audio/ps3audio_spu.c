@@ -23,7 +23,9 @@
 #include <sys/systime.h>
 #include <sys/thread.h>
 
+#ifndef ACPS3_RELEASE
 extern void acps3_bootlogf(const char *fmt, ...);
+#endif
 extern unsigned long long acps3_microseconds(void);
 extern int acps3_dbg_spumix;
 

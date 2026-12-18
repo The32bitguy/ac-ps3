@@ -13,7 +13,16 @@ REPO_DIR  := $(BUILD_DIR)/..
 # server build (build/Makefile.ps3), and its "clean" target empties it.  The
 # client keeps its own tree so the two builds cannot delete each other's
 # artefacts.
+# RELEASE=1: the player build.  ACPS3_RELEASE compiles out the debug code
+# (boot log and all diagnostic log lines, the acps3-dbg.cfg switches, the
+# watchdog thread, the frame-dump hook and the self-checks), forced in through
+# src/acps3_release.h.  It has its own object tree so the two never mix.
+RELEASE   ?= 0
+ifeq ($(RELEASE),1)
+OUT_DIR   := $(BUILD_DIR)/out/ps3client-release
+else
 OUT_DIR   := $(BUILD_DIR)/out/ps3client
+endif
 OBJ_DIR   := $(OUT_DIR)/obj
 SRC_DIR   := $(REPO_DIR)/src
 ENET_DIR  := $(REPO_DIR)/vendor/AC/source/enet
@@ -170,6 +179,9 @@ INCLUDES := \
 # HAS_SOCKLEN_T      PSL1GHT already defines socklen_t (ENet, docs/build-ps3.md)
 # SOMAXCONN          not in PSL1GHT's <net/socket.h>
 DEFINES := -DPS3 -DACPS3_PATH_WRAP -DACPS3_POSIX_SHIMS -DHAS_SOCKLEN_T -DSOMAXCONN=128
+ifeq ($(RELEASE),1)
+DEFINES += -DACPS3_RELEASE -include $(SRC_DIR)/acps3_release.h
+endif
 
 # Bring-up diagnostics for the *client* guest (the server's equivalent is
 # PS3_BRINGUP_DEBUG in build/Makefile.ps3).  With this on, src/tools.cpp prints

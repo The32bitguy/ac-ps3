@@ -149,12 +149,16 @@ extern bool acps3_platform_ready(void);
    + netSocket(SOCK_DGRAM) + a non-blocking/broadcast-enabled socket with
    sin_len set.  Any failure permanently disables just the UDP half.  No-op
    off-console. */
+#ifndef ACPS3_RELEASE
 extern void acps3_bootlog(const char *msg);
+#endif
 
 /* printf-style acps3_bootlog(): one formatted line to the same two files and
    the UDP sink.  Truncates at 255 bytes (a boot milestone is not an essay).
    No-op off-console. */
+#ifndef ACPS3_RELEASE
 extern void acps3_bootlogf(const char *fmt, ...);
+#endif
 
 #ifdef PS3
 /* W8-R21: the "ACPS3-TR …" per-pass traces are compiled in but off unless this

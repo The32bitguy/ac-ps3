@@ -154,7 +154,9 @@ struct modelcache
              * alignment, and refuse anything outside the buffer instead of
              * handing it to the caller. */
             {
+#ifndef ACPS3_RELEASE
                 extern void acps3_bootlogf(const char *, ...);
+#endif
                 static int logged = 0;
                 int cur_ok = curalloc && (uchar *)curalloc >= buf && (uchar *)curalloc < &buf[size];
                 if(!logged && (((size_t)nextfree & 3) || nextfree < buf || nextfree + reqsize > &buf[size]))

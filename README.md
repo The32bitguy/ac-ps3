@@ -22,7 +22,9 @@ Large sightlines/maps get CPU bottlenecked, but this port mostly runs a locked 6
    <https://github.com/assaultcube/AC> (Code, then Download ZIP) and unpack it
    anywhere outside this repo. Use the same version the port is built from
    (1.3.0.2 / the commit in `vendor/AC`).
-2. **Build the client ELF** (see the table below).
+2. **Build the client ELF** (see the table below). For a package to hand to
+   players, build the release ELF: `make -f build/Makefile.ps3client RELEASE=1 elf`
+   (output `build/out/ps3client-release/ac_client.elf`).
 3. **Make the package**, inside the PSL1GHT environment:
 
    ```sh
@@ -32,6 +34,13 @@ Large sightlines/maps get CPU bottlenecked, but this port mostly runs a locked 6
    If you leave out `--ac-data`, the script uses `AC_DATA_DIR` from
    `local.env`, or asks for the folder. A Windows path works too. The output
    is `build/out/ACPS30001.pkg`.
+4. **XMB graphics (optional)**: `--xmb-art <folder>` (or `XMB_ART_DIR` in
+   `local.env`) takes a folder with `background.*`, `icon.*` and `title.*`
+   images, and `scripts/make-xmb-art.py` turns them into `PIC1.PNG`
+   (1920x1080), `ICON0.PNG` (320x176) and `PIC0.PNG` (1000x560). A plain
+   white background around the icon is made transparent, and the title gets a
+   light outline. Without it, a plain text icon is drawn. The art is not in
+   this repository.
 
 The all-in-one package (about 86 MB) contains `EBOOT.BIN`, `PARAM.SFO`, an
 icon, and in `USRDIR/` an unmodified copy of the AssaultCube folder with
@@ -46,7 +55,9 @@ with a larger limit (set `PSL1GHT_SRC` if the source is elsewhere).
 Copy the `.pkg` to `/dev_hdd0/packages/` (USB stick or FTP), then on the XMB
 open Game, Package Manager, Install Package Files, Standard. Start
 AssaultCube from the game column. Settings live in `USRDIR/profile/` and
-survive reinstalling. Signing for CFW and HEN, and PARAM.SFO notes:
+survive reinstalling. On the very first start (no saved settings) the game
+uses 720p, 4x anisotropic filtering, and the signed-in PS3 user's name as the
+nickname; all of them can be changed in the menus. Signing for CFW and HEN, and PARAM.SFO notes:
 [docs/packaging.md](docs/packaging.md).
 
 ## Build
@@ -56,7 +67,8 @@ The toolchain is the PSL1GHT SDK inside a WSL2 (or Linux) environment;
 
 | what | command |
 |---|---|
-| PS3 client | `bash scripts/wsl.sh -c 'make -f build/Makefile.ps3client all'` |
+| PS3 client (debug: boot log, test switches, profilers) | `bash scripts/wsl.sh -c 'make -f build/Makefile.ps3client all'` |
+| PS3 client, release (no debug code) | `bash scripts/wsl.sh -c 'make -f build/Makefile.ps3client RELEASE=1 all'` |
 | PS3 dedicated server | `bash scripts/wsl.sh -c 'make -f build/Makefile.ps3 self'` |
 | installable package | `scripts/make-pkg.sh` (above) |
 | SPU mixer and ray table | `scripts/spu/build-spu-mixer.sh`, `scripts/spu/build-spu-raytable.sh` |

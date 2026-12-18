@@ -149,6 +149,9 @@ extern "C" float ps3video_aspect(void);   /* r94 */
 #endif
 static void acst_mark(const char *s)
 {
+#ifdef ACPS3_RELEASE
+    (void)s; return;   /* release: no pass timers */
+#endif
     unsigned long long now = acps3_microseconds();
     int idx = acst_index(s);
 #ifdef PS3
@@ -389,6 +392,9 @@ static void acst_report(void)
     char line[512];
     int n;
 
+#ifdef ACPS3_RELEASE
+    return;
+#endif
     if(++acst_frames < ACST_PASS_EVERY) return;
     {
         uint32_t total = 0;

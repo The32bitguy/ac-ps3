@@ -1350,6 +1350,18 @@ static void acps3_dbg_kv(char *key, int value)
 
 void acps3_dbg_load(void)
 {
+#ifdef ACPS3_RELEASE
+    /* Release: no acps3-dbg.cfg; the shipped defaults, minus the debug-only
+       watchdog thread and self-checks. */
+    acps3_dbg_wdt = 0;
+    acps3_dbg_wcheck = 0;
+    acps3_dbg_gputs = 0;
+    acps3_dbg_rdiag = 0;
+    acps3_dbg_zstats = 0;
+    acps3_dbg_trace = 0;
+    acps3_dbg_inlog = 0;
+    return;
+#endif
     char path[ACPS3_MAXPATH + 32];
     char line[192];
     int which;
@@ -1391,9 +1403,21 @@ void acps3_dbg_load(void)
                    acps3_dbg_reflmin, acps3_dbg_flipwait, acps3_dbg_smerge, acps3_dbg_oneupd, acps3_dbg_widx, acps3_dbg_wcheck, acps3_dbg_spumix, acps3_dbg_mdlmerge, acps3_dbg_spuray, acps3_dbg_gputs, acps3_dbg_vmode, acps3_dbg_spuwalk, acps3_dbg_immmerge, acps3_dbg_clrskip, acps3_dbg_rdiag, acps3_dbg_zstats, acps3_dbg_stripsend, acps3_dbg_skysel);
 }
 
+#ifdef ACPS3_RELEASE
+/* Release: the log calls are compiled out (src/acps3_release.h); these stay as
+   symbols, write nothing and start no writer thread. */
+#undef acps3_bootlog
+#undef acps3_bootlogf
+extern "C" void acps3_bootlog(const char *msg);
+extern "C" void acps3_bootlogf(const char *fmt, ...);
+#endif
 void acps3_bootlog(const char *msg)
 {
     size_t len;
+#ifdef ACPS3_RELEASE
+    (void)msg; (void)len;
+    return;
+#endif
 
     if(!msg || !*msg) return;
     /* W8-R21 (exit path): once teardown started, the boot-log files and the UDP
@@ -1438,6 +1462,10 @@ void acps3_bootlogf(const char *fmt, ...)
 {
     char line[512];   /* W8-R24: was 256; ACPS3-PASS and ACPS3-HITP do not fit */
     va_list ap;
+#ifdef ACPS3_RELEASE
+    (void)fmt; (void)line; (void)ap;
+    return;
+#endif
 
     va_start(ap, fmt);
     vsnprintf(line, sizeof(line), fmt, ap);
@@ -1472,6 +1500,10 @@ void acps3_bootlog_flush(void)
 
     if(!acps3_bootlog_deferred) return;   /* already flushed, or a build without it */
     acps3_bootlog_deferred = 0;
+#ifdef ACPS3_RELEASE
+    acps3_dbg_load();   /* release: no log files, no writer thread */
+    return;
+#endif
 
     /* Bring the UDP channel up first, so the very first line already reports on
        it truthfully (and so the network init is ordered here in main rather

@@ -2,7 +2,7 @@
 # make-pkg.sh: build an installable ACPS30001 package for the PS3.
 #
 #   scripts/make-pkg.sh --elf <ac_client.elf> [--ac-data <folder>] [--out <file.pkg>]
-#                       [--title "<XMB title>"] [--engine-only]
+#                       [--title "<XMB title>"] [--xmb-art <folder>] [--engine-only]
 #
 # By default this makes an all-in-one package: EBOOT.BIN plus a copy of the
 # AssaultCube game data, so the game works straight after install.  The game
@@ -11,6 +11,11 @@
 # unpacked https://github.com/assaultcube/AC archive.  It must contain config/
 # and packages/.  The folder is copied unmodified, then data-ps3/ (the PS3 menu
 # changes) is laid over it.
+#
+# --xmb-art <folder> (or XMB_ART_DIR in local.env) holds background.*, icon.*
+# and title.* images; scripts/make-xmb-art.py turns them into PIC1.PNG, ICON0.PNG
+# and PIC0.PNG.  Without it a plain text icon is drawn.  The art is not in this
+# repository either.
 #
 # --engine-only leaves the data out (EBOOT.BIN only), for updating a console
 # that already has the data installed.
@@ -22,6 +27,7 @@ R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 ELF="" OUT="" TITLE="AssaultCube" ENGINE_ONLY=0
 AC_DATA="${AC_DATA_DIR:-}"
+XMB_ART="${XMB_ART_DIR:-}"
 TITLE_ID=ACPS30001
 CID=UP0001-ACPS30001_00-0000000000000000
 
@@ -32,8 +38,9 @@ while [ $# -gt 0 ]; do
     --ac-data) AC_DATA=$2; shift 2;;
     --out) OUT=$2; shift 2;;
     --title) TITLE=$2; shift 2;;
+    --xmb-art) XMB_ART=$2; shift 2;;
     --engine-only) ENGINE_ONLY=1; shift;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0;;
     *) die "unknown argument: $1 (see --help)";;
   esac
 done
@@ -76,8 +83,14 @@ make_self_npdrm "$W/app.elf" "$S/USRDIR/EBOOT.BIN" "$CID" >/dev/null
 python3 "$R/scripts/make-sfo.py" --title-id "$TITLE_ID" --title "$TITLE" --parental-level 0 \
   --no-content-id --out "$S/PARAM.SFO" >/dev/null
 
-# ICON0.PNG: 320x176, drawn here so no game artwork is altered
-python3 - "$S/ICON0.PNG" <<'EOF'
+if [ -n "$XMB_ART" ]; then
+  XMB_ART=$(topath "$XMB_ART")
+  [ -d "$XMB_ART" ] || die "XMB art folder not found: $XMB_ART"
+  python3 "$R/scripts/make-xmb-art.py" "$XMB_ART" "$S"
+fi
+
+# ICON0.PNG: 320x176; without --xmb-art icon, a plain text one is drawn
+[ -f "$S/ICON0.PNG" ] || python3 - "$S/ICON0.PNG" <<'EOF'
 import sys
 from PIL import Image, ImageDraw, ImageFont
 im = Image.new("RGB", (320, 176), (24, 28, 24))

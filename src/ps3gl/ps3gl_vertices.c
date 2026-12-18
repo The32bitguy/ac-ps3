@@ -13,7 +13,9 @@
  * including ps3platform.h: tools/tests/glshim_test compiles this file for the
  * host with only ps3gl/ on the include path, and the host build provides the
  * same symbol (no-op there), so a forward declaration keeps both builds happy. */
+#ifndef ACPS3_RELEASE
 extern void acps3_bootlogf(const char *fmt, ...);
+#endif
 
 /* ---------------------------------------------------------------- */
 /* Ring buffer                                                      */

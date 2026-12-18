@@ -676,12 +676,14 @@ void updateworld(int curtime, int lastmillis)        // main game update loop
     // first 600 frames, then silence - no per-frame noise on a console.
     static int acps3_frames = 0, acps3_lastprint = 0;
     acps3_frames++;
+#ifndef ACPS3_RELEASE
     if(acps3_frames <= 8 || (acps3_frames < 600 && lastmillis - acps3_lastprint >= 2000))
     {
         acps3_lastprint = lastmillis;
         printf("ACPS3-LOOP: frame %d curtime %d lastmillis %d totalmillis %d sleeps %d\n",
                acps3_frames, curtime, lastmillis, totalmillis, sleeps.length());
     }
+#endif
 #endif
 
     // process command sleeps

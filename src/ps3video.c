@@ -1302,6 +1302,38 @@ int ps3video_frame_begin(void)
      * simulation and input now advance at their own rate, and the visible
      * frame deltas are even because a frame that could not be shown was
      * never simulated against the display's clock. */
+    /* r120: lost flip events.  In a 54-minute session (9 map changes) the
+     * flip handler stopped firing with two flips outstanding and the RSX idle
+     * (put == get): every later frame was dropped here and the picture froze
+     * while the loop, sound and network kept running.  When no flip has
+     * completed for 250 ms, ask GCM directly: flip status 0 means the last
+     * queued flip is on screen, so every flip is done.  After 1 s, carry on
+     * regardless (one buffer stays reserved).  A stray late handler call can
+     * then push completed past queued, so clamp it. */
+    if ((int)(s_flip_queued - s_flip_completed) < 0)
+        s_flip_completed = s_flip_queued;
+    if ((int)(s_flip_queued - s_flip_completed) > (PS3VIDEO_FB_COUNT - 2)) {
+        static u32 seen_c = 0, recovers = 0;
+        static unsigned long long quiet_since = 0;
+        unsigned long long now = acps3_microseconds();
+        if (quiet_since == 0 || seen_c != s_flip_completed) {
+            seen_c = s_flip_completed;
+            quiet_since = now;
+        } else if (now - quiet_since > 250000ull) {
+            u32 st = gcmGetFlipStatus();
+            if (st == 0 || now - quiet_since > 1000000ull) {
+                u32 q = s_flip_queued, c = s_flip_completed;
+                unsigned quiet_ms = (unsigned)((now - quiet_since) / 1000ull);
+                s_flip_completed = (st == 0) ? q : q - 1;
+                seen_c = s_flip_completed;
+                quiet_since = 0;
+                if (++recovers <= 50)
+                    acps3_bootlogf("ACPS3-FLIPLOST #%u q=%u c=%u status=%u quiet=%ums -> c=%u\n",
+                                   (unsigned)recovers, (unsigned)q, (unsigned)c, (unsigned)st,
+                                   quiet_ms, (unsigned)s_flip_completed);
+            }
+        }
+    }
     if ((int)(s_flip_queued - s_flip_completed) > (PS3VIDEO_FB_COUNT - 2)) {
         s_frames_skipped++;
         s_in_frame = 0;
@@ -1340,6 +1372,7 @@ void ps3video_present(void)
      * for it.  A frame that finds no free colour buffer is dropped in
      * ps3video_frame_begin(). */
     ps3video_gpu_frame_submitted(s_frame_cpu_start);   /* R68: label after the last draw, before the flip */
+    gcmResetFlipStatus();   /* r120: so gcmGetFlipStatus() answers for this flip */
     gcmSetFlip(s_ctx, s_cur_fb);
     rsxFlushBuffer(s_ctx);
     if (s_flip_count < 1000000)   /* W8-R20 */

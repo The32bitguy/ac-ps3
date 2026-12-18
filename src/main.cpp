@@ -26,6 +26,10 @@ static void ps3_pump_net(void) { gets2c(); }   /* R67: network receive while the
 // and writes <AC root>/screenshots/ps3shot_<n>.png out of the RSX colour
 // buffer.  src/ps3shot.c is C, so the header carries its own extern "C".
 #include "ps3shot.h"
+#ifdef PS3
+extern "C" int sysUtilGetSystemParamString(int id, char *buf, unsigned bufsize);   // first-run nickname
+extern void newname(const char *name);   // clientgame.cpp
+#endif
 // Declared by src/console.cpp / src/menus.cpp; the PS3 input policy (below) needs
 // to know whether text entry or a menu currently owns the keyboard and the right
 // stick.  protos.h has no declarations for these two globals.
@@ -1807,6 +1811,19 @@ int main(int argc, char **argv)
     {
         exec("config/defaults.cfg");
         bootstrapentropy += 5 + rnd(7);
+#ifdef PS3
+        // First start ever (no saved.cfg yet): PS3 defaults on top of AC's own.
+        // 720p is ps3res's default already.  4x anisotropic filtering, and the
+        // signed-in PS3 user's name as the nickname.  Both are saved on exit
+        // like any other setting, so this runs only once.
+        execute("aniso 4");
+        {
+            char user[64 + 1];   // SYSUTIL_SYSTEMPARAM_CURRENT_USERNAME_SIZE
+            memset(user, 0, sizeof(user));
+            if(sysUtilGetSystemParamString(0x0131 /* SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME */, user, 64) == 0 && user[0])
+                newname(user);   // filtered to a valid AC name; "unarmed" if nothing is left
+        }
+#endif
     }
     autostartscripts("_aftersaved_");
     exechook(HOOK_SP_MP, "afterinit", "");
@@ -2062,7 +2079,9 @@ int main(int argc, char **argv)
                 // nothing per frame until a map has loaded and it has written
                 // what it was asked for (docs/renderer-integration.md, frame
                 // dump section).
+#ifndef ACPS3_RELEASE
                 ps3shot_tick(getclientmap()[0] != 0);
+#endif
                 acps3_pass_mark("shot");
             }
             else if(acps3_dbg_flipwait)

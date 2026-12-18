@@ -17,7 +17,7 @@ enum
     PF_COUNT
 };
 
-#ifdef PS3
+#if defined(PS3) && !defined(ACPS3_RELEASE)   /* release: no per-scope timers */
 #include "ps3platform.h"
 extern void acps3_prof_add(int id, unsigned us);
 extern void acps3_prof_count(int id, unsigned n);

@@ -110,8 +110,16 @@ gcmContextData *ps3gl_get_ctx(void)
  * never sees it.  So every ps3gl_log() line (WARNING, TEX, ...) is also written
  * to the boot log.  Earlier rounds read "no WARNING lines" as "no failures"; those
  * lines never reached the file at all. */
+#ifdef ACPS3_RELEASE
+#undef ps3gl_log
+void ps3gl_log(const char *fmt, ...);
+#endif
 void ps3gl_log(const char *fmt, ...)
 {
+#ifdef ACPS3_RELEASE
+    (void)fmt;
+    return;
+#endif
     char line[512];
     va_list args;
     va_start(args, fmt);

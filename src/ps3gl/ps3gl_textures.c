@@ -693,7 +693,9 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
          * the cheap half of the D1-D5 procedure in
          * build-ps3-logs/w8s9/ANALYSIS.md for the ac_arctic black surfaces. */
         {
+#ifndef ACPS3_RELEASE
             extern void acps3_bootlogf(const char *fmt, ...);
+#endif
             acps3_bootlogf("[ps3gl] tex %d %dx%d lv=%d chain=%u bpp=%d\n",
                            t->glname, (int)width, (int)height, (int)levels,
                            (unsigned)chain, (int)t->bpp);

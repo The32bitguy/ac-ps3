@@ -1,5 +1,7 @@
 #ifdef PS3
-extern void acps3_bootlogf(const char *fmt, ...);   /* W8-R20g: vertmodel traces */
+#ifndef ACPS3_RELEASE
+extern void acps3_bootlogf(const char *fmt, ...);
+#endif   /* W8-R20g: vertmodel traces */
 #include "stripmerge.h"
 static long acps3_mdlmerge_before = 0, acps3_mdlmerge_after = 0, acps3_mdlmerge_idx0 = 0, acps3_mdlmerge_idx1 = 0;
 #endif
