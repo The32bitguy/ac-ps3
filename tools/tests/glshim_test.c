@@ -763,6 +763,65 @@ int main(void)
     }
 
     /* ------------------------------------------------------------ */
+    /* 12b. R70: indexed world draws from one converted vertex set    */
+    /* ------------------------------------------------------------ */
+    {
+        enum { NV = 500, NI = 1800 };
+        static struct { float x, y, z, u, v; unsigned char c[4]; } va[NV + 16];   /* 16 spare so the old path can read the 'outside the set' index */
+        static unsigned short i16[NI];
+        static unsigned int i32[NI], bad32[12];
+        unsigned int seed = 777u, d0, c0, b0, f0, d1, c1, b1, f1, arr0;
+        int k, set, saved_w = ps3gl_widx, saved_c = ps3gl_wcheck;
+
+#define RND2() (seed = seed * 1664525u + 1013904223u)
+        for (k = 0; k < NV + 16; k++) {
+            va[k].x = (float)(RND2() % 4096) / 8.0f; va[k].y = (float)(RND2() % 4096) / 8.0f; va[k].z = (float)(RND2() % 256) / 4.0f;
+            va[k].u = (float)(RND2() % 64) / 64.0f; va[k].v = (float)(RND2() % 64) / 64.0f;
+            va[k].c[0] = (unsigned char)(RND2() >> 24); va[k].c[1] = (unsigned char)(RND2() >> 24);
+            va[k].c[2] = (unsigned char)(RND2() >> 24); va[k].c[3] = (unsigned char)(RND2() >> 24);
+        }
+        for (k = 0; k < NI; k++) { i32[k] = RND2() % NV; i16[k] = (unsigned short)i32[k]; }
+        for (k = 0; k < 12; k++) bad32[k] = (unsigned int)(k < 11 ? k : NV + 5);   /* last index outside the set */
+        glClientActiveTexture(GL_TEXTURE1_ARB);        /* earlier sections left unit 1 enabled: the world path uses unit 0 only */
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glClientActiveTexture(GL_TEXTURE0_ARB);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(va[0]), &va[0].x);
+        glTexCoordPointer(2, GL_FLOAT, (GLsizei)sizeof(va[0]), &va[0].u);
+        glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)sizeof(va[0]), va[0].c);
+        glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE_ARB, 2);
+
+        ps3gl_widx = 1; ps3gl_wcheck = 1000;
+        ps3gl_idxset_stats(&d0, &c0, &b0, &f0);
+        arr0 = ps3gl_stats()->array_draws;
+        set = ps3gl_idxset_begin(NV);
+        check(set == 1, "idxset begin accepts the world layout");
+        glDrawElements(GL_TRIANGLES, NI, GL_UNSIGNED_INT, i32);
+        glDrawElements(GL_TRIANGLES, NI, GL_UNSIGNED_SHORT, i16);
+        glDrawElements(GL_QUADS, 1800, GL_UNSIGNED_INT, i32);
+        glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_INT, bad32);     /* out of range: must fall back (and be refused) */
+        ps3gl_idxset_end();
+        ps3gl_idxset_stats(&d1, &c1, &b1, &f1);
+        check(d1 - d0 == 3, "three in-range draws went through the set; the out-of-range one did not");
+        check(c1 - c0 == 3 && b1 == b0, "set draws compared against the reference expansion with no mismatch");
+        check(ps3gl_stats()->array_draws - arr0 == 4, "3 set draws + the 1 fallback draw counted as array draws");
+        /* a draw after the set ended takes the old path */
+        glDrawElements(GL_TRIANGLES, 30, GL_UNSIGNED_INT, i32);
+        ps3gl_idxset_stats(&d1, &c1, &b1, &f1);
+        check(d1 - d0 == 3, "draws after idxset_end use the ordinary expansion");
+        /* widx=0 refuses the set */
+        ps3gl_widx = 0;
+        check(ps3gl_idxset_begin(NV) == 0, "widx=0: no set");
+        ps3gl_widx = saved_w; ps3gl_wcheck = saved_c;
+        glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE_ARB, 1);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+    }
+
+    /* ------------------------------------------------------------ */
     /* 13. glReadPixels (screenshot path)                            */
     /* ------------------------------------------------------------ */
     glPixelStorei(GL_PACK_ALIGNMENT, 1);

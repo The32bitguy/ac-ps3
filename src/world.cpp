@@ -16,9 +16,17 @@ _mapconfigdata mapconfigdata;
 // mip level indistinguishable from its constituent cubes (saves considerable
 // rendering time if this is possible).
 
+#ifdef PS3
+extern void ps3ray_world_block(int x, int y, int xs, int ys);   /* R86: keep the SPU's solid map current */
+extern void ps3ray_defer_block(int level, int x, int y, int xs, int ys);   /* r95: and the walk's defer flags */
+#endif
 void remip(const block &b, int level)
 {
     if(level>=SMALLEST_FACTOR) return;
+#ifdef PS3
+    if(level == 0) ps3ray_world_block(b.x, b.y, b.xs, b.ys);
+    else ps3ray_defer_block(level, b.x, b.y, b.xs, b.ys);   /* this level's defer was set by the call below */
+#endif
     int lighterr = lighterror*3;
     sqr *w = wmip[level];
     sqr *v = wmip[level+1];

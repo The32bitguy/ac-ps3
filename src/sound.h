@@ -226,6 +226,7 @@ public:
     double totalseconds;
     static const int BUFSIZE = 1024 * 512; // 512kb buffer, heap (see chunk below): it does not fit a PPU thread stack
     char *chunk; // the BUFSIZE decode buffer, allocated on first use and freed with the stream
+    struct oggdecoder *dec; // decode thread (oggstream.cpp): decodes ahead, NULL = decode on the caller
 
     // OpenAL resources
     ALuint bufferids[2];

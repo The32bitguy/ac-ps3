@@ -57,6 +57,9 @@
 #define PS3GL_PROG_INTERP_CONST_T0 10 /* water refract, TMU0 only */
 #define PS3GL_PROG_INTERP_REFL    11  /* water reflect, 2 TMUs */
 #define PS3GL_PROG_INTERP_REFL_T0 12  /* water reflect, TMU0 only */
+#define PS3GL_PROG_LEAN2X         13  /* r101 diag: overbright2x without the fog probes */
+#define PS3GL_PROG_LEAN2X_H       14  /* r101 diag: the same in half precision */
+#define PS3GL_PROG_FXAA           15  /* r104: FXAA post pass */
 #define PS3GL_PROG_COUNT          PS3GL_PROGRAM_COUNT
 
 /* ---------------------------------------------------------------- */
@@ -288,7 +291,7 @@ static const int s_registry_count = (int)(sizeof(s_registry) / sizeof(s_registry
 static const char *s_program_names[PS3GL_PROG_COUNT] = {
     "coloronly", "modulate", "overbright2x", "replace", "decal", "add", "blend",
     "dual_modulate", "interp_const", "mod_alpha", "interp_const_t0",
-    "interp_refl", "interp_refl_t0"
+    "interp_refl", "interp_refl_t0", "lean2x", "lean2x_h", "fxaa"
 };
 
 /* Fragment programs available per key. NULL = to be authored for Wave 2; the
@@ -319,6 +322,9 @@ static const ps3gl_fp_source_t s_fp_source[PS3GL_PROG_COUNT] = {
     { shader_fp_interp_const_t0_data, &shader_fp_interp_const_t0_data_size, "ac_fp_interp_const_t0.fcg" },
     { shader_fp_interp_refl_data,     &shader_fp_interp_refl_data_size,     "ac_fp_interp_refl.fcg" },
     { shader_fp_interp_refl_t0_data,  &shader_fp_interp_refl_t0_data_size,  "ac_fp_interp_refl_t0.fcg" },
+    { shader_fp_lean2x_data,          &shader_fp_lean2x_data_size,          "ac_fp_lean2x.fcg" },
+    { shader_fp_lean2x_h_data,        &shader_fp_lean2x_h_data_size,        "ac_fp_lean2x_h.fcg" },
+    { shader_fp_fxaa_data,            &shader_fp_fxaa_data_size,            "ac_fp_fxaa.fcg" },
 };
 
 /* ---------------------------------------------------------------- */
@@ -643,9 +649,16 @@ void ps3gl_shader_select(int prog)
     ps3gl.stats.texenv_keys[prog]++;
 }
 
+/* r101 diagnostic: while >= 0, draws keyed overbright2x run this slot instead (only
+   the world strips set it, see rendercubes.cpp) */
+int ps3gl_prog_override = -1;
+int ps3gl_prog_force = -1;
+
 void ps3gl_apply_shader(void)
 {
     int prog = ps3gl_shader_key();
+    if (ps3gl_prog_override >= 0 && prog == PS3GL_PROG_MODULATE2X) prog = ps3gl_prog_override;
+    if (ps3gl_prog_force >= 0) prog = ps3gl_prog_force;
     int bound = ps3gl.programs[prog].fp ? prog : PS3GL_PROG_MODULATE;
 
     /* Fallback path only (W8-O): if ac_fp_overbright2x's blob is ever absent,

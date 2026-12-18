@@ -275,7 +275,7 @@ void rendereditentities()
                         case 1: skin = "packages/models/playermodels/RVSF/blue.jpg"; break;
                         case 100: skin = "packages/models/playermodels/ffaspawn.jpg"; break;
                     }
-                    rendermodel("playermodels", ANIM_IDLE, -(int)textureload(skin)->id, 1.5f, o, 0, e.attr1 / ENTSCALE10 + 90, 0);
+                    rendermodel("playermodels", ANIM_IDLE, -(int)ps3_texid(textureload(skin)), 1.5f, o, 0, e.attr1 / ENTSCALE10 + 90, 0);
                 }
                 if(i == closest)
                 {

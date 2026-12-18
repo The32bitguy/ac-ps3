@@ -1498,7 +1498,7 @@ void sniperrifle::attackfx(const vec &from, const vec &to, int millis)
 bool sniperrifle::reload(bool autoreloaded)
 {
     bool r = weapon::reload(autoreloaded);
-    if(owner==player1 && r) { scoped = false; player1->scoping = false; }
+    if(r) { scoped = false; owner->scoping = false; }  /* any owner: a bot reloading stayed scoped */
     return r;
 }
 
@@ -1517,7 +1517,7 @@ int sniperrifle::dynspread()
 }
 float sniperrifle::dynrecoil() { return scoped && lastmillis - scoped_since > SCOPESETTLETIME ? info.recoil / 3 : info.recoil; }
 bool sniperrifle::selectable() { return weapon::selectable() && !m_noprimary && this == owner->primweap; }
-void sniperrifle::onselecting(bool sound) { weapon::onselecting(sound); scoped = false; player1->scoping = false; }
+void sniperrifle::onselecting(bool sound) { weapon::onselecting(sound); scoped = false; owner->scoping = false; }  /* was player1: a bot selecting a sniper cleared the local player's flag */
 void sniperrifle::ondeselecting() { scoped = false; owner->scoping = false; }
 void sniperrifle::onownerdies() { shots = 0; scoped = false; owner->scoping = false; }
 void sniperrifle::renderhudmodel() { if(!scoped) weapon::renderhudmodel(); }

@@ -1,6 +1,7 @@
 #include "cube.h"
 
-int wx1, wy1, wx2, wy2;
+int wx1 = -1, wy1 = 0, wx2 = 0, wy2 = 0;   /* W10-R53b: wx1 = -1 until a water quad is seen (was 0, which read as water at the origin on the first frame) */
+int wsvisible = 0;   /* W10-R53b: 1 when calcwaterscissor() found a corner in front of the camera */
 float wsx1, wsy1, wsx2, wsy2;
 
 VARP(watersubdiv, 1, 4, 64);
@@ -305,6 +306,7 @@ void calcwaterscissor()
 {
     vec4 v[4];
     float sx1 = 1, sy1 = 1, sx2 = -1, sy2 = -1;
+    wsvisible = 1;
     loopi(4)
     {
         vec4 &p = v[i];
@@ -320,6 +322,10 @@ void calcwaterscissor()
     }
     if(sx1 >= sx2 || sy1 >= sy2)
     {
+        /* W10-R53b: no corner in front of the camera -> the rectangle is not on
+         * screen.  The full-screen fallback below is for drawing the reflection
+         * safely, not a sign the water is visible; the gate reads wsvisible. */
+        wsvisible = 0;
         sx1 = sy1 = -1;
         sx2 = sy2 = 1;
     }

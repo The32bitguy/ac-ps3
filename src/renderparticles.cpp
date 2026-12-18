@@ -295,7 +295,7 @@ void render_particles(int time, int typemask)
         parttype &pt = parttypes[i];
         float sz = pt.sz*particlesize/100.0f;
 
-        if(pt.tex>=0) glBindTexture(GL_TEXTURE_2D, parttex[pt.tex]->id);
+        if(pt.tex>=0) glBindTexture(GL_TEXTURE_2D, ps3_texid(parttex[pt.tex]));
         else glDisable(GL_TEXTURE_2D);
         switch(pt.type)
         {

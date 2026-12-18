@@ -1,6 +1,10 @@
 // rendercubes.cpp: sits in between worldrender.cpp and rendergl.cpp and fills the vertex array for different cube surfaces.
 
 #include "cube.h"
+#ifdef PS3
+#include "ps3platform.h"
+#include "ps3gl/ps3gl.h"
+#endif
 
 vector<vertex> verts;
 
@@ -44,8 +48,50 @@ extern int ati_mda_bug;
         strips.count.setsize(0); \
     }
 
+#ifdef PS3
+/* r102 `skysel`: the sky box (draw_envbox, depth test GREATER) can only pass on pixels the sky
+   strips above wrote depth to, so its draw is scissored to the window rectangle those strips cover,
+   and skipped when there are none.  Pixel-identical by construction; it saves the RSX rejecting a
+   whole screen of sky box fragments (r101b: ~0.8 ms for 1-8% of a screen drawn). */
+int ps3_sky_any = 0, ps3_sky_full = 0, ps3_sky_rect[4];
+static void ps3_sky_bbox_runs(const strips &s, const float *m, int vx, int vy, int vw, int vh,
+                              float &x0, float &y0, float &x1, float &y1)
+{
+    loopv(s.first) for(int k = 0; k < s.count[i]; k++)
+    {
+        const vertex &v = verts[s.first[i] + k];
+        float cx = m[0]*v.x + m[4]*v.y + m[8]*v.z + m[12], cy = m[1]*v.x + m[5]*v.y + m[9]*v.z + m[13],
+              cw = m[3]*v.x + m[7]*v.y + m[11]*v.z + m[15];
+        ps3_sky_any = 1;
+        if(cw < 1e-3f) { ps3_sky_full = 1; continue; }   // at or behind the eye: no safe projection
+        float sx = vx + (cx / cw * 0.5f + 0.5f) * vw, sy = vy + (cy / cw * 0.5f + 0.5f) * vh;
+        x0 = min(x0, sx); y0 = min(y0, sy); x1 = max(x1, sx); y1 = max(y1, sy);
+    }
+}
+static void ps3_sky_bbox()
+{
+    float mv[16], pr[16], m[16];
+    glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+    glGetFloatv(GL_PROJECTION_MATRIX, pr);
+    loopi(4) loopj(4) { float s = 0; loopk(4) s += pr[k*4 + j] * mv[i*4 + k]; m[i*4 + j] = s; }
+    int vx = ps3gl.rs.vp_x, vy = ps3gl.rs.vp_y, vw = ps3gl.rs.vp_w, vh = ps3gl.rs.vp_h;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    ps3_sky_any = ps3_sky_full = 0;
+    ps3_sky_bbox_runs(skystrips.tris, m, vx, vy, vw, vh, x0, y0, x1, y1);
+    ps3_sky_bbox_runs(skystrips.tristrips, m, vx, vy, vw, vh, x0, y0, x1, y1);
+    ps3_sky_bbox_runs(skystrips.quads, m, vx, vy, vw, vh, x0, y0, x1, y1);
+    int ix0 = max(vx, (int)floorf(x0) - 2), iy0 = max(vy, (int)floorf(y0) - 2),
+        ix1 = min(vx + vw, (int)ceilf(x1) + 2), iy1 = min(vy + vh, (int)ceilf(y1) + 2);
+    if(ps3_sky_full || ix1 <= ix0 || iy1 <= iy0) { ps3_sky_full = 1; ix0 = vx; iy0 = vy; ix1 = vx + vw; iy1 = vy + vh; }
+    ps3_sky_rect[0] = ix0; ps3_sky_rect[1] = iy0; ps3_sky_rect[2] = ix1 - ix0; ps3_sky_rect[3] = iy1 - iy0;
+}
+#endif
+
 void renderstripssky()
 {
+#ifdef PS3
+    ps3_sky_bbox();
+#endif
     if(skystrips.tris.first.empty() && skystrips.tristrips.first.empty() && skystrips.quads.first.empty()) return;
     glDisable(GL_TEXTURE_2D);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
@@ -56,16 +102,167 @@ void renderstripssky()
     glEnable(GL_TEXTURE_2D);
 }
 
-void renderstrips()
+#ifdef PS3
+// R65: draw submission is the cost, not the vertices.  Each run used to be its own draw (about
+// 2 us each in librsx and the FIFO; 1400-2200 runs a frame).  Here a texture's triangle runs and
+// its triangle strips (unrolled into triangles with the GL winding) go out as ONE indexed
+// GL_TRIANGLES draw, and its quad runs as ONE indexed GL_QUADS draw (quads are not split, so the
+// diagonal and the vertex-colour shading stay exactly as before).  Same order as before: triangles,
+// strips, quads.  The draw is the ordinary glDrawElements(start 0) path, so no new RSX behaviour:
+// the r30 hangs came from offsetting inside a bound array, which this never does.
+// One draw is capped at PS3_SM_MAXIDX indices so the FIFO reserve in ps3gl stays far larger than
+// the command words one draw can need (about 1 word per 256 vertices).
+#define PS3_SM_MAXIDX 6144          // multiple of both 3 and 4
+
+static vector<unsigned int> ps3_sm_tri, ps3_sm_quad;
+static int ps3_sm_calls = 0, ps3_sm_runs = 0, ps3_sm_draws = 0, ps3_sm_idx = 0, ps3_sm_fallback = 0;
+
+static void ps3_sm_flush(vector<unsigned int> &list, GLenum mode)
 {
+    int n = list.length();
+    if(n >= 3)
+    {
+        glDrawElements(mode, n, GL_UNSIGNED_INT, list.getbuf());
+        ps3_sm_draws++;
+        ps3_sm_idx += n;
+    }
+    list.setsize(0);
+}
+
+static inline void ps3_sm_addtri(unsigned int a, unsigned int b, unsigned int c)
+{
+    ps3_sm_tri.add(a); ps3_sm_tri.add(b); ps3_sm_tri.add(c);
+    if(ps3_sm_tri.length() >= PS3_SM_MAXIDX) ps3_sm_flush(ps3_sm_tri, GL_TRIANGLES);
+}
+
+/* r101 diagnostic (cfg rdiag=1 with gputs=1): one experiment per ACPS3-GPUP window, on the
+   world strips only.  0/7 normal, 1 fragment program without the fog probes, 2 the same in half
+   precision, 3 a 1x1 texture, 4 colour writes off, 5 scissor to the middle quarter of the screen,
+   6 = 1+3+4 (about the cheapest a strip fragment can be), 8 (rdiag=2) publish the FIFO after every
+   texture batch, so the RSX draws while the CPU is still building the rest. */
+static GLuint ps3_diag_flat = 0;
+static int ps3_diag_flatmode()
+{
+    int m = acps3_dbg_rdiag == 1 ? acps3_rdiag_mode : 0;
+    return m == 3 || m == 6;
+}
+static GLuint ps3_diag_tex(GLuint id)
+{
+    if(!ps3_diag_flatmode()) return id;
+    if(!ps3_diag_flat)
+    {
+        static const uchar white[4] = { 255, 255, 255, 255 };
+        glGenTextures(1, &ps3_diag_flat);
+        glBindTexture(GL_TEXTURE_2D, ps3_diag_flat);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    return ps3_diag_flat;
+}
+static void ps3_diag_begin()
+{
+    int m = acps3_dbg_rdiag == 1 ? acps3_rdiag_mode : 0;
+    if(m == 1 || m == 6) ps3gl_prog_override = 13;   /* PS3GL_PROG_LEAN2X */
+    if(m == 2) ps3gl_prog_override = 14;             /* PS3GL_PROG_LEAN2X_H */
+    if(m == 4 || m == 6) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    if(m == 5) { glEnable(GL_SCISSOR_TEST); glScissor(screenw / 4, screenh / 4, screenw / 2, screenh / 2); }
+}
+static void ps3_diag_end()
+{
+    int m = acps3_dbg_rdiag == 1 ? acps3_rdiag_mode : 0;
+    ps3gl_prog_override = -1;
+    if(m == 4 || m == 6) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if(m == 5) glDisable(GL_SCISSOR_TEST);
+}
+
+static void ps3_renderstrips_merged()
+{
+    ps3_sm_tri.setsize(0);
+    ps3_sm_quad.setsize(0);
+    // R70: convert this frame's vertices once; the draws below then carry only 16-bit indices (widx=1).
+    int ps3_sm_set = ps3gl_idxset_begin(verts.length());
     loopj(renderedtexs)
     {
         stripbatch &sb = stripbatches[j];
-        glBindTexture(GL_TEXTURE_2D, lookupworldtexture(sb.tex)->id);
+        glBindTexture(GL_TEXTURE_2D, ps3_diag_tex(ps3_texid(lookupworldtexture(sb.tex))));
+        ps3_sm_runs += sb.tris.first.length() + sb.tristrips.first.length() + sb.quads.first.length();
+        loopv(sb.tris.first)
+        {
+            unsigned int f = (unsigned int)sb.tris.first[i];
+            int n = sb.tris.count[i];
+            for(int k = 0; k + 2 < n; k += 3) ps3_sm_addtri(f + k, f + k + 1, f + k + 2);
+        }
+        loopv(sb.tristrips.first)
+        {
+            unsigned int f = (unsigned int)sb.tristrips.first[i];
+            int n = sb.tristrips.count[i];
+            for(int k = 0; k + 2 < n; k++)
+            {
+                if(k & 1) ps3_sm_addtri(f + k + 1, f + k, f + k + 2);
+                else ps3_sm_addtri(f + k, f + k + 1, f + k + 2);
+            }
+        }
+        ps3_sm_flush(ps3_sm_tri, GL_TRIANGLES);
+        loopv(sb.quads.first)
+        {
+            unsigned int f = (unsigned int)sb.quads.first[i];
+            int n = sb.quads.count[i] & ~3;
+            for(int k = 0; k < n; k++)
+            {
+                ps3_sm_quad.add(f + k);
+                if(ps3_sm_quad.length() >= PS3_SM_MAXIDX) ps3_sm_flush(ps3_sm_quad, GL_QUADS);
+            }
+        }
+        ps3_sm_flush(ps3_sm_quad, GL_QUADS);
+        /* r102 `stripsend`: publish each texture batch at once, so the RSX draws while the CPU builds
+           the rest (r101b: strips segment 4.55 -> 4.09 ms) */
+        if(acps3_stripsend_on()) { ps3gl_flush_imm(); ps3gl_fifo_flush("strips-batch"); }
+        sb.tris.first.setsize(0); sb.tris.count.setsize(0);
+        sb.tristrips.first.setsize(0); sb.tristrips.count.setsize(0);
+        sb.quads.first.setsize(0); sb.quads.count.setsize(0);
+    }
+    if(ps3_sm_set) ps3gl_idxset_end();
+    if(++ps3_sm_calls >= 600)
+    {
+        acps3_bootlogf("ACPS3-SMERGE calls=%d runs=%d draws=%d indices=%d fallback=%d\n",
+                       ps3_sm_calls, ps3_sm_runs, ps3_sm_draws, ps3_sm_idx, ps3_sm_fallback);
+        ps3_sm_calls = ps3_sm_runs = ps3_sm_draws = ps3_sm_idx = ps3_sm_fallback = 0;
+    }
+}
+#endif
+
+void renderstrips()
+{
+#ifdef PS3
+    // ps3gl validates an index against 65536 vertices (PS3GL_MAX_ARRAY_VERTS); a bigger frame
+    // takes the per-run path, never a dropped draw.
+    ps3_diag_begin();
+    if(acps3_dbg_smerge && verts.length() <= 65536) ps3_renderstrips_merged();
+    else
+    {
+        if(acps3_dbg_smerge) ps3_sm_fallback++;
+#endif
+    loopj(renderedtexs)
+    {
+        stripbatch &sb = stripbatches[j];
+        glBindTexture(GL_TEXTURE_2D,
+#ifdef PS3
+                      ps3_diag_tex(
+#endif
+                      ps3_texid(lookupworldtexture(sb.tex))
+#ifdef PS3
+                      )
+#endif
+                      );
         RENDERSTRIPS(sb.tris, GL_TRIANGLES);
         RENDERSTRIPS(sb.tristrips, GL_TRIANGLE_STRIP);
         RENDERSTRIPS(sb.quads, GL_QUADS);
     }
+#ifdef PS3
+    }
+    ps3_diag_end();
+#endif
     renderedtexs = 0;
 
     glDisableClientState(GL_VERTEX_ARRAY);
@@ -601,4 +798,3 @@ void rendershadow(int x, int y, int xs, int ys, const vec &texgenS, const vec &t
 
     rendershadowstrips();
 }
-

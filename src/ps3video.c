@@ -38,6 +38,8 @@
 #include <sysutil/video.h>
 #include <rsx/rsx.h>
 #include <rsx/gcm_sys.h>
+#include <pthread.h>   /* W8-R20d: independent watchdog thread */
+#include <unistd.h>
 #pragma GCC diagnostic pop
 
 #define RSX_CB_SIZE     (1 * 1024 * 1024)   /* command buffer, matches T02's sample */
@@ -71,10 +73,25 @@ static int            s_in_frame        = 0;
 static int            s_ready           = 0;
 static volatile u32   s_flip_queued     = 0;
 static volatile u32   s_flip_completed  = 0;
+static volatile u32   s_flip_handler_calls = 0;  /* W8-R26: counted, never logged */
 static u32            s_flip_count      = 0;
 static u32            s_wait_count      = 0;
 static u32            s_wait_us         = 0;
+static u32            s_frames_skipped  = 0;   /* W8-R28: vsync=0, no free buffer */
 static volatile int   s_exit_requested  = 0;
+static volatile int   s_wdt_run         = 1;   /* W8-R21: watchdog thread lifetime */
+static unsigned long long s_frame_cpu_start = 0;   /* W8-R22: hitch accounting */
+/* W8-R25: frame *pacing*, present-to-present.  This is what the player feels as
+ * a hitch in movement: not a long frame, but an uneven one.  A 16.7 ms frame
+ * that becomes 33 ms moves the player 33 ms worth of distance in one step, and
+ * the eye reads that as the world jumping rather than as a low frame rate.
+ * Min/max/count over 17 ms are read and reset by the ACPS3-WD line. */
+static unsigned long long s_pace_last = 0;
+static u32            s_pace_min = 0;
+static u32            s_pace_max = 0;
+static u32            s_pace_over = 0;
+static u32            s_pace_n = 0;
+static u32            s_pace_b[4] = { 0, 0, 0, 0 };   /* W8-R26: <12, <20, <28, >=28 ms */
 static u64            s_tb_frequency    = 0;
 
 /* Readback staging (main memory).  The colour buffers live in RSX local
@@ -110,6 +127,39 @@ static u32            s_region_pitch    = 0;
 /* 0 = not asked yet, 1 = the request was accepted, -1 = this gcm has no
  * settable default FIFO (see ps3video_config_default_fifo). */
 static int s_fifo_request = 0;
+
+/* W8-R19: is the getter pair still allowed to veto the request?
+ *
+ * It is not, on the console.  The hardware boot log of the W8-S client
+ * (build-ps3-logs/w8p/r18/README.md) has
+ *
+ *     ACPS3-BOOT: gcm default FIFO getter: 0 words / 0-word segments
+ *     ACPS3-BOOT: FIFO request SKIPPED (getter zero): keeping the SDK's
+ *                 7168-word ring; expect ~14 wraps/frame, not fatal
+ *
+ * so HEN's cellGcmSys answers the getter pair with zeros exactly like RPCS3's
+ * does, and the canary below could not tell "this gcm has no settable default"
+ * from "getter unimplemented, setter fine".  On the console it guessed wrong:
+ * the ring stayed at the SDK's 7168 words (27 KiB), so a world frame of
+ * ac_desert (~300 000 words) went through ps3gl_fifo_wrap() roughly 14 times --
+ * and W6-A2's wrap path (rsxSetJumpCommand, then wait for get == base) is one
+ * of the two suspects for the hard fault the title takes ~10 s into a game.
+ *
+ * The request is therefore UNCONDITIONAL by default: the setter is the
+ * documented way to size the ring and it works on the console.  The old
+ * behaviour is still reachable, because on RPCS3 the setter genuinely does
+ * fault when it is called before the context exists (Access violation at 0x4,
+ * build-ps3-logs/w7a2/probe):
+ *
+ *   -DACPS3_FIFO_UNCONDITIONAL=0   build-time: canary is the default
+ *                                  (what the RPCS3 boot gate builds)
+ *   ACPS3_FIFO_CANARY=1            run-time: canary for this launch only
+ *
+ * ACPS3_FIFO_WORDS=<words> still forces the call with a size of its own, in
+ * both modes, exactly as before. */
+#ifndef ACPS3_FIFO_UNCONDITIONAL
+    #define ACPS3_FIFO_UNCONDITIONAL 1
+#endif
 
 /* Size the RSX command FIFO before anyone creates the RSX context.
  *
@@ -151,17 +201,19 @@ static int s_fifo_request = 0;
  *   - the getter pair of the same gcm state (cellGcmGetDefaultCommandWordSize /
  *     ...SegmentWordSize) *is* harmless there and reports 0.
  *
- * Hardware's getter reports gcm's real default (the 7168 words above), so the
- * getter is the canary: ask it first, and only touch the setter when the loader
- * admits to having a default FIFO size at all.  A loader without the API costs
- * one log line instead of a boot crash.  ACPS3_FIFO_WORDS overrides the size,
- * and forces the call even when the canary fails -- an escape hatch for a real
- * console whose getter would behave differently, never something to set on
- * RPCS3. */
+ * W8-R19 changed the conclusion.  The assumption above -- "hardware's getter
+ * reports gcm's real default, so the getter is a usable canary" -- is false on
+ * the console: HEN's cellGcmSys answers 0 words / 0-word segments, exactly like
+ * RPCS3 does, so the canary skipped the 1 MiB request on hardware and the
+ * shipped client ran the whole game on the SDK's 7168-word ring.  The request
+ * is unconditional by default now (ACPS3_FIFO_UNCONDITIONAL, above
+ * s_fifo_request); the canary survives only as the RPCS3 escape hatch.
+ * ACPS3_FIFO_WORDS overrides the size and forces the call in both modes. */
 int ps3video_config_default_fifo(void)
 {
     u32 words, seg, want = PS3VIDEO_FIFO_WORDS, want_seg = PS3VIDEO_FIFO_SEG_WORDS;
     const char *env;
+    int canary, have_default;
     s32 rc;
 
     if (s_fifo_request)
@@ -176,6 +228,16 @@ int ps3video_config_default_fifo(void)
         }
     }
 
+    /* W8-R19: canary by build default only, and only while nobody asked for
+     * the request unconditionally.  See the ACPS3_FIFO_UNCONDITIONAL comment
+     * above s_fifo_request. */
+    canary = !ACPS3_FIFO_UNCONDITIONAL;
+    {
+        const char *ce = getenv("ACPS3_FIFO_CANARY");
+        if (ce && *ce)
+            canary = (strtoul(ce, NULL, 0) != 0);
+    }
+
     words = gcmGetDefaultCommandWordSize();
     seg   = gcmGetDefaultSegmentWordSize();
     printf("[ps3video] gcm default FIFO: %u words in %u-word segments%s\n",
@@ -184,18 +246,43 @@ int ps3video_config_default_fifo(void)
     acps3_bootlogf("ACPS3-BOOT: gcm default FIFO getter: %u words / %u-word segments\n",
                    (unsigned)words, (unsigned)seg);
 
-    if ((!env || !*env) && (words < 1024u || seg == 0u || (words & 7u) != 0u)) {
-        printf("[ps3video] command FIFO request SKIPPED: this cellGcmSys has no "
-               "settable default FIFO (getter reports %u words / %u-word "
-               "segments).  Keeping the SDK's 7168-word ring and its wrap path "
-               "-- on RPCS3 the setter faults inside the emulator (Access "
-               "violation at 0x4, build-ps3-logs/w7a2/probe), on hardware this "
-               "is the supported path.  docs/renderer-integration.md 13.3\n",
+    /* What the getter has to report for its answer to mean anything: a real
+     * gcm default (>= 1024 words), non-zero segments, word-aligned. */
+    have_default = (words >= 1024u && seg != 0u && (words & 7u) == 0u);
+
+    if (canary && (!env || !*env) && !have_default) {
+        printf("[ps3video] command FIFO request SKIPPED (canary): this cellGcmSys "
+               "reports no default FIFO (getter %u words / %u-word segments) and "
+               "the canary was asked for.  Keeping the SDK's 7168-word ring and "
+               "its wrap path -- on RPCS3 the setter faults inside the emulator "
+               "(Access violation at 0x4, build-ps3-logs/w7a2/probe), which is "
+               "what -DACPS3_FIFO_UNCONDITIONAL=0 and ACPS3_FIFO_CANARY are for; "
+               "the console default is the unconditional request.  "
+               "docs/renderer-integration.md 13.3\n",
                (unsigned)words, (unsigned)seg);
         s_fifo_request = -1;
-        acps3_bootlog("ACPS3-BOOT: FIFO request SKIPPED (getter zero): keeping the SDK's 7168-word ring; expect ~14 wraps/frame, not fatal\n");
+        acps3_bootlogf("ACPS3-BOOT: FIFO request SKIPPED (canary, getter %u/%u): "
+                       "keeping the SDK's 7168-word ring\n",
+                       (unsigned)words, (unsigned)seg);
         return 0;
     }
+
+    if (!have_default)
+        printf("[ps3video] gcm getter reports no usable default (%u words / "
+               "%u-word segments) -- requesting anyway (W8-R19: HEN answers zero "
+               "here and still honours the setter)\n",
+               (unsigned)words, (unsigned)seg);
+
+    /* W8-R19: this line is written *before* the call on purpose.  It is one
+     * raw sysLv2FsWrite per boot-log file with no stdio buffer in the way, so a
+     * console whose cellGcmSys faults inside the setter still leaves the last
+     * line of /dev_hdd0/tmp/acps3-boot.log naming the call that killed it --
+     * which is the first thing to check if the debug build dies before
+     * "platform ready". */
+    acps3_bootlogf("ACPS3-BOOT: FIFO setter call: %u words / %u-word segs "
+                   "(getter %u/%u, canary %d)\n",
+                   (unsigned)want, (unsigned)want_seg, (unsigned)words,
+                   (unsigned)seg, canary);
 
     rc = gcmSetDefaultCommandBufferAndSegmentWordSize(want, want_seg);
     printf("[ps3video] command FIFO request: %u words (%u KiB) in %u segments of "
@@ -223,10 +310,381 @@ static u32 ps3video_ticks_to_us(u64 ticks)
                  ticks % s_tb_frequency * 1000000ULL / s_tb_frequency);
 }
 
+/* W8-R26: NOTHING may be formatted or logged in here.
+ *
+ * This runs in the RSX flip *interrupt* handler.  Until this round it called
+ *
+ *     if (s_flip_completed % 60 == 0)
+ *         acps3_bootlogf("ACPS3-TR flipcb n=%u head=%u\n", ...);
+ *
+ * i.e. a vsnprintf into a 512-byte buffer, once every 60 flips, with interrupts
+ * disabled -- and `acps3_trace` being 0 only filtered the *write*, never the
+ * formatting, because acps3_bootlogf() formats before acps3_bootlog() looks at
+ * the filter.
+ *
+ * That was the once-a-second stall this project has chased through three rounds:
+ * every ACPS3-HITCH frame in R24 and R25 is at a multiple of 60 (30-60 ms and
+ * 26-43 ms respectively), it survived the asynchronous writer (R24), the
+ * lock-free queue (R25) and the ACPS3-WD line's own accounting coming out at
+ * 0.0 ms -- because it never was the watchdog line.  It only *coincided* with it:
+ * both fire every 60 flips.
+ *
+ * A counter costs a decrement-and-branch and cannot stall anything.  If this
+ * ever needs to be visible again, expose the counter through the ACPS3-WD line
+ * (which runs on the frame thread), never from here. */
+/* R68: RSX frame-finish timing.  After the last draw of every presented frame a backend label is written
+ * (rsxSetWriteBackendLabel, the same primitive the vertex ring is fenced with; the RSX writes it only when
+ * everything before it has finished).  The CPU never waits on it: ps3video_gpu_poll() just reads the label
+ * words, from every pass mark in gl_drawframe, from the flip-slot wait and from present, so a finish is seen
+ * within about a pass (usually well under 1 ms) of when it happened.
+ *   lag   = time from "CPU finished submitting the frame" to "RSX finished it".  Near 0 = the RSX keeps up
+ *           with the CPU (CPU-bound); several ms and growing = the RSX is the limit.
+ *   span  = from when the RSX could start the frame (not before the CPU began it, the previous frame's finish
+ *           or the previous flip) to its finish.  span minus sub is time the RSX spent beyond the CPU's own.
+ *   sub   = CPU time from frame_begin to the end of submission (the number the HITF lines call cpu).
+ *   depth = frames submitted but not yet finished when this one was submitted. */
+#define GT_RING   8
+#define GT_LABEL0 100
+static u32 gt_seq, gt_polled, gt_flipseen, gt_n, gt_miss, gt_blind;
+static unsigned long long gt_begin[GT_RING], gt_sub[GT_RING], gt_flipt[GT_RING], gt_prevdone;
+static u32 gt_lag_sum, gt_lag_max, gt_lag2, gt_lag5, gt_lag10, gt_span_sum, gt_span_max, gt_span_n;
+static u32 gt_sub_sum, gt_sub_max, gt_depth_sum;
+static unsigned long long gt_bytes, gt_verts, gt_subs;
+
+void ps3video_gpu_poll(void)
+{
+    unsigned long long now;
+    u32 fc;
+
+    if (!s_ready) return;
+    fc = s_flip_completed;
+    if (gt_polled == gt_seq && gt_flipseen == fc) return;
+    now = acps3_microseconds();
+    while (gt_flipseen != fc && (u32)(fc - gt_flipseen) < 64u) {
+        gt_flipt[gt_flipseen % GT_RING] = now;
+        gt_flipseen++;
+    }
+    gt_flipseen = fc;
+    while (gt_polled != gt_seq) {
+        u32 q = gt_polled, i = q % GT_RING;
+        volatile u32 *lab = (volatile u32 *)gcmGetLabelAddress((u8)(GT_LABEL0 + i));
+        unsigned long long start;
+        u32 lag, sub;
+
+        if (*lab != q + 1u) break;
+        lag = (now > gt_sub[i]) ? (u32)(now - gt_sub[i]) : 0u;
+        sub = (gt_sub[i] > gt_begin[i]) ? (u32)(gt_sub[i] - gt_begin[i]) : 0u;
+        start = gt_begin[i];
+        if (q > 0) {
+            if (gt_prevdone > start) start = gt_prevdone;
+            if ((u32)(gt_flipseen - q) < 0x80000000u && gt_flipseen >= q && gt_flipt[(q - 1) % GT_RING] > start)
+                start = gt_flipt[(q - 1) % GT_RING];
+        }
+        gt_lag_sum += lag; if (lag > gt_lag_max) gt_lag_max = lag;
+        if (lag > 2000u) gt_lag2++;
+        if (lag > 5000u) gt_lag5++;
+        if (lag > 10000u) gt_lag10++;
+        if (now > start) {
+            u32 span = (u32)(now - start);
+            gt_span_sum += span; gt_span_n++;
+            if (span > gt_span_max) gt_span_max = span;
+        } else {
+            gt_blind++;   /* two finishes seen in one poll: no usable span */
+        }
+        gt_sub_sum += sub; if (sub > gt_sub_max) gt_sub_max = sub;
+        gt_prevdone = now;
+        gt_polled++;
+    }
+}
+
+/* r97: where the RSX time goes, by backend labels (r90/r91's rsxSetTimeStamp hangs this RSX setup).
+ * Every pass mark (rendergl.cpp acst_mark) writes one backend label, GTS_LABEL, with value
+ * frame<<8 | mark.  The RSX writes a backend label only once everything before it has gone through
+ * the pipeline, so the value it holds says which pass the RSX has finished.  A poll thread (only
+ * with gputs=1) reads the label every ~40 us and records each new value with its time; each frame's
+ * marks are then timed from that record.  A mark the poll skipped (two passes finished between
+ * polls) gets the time of the next one seen, so its time lands in the later pass.
+ *   rsx seg = time from when the RSX could start the pass (previous pass finished, and the CPU had
+ *             begun issuing it) to when the pass's label was written.  If the RSX had caught up and
+ *             was waiting for the CPU to issue more, that wait lands here too; the `fed` figure is the
+ *             share of each pass that finished within 0.1 ms of the CPU issuing its last command,
+ *             i.e. was CPU-fed rather than RSX-bound. */
+#define GTS_LABEL 120
+#define GTS_PER   64u
+#define GTS_FR    8u
+#define GTS_NAMES 32
+#define GTS_RING  4096u
+static u8  gts_idx[GTS_FR][GTS_PER];
+static unsigned long long gts_cpu[GTS_FR][GTS_PER], gts_t[GTS_FR][GTS_PER];
+static u32 gts_cnt[GTS_FR], gts_fseq[GTS_FR], gts_used[GTS_FR], gts_fid[GTS_FR], gts_frame;
+static unsigned long long gts_sum[GTS_NAMES], gts_tot, gts_totmax;
+static u32 gts_fed[GTS_NAMES], gts_marks[GTS_NAMES];
+static u32 gts_n, gts_bad, gts_late, gts_skipped;
+static const char *const *gts_names;
+static int gts_open;   /* r91: only between ps3gl_begin_frame and ps3gl_end_frame */
+static int gts_count;
+/* poll thread -> frame thread: single producer, single consumer */
+static volatile u32 gts_rv[GTS_RING];
+static volatile unsigned long long gts_rt[GTS_RING];
+static volatile u32 gts_rw;
+static u32 gts_rr;
+static volatile int gts_thr_run;
+static pthread_t gts_thr;
+
+static void *gts_poller(void *arg)
+{
+    volatile u32 *lab = (volatile u32 *)gcmGetLabelAddress((u8)GTS_LABEL);
+    u32 last = *lab;
+    (void)arg;
+    while (gts_thr_run) {
+        u32 v = *lab;
+        if (v != last) {
+            u32 w = gts_rw;
+            gts_rv[w % GTS_RING] = v;
+            gts_rt[w % GTS_RING] = acps3_microseconds();
+            __asm__ __volatile__ ("lwsync" ::: "memory");
+            gts_rw = w + 1u;
+            last = v;
+        }
+        usleep(40);
+    }
+    return NULL;
+}
+
+static void gts_start(void)
+{
+    static int started;
+    if (started || !acps3_dbg_gputs) return;
+    started = 1;
+    *(volatile u32 *)gcmGetLabelAddress((u8)GTS_LABEL) = 0xffffffffu;
+    gts_thr_run = 1;
+    if (pthread_create(&gts_thr, NULL, gts_poller, NULL) != 0) {
+        gts_thr_run = 0;
+        acps3_bootlogf("ACPS3-GPUP poll thread failed: per-pass RSX timing off\n");
+    } else {
+        acps3_bootlogf("ACPS3-GPUP per-pass RSX timing on (backend label %d, poll thread)\n", GTS_LABEL);
+    }
+}
+
+/* consume the poll record: time every mark that a seen value covers */
+static void gts_drain(void)
+{
+    u32 w = gts_rw;
+    __asm__ __volatile__ ("lwsync" ::: "memory");
+    if (w - gts_rr > GTS_RING) gts_rr = w - GTS_RING;
+    while (gts_rr != w) {
+        u32 v = gts_rv[gts_rr % GTS_RING];
+        unsigned long long t = gts_rt[gts_rr % GTS_RING];
+        u32 fid = v >> 8, c = v & 0xffu, f, k;
+        gts_rr++;
+        if (v == 0xffffffffu) continue;
+        for (f = 0; f < GTS_FR; f++) {
+            if (!gts_used[f]) continue;
+            if (gts_fid[f] == fid) {
+                for (k = 0; k <= c && k < gts_cnt[f]; k++) if (!gts_t[f][k]) gts_t[f][k] = t;
+            } else if ((u32)(fid - gts_fid[f]) - 1u < 0x00800000u) {
+                /* a later frame's label: every mark of this earlier frame is done */
+                for (k = 0; k < gts_cnt[f]; k++) if (!gts_t[f][k]) gts_t[f][k] = t;
+            }
+        }
+    }
+}
+
+void ps3video_gpu_ts(int idx, const char *const *names, int count)
+{
+    u32 f, c;
+    if (!gts_open || !s_ready || !s_ctx || !ps3gl_get_ctx() || !acps3_dbg_gputs || idx < 0 || idx >= GTS_NAMES) return;
+    gts_start();
+    if (!gts_thr_run) return;
+    gts_names = names; gts_count = count < GTS_NAMES ? count : GTS_NAMES;
+    f = gts_frame % GTS_FR;
+    c = gts_cnt[f];
+    if (c >= GTS_PER) return;
+    ps3gl_flush_imm();            /* pending immediate-mode batches belong to this pass */
+    /* r91: every write into the command buffer goes through ps3gl's guard */
+    ps3gl_fifo_guard("gputs");
+    rsxSetWriteBackendLabel(ps3gl_get_ctx(), (u32)GTS_LABEL, (gts_frame & 0x00ffffffu) << 8 | c);
+    /* publish now: otherwise the pass's commands (and this label) wait for ps3gl's next periodic
+       flush, and that wait would be booked to the pass as if the RSX were busy */
+    ps3gl_fifo_flush("gputs");
+    gts_idx[f][c] = (u8)idx;
+    gts_cpu[f][c] = acps3_microseconds();
+    gts_t[f][c] = 0;
+    gts_fid[f] = gts_frame & 0x00ffffffu;
+    gts_cnt[f] = c + 1;
+    gts_used[f] = 1;
+}
+
+static void gts_harvest(u32 f)
+{
+    u32 c, n = gts_cnt[f];
+    unsigned long long t0, t, tot, start;
+    unsigned long long seg[GTS_NAMES];
+    u32 fed[GTS_NAMES], mk[GTS_NAMES];
+    if (n < 2) return;
+    memset(seg, 0, sizeof(seg)); memset(fed, 0, sizeof(fed)); memset(mk, 0, sizeof(mk));
+    for (c = 0; c < n; c++) if (!gts_t[f][c]) { gts_bad++; return; }
+    t0 = gts_t[f][0];
+    tot = 0;
+    for (c = 1; c < n; c++) {
+        u32 id = gts_idx[f][c];
+        t = gts_t[f][c];
+        if (t < t0 || t - t0 > 200000ull) { gts_bad++; return; }
+        start = t0 > gts_cpu[f][c - 1] ? t0 : gts_cpu[f][c - 1];
+        if (t > start) seg[id] += t - start;
+        if (t <= gts_cpu[f][c] + 100ull) fed[id]++;
+        if (t == t0) gts_skipped++;
+        mk[id]++;
+        tot += t > start ? t - start : 0;
+        t0 = t;
+    }
+    for (c = 0; c < GTS_NAMES; c++) { gts_sum[c] += seg[c]; gts_fed[c] += fed[c]; gts_marks[c] += mk[c]; }
+    gts_tot += tot;
+    if (tot > gts_totmax) gts_totmax = tot;
+    if (++gts_n >= 300u) {
+        char line[1400];
+        int len, i;
+        len = snprintf(line, sizeof(line), "ACPS3-GPUP n=%u rsx=%.2f|%.1f bad=%u late=%u skipped=%u | ms(fed%%):",
+                       gts_n, (double)gts_tot / (1e3 * gts_n), (double)gts_totmax / 1e3, gts_bad, gts_late, gts_skipped);
+        for (i = 0; i < gts_count && len < (int)sizeof(line) - 40; i++) {
+            double ms = (double)gts_sum[i] / (1e3 * gts_n);
+            if ((ms >= 0.02 || gts_marks[i]) && gts_names)
+                len += snprintf(line + len, sizeof(line) - len, " %s=%.2f(%u)", gts_names[i], ms,
+                                gts_marks[i] ? (unsigned)(100u * gts_fed[i] / gts_marks[i]) : 0u);
+        }
+        {
+            /* r101: rdiag=1 cycles the world-strip experiments, one per GPUP window (the window's
+               first ~3 frames still belong to the previous mode: harvest runs that far behind) */
+            extern int acps3_dbg_rdiag, acps3_rdiag_mode;
+            if (acps3_dbg_rdiag && len < (int)sizeof(line) - 16) {
+                len += snprintf(line + len, sizeof(line) - len, " diag=%d", acps3_rdiag_mode);
+                /* rdiag=2: alternate normal / publish each strip batch at once (mode 8) */
+                acps3_rdiag_mode = acps3_dbg_rdiag == 2 ? (acps3_rdiag_mode ? 0 : 8) : (acps3_rdiag_mode + 1) % (acps3_dbg_rdiag == 3 ? 4 : 8);
+            }
+        }
+        acps3_bootlogf("%s\n", line);
+        memset(gts_sum, 0, sizeof(gts_sum)); memset(gts_fed, 0, sizeof(gts_fed)); memset(gts_marks, 0, sizeof(gts_marks));
+        gts_tot = gts_totmax = 0;
+        gts_n = gts_bad = gts_late = gts_skipped = 0;
+    }
+}
+
+/* r101: fragments that pass the depth test in the sky box and the world strips, and the ZCull
+   statistics, from GET_REPORT writes of the Z-pass type (cfg zstats=1).  That type is what the
+   Halo port runs on hardware; rsxSetTimeStamp (type 0x10) is the one that hangs (r91).  Four
+   frames of report slots; a slot is read back when it comes round again. */
+#define ZS_BASE 1024u
+#define ZS_PER  8u
+#define ZS_FR   4u
+static u32 zs_frame, zs_n, zs_miss, zs_open, zs_issued[ZS_FR];
+static unsigned long long zs_env, zs_strips, zs_zc[4];
+static volatile gcmReportData *zs_rep(u32 i) { return (volatile gcmReportData *)gcmGetReportDataAddress(i); }
+
+void ps3video_zstats_mark(int phase)   /* 0: before the sky box, 1: after it, 2: after the strips */
+{
+    extern int acps3_dbg_zstats;
+    gcmContextData *ctx = ps3gl_get_ctx();
+    u32 slot = zs_frame % ZS_FR, base = ZS_BASE + slot * ZS_PER, k;
+    if (!acps3_dbg_zstats || !s_ready || !ctx) return;
+    ps3gl_flush_imm();
+    ps3gl_fifo_guard("zstats");
+    if (phase == 0) {
+        if (zs_issued[slot]) {
+            int ok = 1;
+            for (k = 0; k < 6; k++) if (!zs_rep(base + k)->timer) ok = 0;
+            if (ok) {
+                u32 e = zs_rep(base)->value, s = zs_rep(base + 1)->value;
+                zs_env += e; zs_strips += s >= e ? s - e : 0;
+                for (k = 0; k < 4; k++) zs_zc[k] += zs_rep(base + 2 + k)->value;
+                zs_n++;
+            } else zs_miss++;
+            if (zs_n + zs_miss >= 300u) {
+                double n = zs_n ? (double)zs_n : 1.0, px = (double)s_width * s_height;
+                acps3_bootlogf("ACPS3-ZSTATS n=%u miss=%u | zpass/frame: envbox=%.0f (%.2f screens) strips=%.0f (%.2f screens) | zcull stats0-3/frame: %.0f %.0f %.0f %.0f\n",
+                               zs_n, zs_miss, zs_env / n, zs_env / n / px, zs_strips / n, zs_strips / n / px,
+                               zs_zc[0] / n, zs_zc[1] / n, zs_zc[2] / n, zs_zc[3] / n);
+                zs_n = zs_miss = 0; zs_env = zs_strips = 0; memset(zs_zc, 0, sizeof(zs_zc));
+            }
+        }
+        for (k = 0; k < 6; k++) { zs_rep(base + k)->timer = 0; zs_rep(base + k)->value = 0; }
+        __sync_synchronize();
+        if (!zs_open) { rsxSetZCullStatsEnable(ctx, GCM_TRUE); zs_open = 1; }
+        rsxSetClearReport(ctx, GCM_ZPASS_PIXEL_CNT);
+        rsxSetClearReport(ctx, GCM_ZCULL_STATS);
+        rsxSetZPixelCountEnable(ctx, GCM_TRUE);
+    } else if (phase == 1) {
+        rsxSetReport(ctx, GCM_ZPASS_PIXEL_CNT, base);
+    } else {
+        rsxSetReport(ctx, GCM_ZPASS_PIXEL_CNT, base + 1);
+        rsxSetReport(ctx, GCM_ZCULL_STATS,  base + 2);
+        rsxSetReport(ctx, GCM_ZCULL_STATS1, base + 3);
+        rsxSetReport(ctx, GCM_ZCULL_STATS2, base + 4);
+        rsxSetReport(ctx, GCM_ZCULL_STATS3, base + 5);
+        rsxSetZPixelCountEnable(ctx, GCM_FALSE);
+        zs_issued[slot] = 1;
+        zs_frame++;
+    }
+}
+
+/* At each frame submission: advance to the next slot, reading back the frame that used it. */
+static void gts_next_frame(void)
+{
+    u32 f;
+    gts_fseq[gts_frame % GTS_FR] = gt_seq;     /* this frame's finish label is gt_seq + 1 */
+    gts_frame++;
+    f = gts_frame % GTS_FR;
+    gts_drain();
+    if (gts_used[f]) {
+        if (gts_cnt[f] && gts_t[f][gts_cnt[f] - 1]) gts_harvest(f);   /* every mark timed */
+        else gts_late++;
+    }
+    gts_cnt[f] = 0;
+    gts_used[f] = 0;
+}
+
+static void ps3video_gpu_frame_submitted(unsigned long long begin_us)
+{
+    const ps3gl_stats_t *st;
+    u32 i;
+
+    ps3gl_widx = acps3_dbg_widx;       /* R70: config -> ps3gl */
+    ps3gl_wcheck = acps3_dbg_wcheck;
+    if (gt_seq - gt_polled >= GT_RING) { gt_polled = gt_seq - GT_RING + 1u; gt_miss++; }
+    i = gt_seq % GT_RING;
+    gt_begin[i] = begin_us ? begin_us : acps3_microseconds();
+    gt_sub[i] = acps3_microseconds();
+    rsxSetWriteBackendLabel(s_ctx, (u32)(GT_LABEL0 + i), gt_seq + 1u);
+    if (acps3_dbg_gputs) gts_next_frame();
+    gt_seq++;
+    ps3video_gpu_poll();
+    gt_depth_sum += gt_seq - gt_polled;
+    st = ps3gl_stats();
+    if (st) { gt_bytes += st->vring_bytes; gt_verts += st->verts; gt_subs += st->flushes; }
+    if (++gt_n >= 300u) {
+        u32 n = gt_n, sn = gt_span_n ? gt_span_n : 1u;
+        acps3_bootlogf("ACPS3-GPU n=%u lag=%.2f|%.1f (>2ms %u >5ms %u >10ms %u) span=%.2f|%.1f (n=%u blind=%u) "
+                       "sub=%.2f|%.1f depth=%.2f ring=%uKB verts=%u subs=%u miss=%u\n",
+                       n, (double)gt_lag_sum / (1000.0 * (double)n), (double)gt_lag_max / 1000.0,
+                       gt_lag2, gt_lag5, gt_lag10,
+                       (double)gt_span_sum / (1000.0 * (double)sn), (double)gt_span_max / 1000.0, gt_span_n, gt_blind,
+                       (double)gt_sub_sum / (1000.0 * (double)n), (double)gt_sub_max / 1000.0,
+                       (double)gt_depth_sum / (double)n,
+                       (unsigned)(gt_bytes / n / 1024u), (unsigned)(gt_verts / n), (unsigned)(gt_subs / n), gt_miss);
+        {
+            char vl[420];
+            if (ps3gl_vtx_report(vl, sizeof(vl), n) > 0) acps3_bootlogf("%s\n", vl);   /* R69 */
+        }
+        gt_n = gt_lag_sum = gt_lag_max = gt_lag2 = gt_lag5 = gt_lag10 = 0;
+        gt_span_sum = gt_span_max = gt_span_n = gt_sub_sum = gt_sub_max = gt_depth_sum = gt_blind = gt_miss = 0;
+        gt_bytes = gt_verts = gt_subs = 0;
+    }
+}
+
 static void ps3video_flip_handler(u32 head)
 {
     (void)head;
     s_flip_completed++;
+    s_flip_handler_calls++;
 }
 
 static void ps3video_sysutil_callback(u64 status, u64 param, void *userdata)
@@ -244,35 +702,6 @@ static void ps3video_sysutil_callback(u64 status, u64 param, void *userdata)
     }
     if (status == SYSUTIL_EXIT_GAME)
         s_exit_requested = 1;
-}
-
-/* Block until the RSX has finished with the buffer we are about to draw into.
- * With PS3VIDEO_FB_COUNT buffers at most FB_COUNT - 2 flips may be in flight
- * (one, now that the count is 3), so a frame that overruns the vsync interval
- * still has a free buffer instead of blocking on the previous flip and
- * snapping the whole render loop to 30 fps.  The reference ports spin with a
- * short sleep and force-sync if the flip callback never comes (a TV that drops
- * sync must not hang the game). */
-static void ps3video_wait_for_free_buffer(void)
-{
-    u64 start;
-    int waited = 0;
-
-    if ((int)(s_flip_queued - s_flip_completed) <= PS3VIDEO_FB_COUNT - 2)
-        return;
-
-    start = ps3video_ticks();
-    while ((int)(s_flip_queued - s_flip_completed) > PS3VIDEO_FB_COUNT - 2) {
-        usleep(100);
-        sysUtilCheckCallback();
-        if (++waited > 20000) {
-            printf("[ps3video] flip fence timed out, force-syncing\n");
-            s_flip_completed = s_flip_queued;
-            break;
-        }
-    }
-    s_wait_count++;
-    s_wait_us += ps3video_ticks_to_us(ps3video_ticks() - start);
 }
 
 static void ps3video_set_render_target(int index)
@@ -357,6 +786,26 @@ static int ps3video_choose_mode(videoResolution *res, u32 *out_id, const char **
 
     /* Prefer 16:9, which is what AC ships its HUD/overlay layout for, then let
      * the system pick (AUTO follows the TV's EDID), then 4:3 as a last resort. */
+    /* r93/r94: `vmode` in acps3-dbg.cfg tries one mode before the normal order:
+         1 = native 1080p (1920x1080, square pixels)
+        10 = 1600x1080, 11 = 1440x1080, 12 = 1280x1080: rendered narrower, the video
+             scaler stretches it to 1920 wide on output (16:9 display, non-square pixels)
+       If the display does not offer it, the list below still applies. */
+    if (acps3_dbg_vmode == 1 || (acps3_dbg_vmode >= 10 && acps3_dbg_vmode <= 12)) {
+        u32 want = (u32)acps3_dbg_vmode;
+        static const char *const nm[] = { "1600x1080", "1440x1080", "1280x1080" };
+        for (a = 0; a < sizeof(aspects) / sizeof(aspects[0]); a++) {
+            if (videoGetResolutionAvailability(VIDEO_PRIMARY, want, aspects[a], 0) &&
+                videoGetResolution(want, &mode_res) == 0) {
+                *res = mode_res;
+                *out_id = want;
+                *out_name = want == 1 ? "1080" : nm[want - 10];
+                return 1;
+            }
+        }
+        acps3_bootlogf("ACPS3-BOOT: vmode=%d is not offered by the display; using the normal order\n", acps3_dbg_vmode);
+    }
+
     for (i = 0; i < sizeof(s_candidates) / sizeof(s_candidates[0]); i++) {
         for (a = 0; a < sizeof(aspects) / sizeof(aspects[0]); a++) {
             if (s_candidates[i].id == VIDEO_RESOLUTION_UNDEFINED) {
@@ -510,7 +959,7 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
     acps3_bootlogf("ACPS3-BOOT: surfaces ok: %d buffers (color0=0x%x color1=0x%x color2=0x%x) depth=0x%x pitch=%u\n",
                    (int)PS3VIDEO_FB_COUNT,
                    (unsigned)s_color_offset[0], (unsigned)s_color_offset[1],
-                   (unsigned)(PS3VIDEO_FB_COUNT > 2 ? s_color_offset[2] : 0u),
+                   (unsigned)s_color_offset[2],
                    (unsigned)s_depth_offset, (unsigned)s_color_pitch);
 
     gcmSetFlipMode(GCM_FLIP_VSYNC);
@@ -521,6 +970,7 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
     s_cur_fb = 0;
     s_last_fb = 0;
     s_flip_queued = s_flip_completed = 0;
+    gt_seq = gt_polled = gt_flipseen = 0; gt_prevdone = 0;   /* R68 */
     s_flip_count = s_wait_count = s_wait_us = 0;
     s_exit_requested = 0;
     s_in_frame = 0;
@@ -581,8 +1031,65 @@ int ps3video_init(uint32_t req_w, uint32_t req_h)
     printf("[ps3video] RSX ready: %ux%u pitch %u, %d display buffers, Z24S8\n",
            s_width, s_height, (unsigned)s_color_pitch, PS3VIDEO_FB_COUNT);
     acps3_bootlog("ACPS3-BOOT: ps3video_init done (RSX ready)\n");
+#ifdef PS3
+    /* W8-R20d: independent watchdog thread.  If the render thread wedges or
+     * faults, the per-frame ACPS3-WD/TR lines stop -- but do they stop because
+     * the render thread is stuck, or because the whole PPU/lv2 is?  This thread
+     * answers that: if ACPS3-WDT lines keep flowing after the last ACPS3-WD,
+     * the PPU is alive and only the render path is stuck; if they stop too,
+     * the hang is system-level (RSX/lv2), and the last WDT line's put/get say
+     * whether the RSX stopped consuming. */
+    {
+        static pthread_t wdt_tid;
+        extern void *ps3video_wdt_thread(void *);
+        /* W8-R25: `wdt=0` in acps3-dbg.cfg suppresses it, so one package can
+         * answer whether the once-a-second stall comes from this thread's
+         * wake-up (gcmGetControlRegister + a log line, from a second thread)
+         * rather than from the frame thread's own ACPS3-WD line. */
+        if (!acps3_dbg_wdt)
+            acps3_bootlog("ACPS3-BOOT: WDT watchdog thread disabled (dbg cfg wdt=0)\n");
+        else if (pthread_create(&wdt_tid, NULL, ps3video_wdt_thread, NULL) == 0)
+            acps3_bootlog("ACPS3-BOOT: WDT watchdog thread started\n");
+        else
+            acps3_bootlog("ACPS3-BOOT: WDT thread FAILED to start\n");
+    }
+#endif
     return 1;
 }
+
+#ifdef PS3
+/* R63: the last phase mark the render thread passed (rendergl.cpp acst_mark). The
+ * watchdog line prints it, so a freeze shows which stage it stopped in. */
+static const char *s_stage = "-";
+void ps3video_stage_set(const char *s)
+{
+    s_stage = s ? s : "-";
+}
+
+void *ps3video_wdt_thread(void *arg)
+{
+    extern volatile int acps3_shutting_down;
+    (void)arg;
+    /* W8-R21: this thread must not outlive the platform.  It used to loop
+     * forever and keep writing the boot log, so on exit it wrote into the
+     * closing files/socket -- a fault *during* teardown, which the console
+     * shows as the triple beep rather than a clean return to the XMB. */
+    while (!acps3_shutting_down && s_wdt_run) {
+        gcmControlRegister *ctrl;
+        usleep(1000000);
+        if (acps3_shutting_down || !s_wdt_run) break;
+        ctrl = gcmGetControlRegister();
+        acps3_bootlogf("ACPS3-WDT t=%ums f=%u stage=%s put=%u get=%u q=%u c=%u fi=%u/%u ld=%u\n",
+                       (unsigned)acps3_millis(), (unsigned)ps3gl_frame_index(), s_stage,
+                       ctrl ? (unsigned)ctrl->put : 0u,
+                       ctrl ? (unsigned)ctrl->get : 0u,
+                       (unsigned)s_flip_queued, (unsigned)s_flip_completed,
+                       (unsigned)ps3gl_fifo_used(), (unsigned)ps3gl_fifo_capacity(),
+                       acps3_logq_dropped_count());   /* R71: ld = log lines dropped so far */
+    }
+    return NULL;
+}
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* frame diagnostics (headless runs)                                         */
@@ -648,6 +1155,8 @@ void ps3video_shutdown(void)
 {
     int i;
 
+    s_wdt_run = 0;   /* W8-R21: let the debug watchdog thread leave before teardown */
+
     if (!s_ready)
         return;
 
@@ -706,6 +1215,14 @@ uint32_t ps3video_height(void)
     return s_height ? s_height : 720;
 }
 
+/* r94: 1280/1440/1600 x 1080 are stretched to 1920x1080 by the video scaler, so the picture is
+   16:9 whatever the surface's own width/height ratio is. */
+float ps3video_aspect(void)
+{
+    if (s_height == 1080 && s_width && s_width < 1920) return 16.0f / 9.0f;
+    return s_height ? (float)s_width / (float)s_height : 16.0f / 9.0f;
+}
+
 uint32_t ps3video_pitch(void)
 {
     return s_color_pitch;
@@ -720,20 +1237,88 @@ const char *ps3video_mode_name(void)
 /* frame bracketing                                                          */
 /* ------------------------------------------------------------------------- */
 
-void ps3video_frame_begin(void)
+/* W10-R52: called by the main loop after ps3video_frame_begin() returned 0 (no
+ * free colour buffer).  Sleeps in small steps until the flip queue has room
+ * again, with an 8 ms cap so input is never held up for longer than that.  The
+ * loop then runs one simulation step for the next frame instead of ~17 while
+ * the display catches up.  No frame rate cap: the wait ends as soon as a buffer
+ * frees, so a 60 Hz display still shows one frame per flip. */
+void ps3video_wait_flip_slot(void)
+{
+    unsigned long long t0 = acps3_microseconds();
+
+    while (s_ready && (int)(s_flip_queued - s_flip_completed) > (PS3VIDEO_FB_COUNT - 2)) {
+        ps3video_gpu_poll();   /* R68 */
+        if (acps3_microseconds() - t0 > 8000ull) break;
+        usleep(200);
+    }
+}
+
+int ps3video_flip_slot_free(void)
+{
+    return !(s_ready && (int)(s_flip_queued - s_flip_completed) > (PS3VIDEO_FB_COUNT - 2));
+}
+
+/* R67 (oneupd=1): wait at the TOP of the main loop for a free colour buffer, so each loop iteration
+ * can draw and the update runs once per displayed frame.  Same cap as ps3video_wait_flip_slot(): if the
+ * RSX still holds every buffer after 8 ms this returns and the loop behaves exactly as before. */
+void ps3video_wait_flip_slot_pump(void (*pump)(void), unsigned pump_us)
+{
+    unsigned long long t0 = acps3_microseconds(), last = t0;
+
+    while (!ps3video_flip_slot_free()) {
+        unsigned long long now = acps3_microseconds();
+        if (now - t0 > 8000ull) break;
+        if (pump && now - last >= (unsigned long long)pump_us) {
+            pump();
+            last = acps3_microseconds();
+        }
+        usleep(200);
+    }
+}
+
+/* Returns 1 when the caller should draw and then call ps3video_present(), 0
+ * when this frame must be dropped (see the vsync=0 path below). */
+int ps3video_frame_begin(void)
 {
     sysUtilCheckCallback();
 
     if (!s_ready)
-        return;
+        return 0;
 
-    ps3video_wait_for_free_buffer();
+    /* W8-R28: no vsync -- the main loop is never blocked by the display.
+     *
+     * A colour buffer is ours to draw into only while at most
+     * FB_COUNT - 2 flips are outstanding (one buffer is on screen, the
+     * queued ones are still the RSX's).  With three buffers that is one
+     * flip in flight.  When no buffer is free the frame is dropped *here*,
+     * before a single RSX command or vertex is submitted, so the CPU keeps
+     * its own cadence: the loop's frame time is the work it costs instead
+     * of a whole 16.7 ms display quantum, which is what made movement
+     * stutter when a frame missed a vsync (W8-R25/R26/R27).
+     *
+     * The pixels on screen are still one per vsync -- the RSX flip is
+     * vblank-synchronous and there is no tearing-free faster path -- but
+     * simulation and input now advance at their own rate, and the visible
+     * frame deltas are even because a frame that could not be shown was
+     * never simulated against the display's clock. */
+    if ((int)(s_flip_queued - s_flip_completed) > (PS3VIDEO_FB_COUNT - 2)) {
+        s_frames_skipped++;
+        s_in_frame = 0;
+        return 0;
+    }
+
     ps3video_set_render_target(s_cur_fb);
     s_in_frame = 1;
 
     /* ps3gl's ring is fenced per frame; the video layer owns the surface, so
      * the two are bracketed together here instead of in the draw loop. */
     ps3gl_begin_frame();
+    gts_open = 1;
+    if (s_flip_count < 1000000)   /* W8-R20 */
+        acps3_bootlogf("ACPS3-TR begin: gl_begin done f=%u\n", (unsigned)s_flip_count);
+    s_frame_cpu_start = acps3_microseconds();   /* W8-R22: hitch accounting */
+    return 1;
 }
 
 void ps3video_present(void)
@@ -741,11 +1326,25 @@ void ps3video_present(void)
     if (!s_ready)
         return;
 
+    if (s_flip_count < 1000000)   /* W8-R20 */
+        acps3_bootlogf("ACPS3-TR present enter f=%u\n", (unsigned)s_flip_count);
+    gts_open = 0;
     ps3gl_end_frame();
+    if (s_flip_count < 1000000)   /* W8-R20 */
+        acps3_bootlogf("ACPS3-TR present: end_frame done f=%u\n",
+                       (unsigned)s_flip_count);
 
-    gcmSetWaitFlip(s_ctx);
+    /* Never gcmSetWaitFlip: the RSX must not stall the command stream on the
+     * previous flip.  gcmSetFlipMode(GCM_FLIP_VSYNC) in ps3video_init() still
+     * makes each flip land on vblank, without tearing; the CPU just never waits
+     * for it.  A frame that finds no free colour buffer is dropped in
+     * ps3video_frame_begin(). */
+    ps3video_gpu_frame_submitted(s_frame_cpu_start);   /* R68: label after the last draw, before the flip */
     gcmSetFlip(s_ctx, s_cur_fb);
     rsxFlushBuffer(s_ctx);
+    if (s_flip_count < 1000000)   /* W8-R20 */
+        acps3_bootlogf("ACPS3-TR present: flip queued f=%u fb=%u\n",
+                       (unsigned)s_flip_count, (unsigned)s_cur_fb);
 
     s_flip_queued++;
     s_flip_count++;
@@ -758,7 +1357,86 @@ void ps3video_present(void)
     s_cur_fb = (s_cur_fb + 1) % PS3VIDEO_FB_COUNT;
     s_in_frame = 0;
 
+    /* W8-R22 hitch accounting: the CPU time this frame actually cost, and how
+     * much of it was spent blocked on the RSX, split by cause.  A frame that
+     * overruns ~25 ms without much of it in the waits is PPE work; a frame whose
+     * time is mostly `wrap`/`drain` is the 27 KiB command ring; `fence` is the
+     * vertex segment.  Rate-limited to the first 120 events so a bad session
+     * cannot flood the log. */
+    if (s_frame_cpu_start) {
+        uint32_t cpu_ms = (uint32_t)((acps3_microseconds() - s_frame_cpu_start) / 1000u);
+        uint32_t wf = 0, ww = 0, wd = 0;
+
+        ps3gl_wait_stats(&wf, &ww, &wd);
+        {
+            uint32_t widle = ps3gl_idle_us();
+            if (cpu_ms >= 25u) {
+                static int hits = 0;
+                if (++hits <= 400)
+                    acps3_bootlogf("ACPS3-HITCH f=%u cpu=%ums fence=%ums wrap=%ums drain=%ums idle=%ums q=%u c=%u\n",
+                                   (unsigned)s_flip_count, (unsigned)cpu_ms,
+                                   (unsigned)(wf / 1000u), (unsigned)(ww / 1000u),
+                                   (unsigned)(wd / 1000u), (unsigned)(widle / 1000u),
+                                   (unsigned)s_flip_queued, (unsigned)s_flip_completed);
+                /* W8-R26: and the per-pass split of *that* frame, next to the
+                 * number this layer measured.  sum < cpu means the time was not
+                 * inside any pass -- which is what a stall in an interrupt
+                 * handler looks like from here, and what took three rounds to
+                 * see.  Never again without this line. */
+                if (hits <= 400) acps3_hitch_dump(cpu_ms);
+            }
+        }
+        ps3gl_wait_stats_reset();
+        s_frame_cpu_start = 0;
+    }
+
     ps3video_diag_sample();
+
+    /* W8-R25: present-to-present interval, i.e. the pacing of what is on screen. */
+    {
+        unsigned long long nowus = acps3_microseconds();
+        if (s_pace_last) {
+            u32 dt = (u32)(nowus - s_pace_last);
+            if (!s_pace_n || dt < s_pace_min) s_pace_min = dt;
+            if (dt > s_pace_max) s_pace_max = dt;
+            if (dt > 17000u) s_pace_over++;
+            /* W8-R26: the shape, not just the extremes.  R25's log showed
+               `pace 9/31/10 of 60` -- a minimum of 9 ms next to a 31 ms maximum
+               is a two-frame rhythm (one frame queued without waiting, the next
+               waiting for two vsyncs), which reads as judder in motion even
+               though the average is exactly 60 fps.  Four buckets say whether
+               that rhythm is there, and whether `blockflip` flattened it. */
+            if (dt < 12000u)      s_pace_b[0]++;
+            else if (dt < 20000u) s_pace_b[1]++;
+            else if (dt < 28000u) s_pace_b[2]++;
+            else                  s_pace_b[3]++;
+            s_pace_n++;
+        }
+        s_pace_last = nowus;
+    }
+}
+
+/* W8-R25: read the pacing window (seconds) and reset it.  Called by the
+   ACPS3-WD line so one line carries both the fps average and the spread that
+   the average hides. */
+void ps3video_pace_stats(uint32_t *min_us, uint32_t *max_us, uint32_t *over, uint32_t *n,
+                          uint32_t *buckets)
+{
+    if (min_us) *min_us = s_pace_min;
+    if (max_us) *max_us = s_pace_max;
+    if (over)   *over   = s_pace_over;
+    if (n)      *n      = s_pace_n;
+    if (buckets) {
+        buckets[0] = s_pace_b[0];
+        buckets[1] = s_pace_b[1];
+        buckets[2] = s_pace_b[2];
+        buckets[3] = s_pace_b[3];
+    }
+    s_pace_min = 0;
+    s_pace_max = 0;
+    s_pace_over = 0;
+    s_pace_n = 0;
+    s_pace_b[0] = s_pace_b[1] = s_pace_b[2] = s_pace_b[3] = 0;
 }
 
 uint32_t ps3video_flip_wait_count(void)
@@ -774,6 +1452,14 @@ uint32_t ps3video_flip_wait_us(void)
 uint32_t ps3video_flip_count(void)
 {
     return s_flip_count;
+}
+
+/* W8-R28: frames the vsync=0 path dropped because every colour buffer was
+ * still the RSX's.  Zero with vsync=1; with vsync=0 it is the honest measure of
+ * how far ahead of the display the loop is running. */
+uint32_t ps3video_frames_skipped(void)
+{
+    return s_frames_skipped;
 }
 
 int ps3video_exit_requested(void)
@@ -793,6 +1479,15 @@ void ps3video_check_callback(void)
 /* While a frame is being built the answer is the buffer being drawn into.
  * Between frames (screenshots taken after the swap) it is the one just
  * presented, which is the frame the caller means. */
+/* r104: where the frame being drawn lives (the FXAA pass copies it GPU-side) */
+int ps3video_color_target(uint32_t *off, uint32_t *pitch, uint32_t *w, uint32_t *h)
+{
+    int fb = s_in_frame ? s_cur_fb : s_last_fb;
+    if (!s_ready) return 0;
+    *off = s_color_offset[fb]; *pitch = s_color_pitch; *w = s_width; *h = s_height;
+    return 1;
+}
+
 void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
 {
     int fb = s_in_frame ? s_cur_fb : s_last_fb;
@@ -947,15 +1642,34 @@ int  ps3video_is_ready(void) { return 0; }
 void *ps3video_context(void) { return NULL; }
 uint32_t ps3video_width(void) { return 0; }
 uint32_t ps3video_height(void) { return 0; }
+float ps3video_aspect(void) { return 16.0f / 9.0f; }
 uint32_t ps3video_pitch(void) { return 0; }
 const char *ps3video_mode_name(void) { return "host"; }
-void ps3video_frame_begin(void) {}
+int ps3video_frame_begin(void) { return 1; }
+void ps3video_gpu_poll(void) {}
 void ps3video_present(void) {}
 uint32_t ps3video_flip_wait_count(void) { return 0; }
 uint32_t ps3video_flip_wait_us(void) { return 0; }
 uint32_t ps3video_flip_count(void) { return 0; }
+uint32_t ps3video_frames_skipped(void) { return 0; }
+void ps3video_pace_stats(uint32_t *min_us, uint32_t *max_us, uint32_t *over, uint32_t *n,
+                          uint32_t *buckets)
+{
+    int i;
+    if (min_us) *min_us = 0;
+    if (max_us) *max_us = 0;
+    if (over)   *over   = 0;
+    if (n)      *n      = 0;
+    if (buckets) for (i = 0; i < 4; i++) buckets[i] = 0;
+}
 int  ps3video_exit_requested(void) { return 0; }
 void ps3video_check_callback(void) {}
+
+int ps3video_color_target(uint32_t *off, uint32_t *pitch, uint32_t *w, uint32_t *h)
+{
+    (void)off; (void)pitch; (void)w; (void)h;
+    return 0;
+}
 
 void *PS3_RSX_GetColorBuffer(uint32_t *pitch, uint32_t *width, uint32_t *height)
 {

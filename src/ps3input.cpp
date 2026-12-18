@@ -28,6 +28,7 @@
 // nothing is suppressed here (a -Wstrict-prototypes pragma is invalid in C++
 // and only produced -Wpragmas noise).
 #include <io/pad.h>
+#include "ps3platform.h"   /* W8-R44: acps3_dbg_inlog, acps3_microseconds(), acps3_bootlogf() */
 #include <io/kb.h>
 #include <io/mouse.h>
 // On-screen keyboard (wave 3): the same sysutil/osk API
@@ -238,25 +239,47 @@ int ps3input_mkey_to_mod(int mkey)
 //
 // The AC side were chosen from config/resetbinds.cfg's defaults, so a pad alone
 // is playable without touching config.cfg: SPACE=jump, MOUSE1=attack,
-// MOUSE2=altaction, MOUSE3=key_knifeattack, R=reload, Q=key_prevweapon,
-// LSHIFT=crouch, TAB=key_showscores, B=key_showmenuweapons, G=quicknadethrow,
-// ESCAPE=key_escape, arrows=forward/backward/left/right, W/A/S/D=same.
+// MOUSE2=altaction, MOUSE3=key_knifeattack, R=reload, 1=primary, 2=secondary,
+// 3=grenades, 4=melee, LALT=key_showmap, LSHIFT=crouch, TAB=key_showscores,
+// B=key_showmenuweapons, G=quicknadethrow, ESCAPE=key_escape,
+// arrows=forward/backward/left/right, W/A/S/D=same.
+//
+// R56 changes (hardware feedback from the owner):
+//   * D-pad up sends the UP arrow again (forward).  The minimap moved to R3.
+//   * R2 also sends key 2 (pistol).  Pressing it selects the pistol, and it fires
+//     when the pistol is already out (R2 still sends MOUSE1).
+//   * TRIANGLE now sends key 1 (rifle, primary).
+//   * R3 sends LALT (key_showmap, full minimap).  R3 no longer sends G, so the
+//     pad has no quick-grenade button; `g` still works on the keyboard.
+//
+// W8-R21 changes, from hardware feedback:
+//   * TRIANGLE used to send Q (key_prevweapon).  With the usual primary/pistol/
+//     knife loadout "previous weapon" from the rifle lands on the KNIFE, so the
+//     pad had two knife buttons (CIRCLE = MOUSE3 = key_knifeattack) and no way
+//     to reach the pistol directly.  It now sends the '2' key, which
+//     config/resetbinds.cfg binds to `secondary` -- the pistol, directly.
+//   * The D-pad up button was `forward`, which the left stick already does.
+//     It now sends LALT, the key bound to `key_showmap` (bind LALT key_showmap
+//     -> `showscores 0; toggleshowmap`), so the big minimap finally has a
+//     button.  D-pad down/left/right keep their arrow bindings for players who
+//     prefer them.
 // ---------------------------------------------------------------------------
 const struct ps3input_padmap ps3input_padmap[] =
 {
     { PS3PAD_CROSS,    PS3K_SPACE,               "CROSS",    "jump" },
     { PS3PAD_CIRCLE,   PS3INPUT_MOUSE_MIDDLE,    "CIRCLE",   "key_knifeattack (MOUSE3)" },
     { PS3PAD_SQUARE,   PS3K_r,                   "SQUARE",   "reload" },
-    { PS3PAD_TRIANGLE, PS3K_q,                   "TRIANGLE", "key_prevweapon" },
+    { PS3PAD_TRIANGLE, PS3K_1,                   "TRIANGLE", "primary (rifle, key 1) -- R56" },
     { PS3PAD_L1,       PS3K_LSHIFT,              "L1",       "crouch" },
     { PS3PAD_R1,       PS3INPUT_MOUSE_LEFT,      "R1",       "attack (MOUSE1)" },
     { PS3PAD_L2,       PS3INPUT_MOUSE_RIGHT,     "L2",       "altaction (MOUSE2)" },
     { PS3PAD_R2,       PS3INPUT_MOUSE_LEFT,      "R2",       "attack (MOUSE1)" },
+    { PS3PAD_R2,       PS3K_2,                   "R2",       "secondary (pistol, key 2) -- R56: selects the pistol; fires it when out" },
     { PS3PAD_L3,       PS3K_b,                   "L3",       "key_showmenuweapons" },
-    { PS3PAD_R3,       PS3K_g,                   "R3",       "quicknadethrow" },
+    { PS3PAD_R3,       PS3K_LALT,                "R3",       "key_showmap (full minimap) -- R56" },
     { PS3PAD_START,    PS3K_ESCAPE,              "START",    "key_escape" },
     { PS3PAD_SELECT,   PS3K_TAB,                 "SELECT",   "key_showscores" },
-    { PS3PAD_UP,       PS3K_UP,                  "D-pad up",    "forward" },
+    { PS3PAD_UP,       PS3K_UP,                  "D-pad up",    "forward -- R56" },
     { PS3PAD_DOWN,     PS3K_DOWN,                "D-pad down",  "backward" },
     { PS3PAD_LEFT,     PS3K_LEFT,                "D-pad left",  "left" },
     { PS3PAD_RIGHT,    PS3K_RIGHT,               "D-pad right", "right" }
@@ -323,8 +346,38 @@ void ps3input_config_defaults(ps3input_config *cfg)
 // ---------------------------------------------------------------------------
 // Core
 // ---------------------------------------------------------------------------
+#ifdef PS3
+/* W8-R44: event census for the verbose input log.  Counted on every emit, so
+   the per-poll ACPS3-IN line can say how many events this frame produced and
+   how much stick motion they carried; the ACPS3-IE line logs the event itself. */
+static unsigned s_ev_total, s_ev_key, s_ev_motion, s_ev_btn, s_ev_other, s_ev_log;
+static int s_mot_dx, s_mot_dy;
+#endif
+
 static void emit(ps3input_sink *sink, const ps3input_event *ev)
 {
+#ifdef PS3
+    if(acps3_dbg_inlog)
+    {
+        int ismot = ev->type == PS3INPUT_EV_MOUSEMOTION;
+        s_ev_total++;
+        switch(ev->type)
+        {
+            case PS3INPUT_EV_KEYDOWN: case PS3INPUT_EV_KEYUP: s_ev_key++; break;
+            case PS3INPUT_EV_MOUSEMOTION: s_ev_motion++; s_mot_dx += ev->dx; s_mot_dy += ev->dy; break;
+            case PS3INPUT_EV_MOUSEBUTTONDOWN: case PS3INPUT_EV_MOUSEBUTTONUP: s_ev_btn++; break;
+            default: s_ev_other++; break;
+        }
+        /* Motion fires every frame; sample it instead of logging all of it. */
+        if(s_ev_log < 4000 && (!ismot || (s_ev_total % 30) == 0))
+        {
+            s_ev_log++;
+            acps3_bootlogf("ACPS3-IE n=%u t=%u type=%d key=%d sc=%d mods=%d down=%d rep=%d dx=%d dy=%d wh=%d txt=%s\n",
+                           s_ev_total, (unsigned)ev->timestamp, (int)ev->type, ev->key, ev->scancode,
+                           ev->mods, (int)ev->down, (int)ev->repeat, ev->dx, ev->dy, ev->wheel, ev->text);
+        }
+    }
+#endif
     if(sink && sink->emit) sink->emit(sink->user, ev);
 }
 
@@ -561,7 +614,16 @@ void ps3input_core_mouse(ps3input_core *core, const ps3input_mousereport *report
 // One right-stick axis -> AC mouse delta.  Dead zone with hysteresis, then a
 // sub-unit remainder so a gently deflected stick still produces motion instead
 // of rounding to zero every poll.
-static int stick_look(ps3input_core *core, int v, int *active, int *acc)
+//
+// W8-R28: the delta is scaled by the frame time, so the stick produces the same
+// degrees per *second* whatever the loop rate is.  Before this, one poll was
+// worth a fixed number of mouse units, so a 100 fps loop aimed 1.7x faster than
+// a 60 fps one -- and with vsync off (`vsync=0`, src/ps3video.c) the loop rate
+// is no longer pinned to the display.  `dt60` is dt in units of 1/100 of a
+// 60 Hz frame: it is dt*6 for dt in milliseconds (6/100 = 1/16.667), and the
+// accumulator works in 1/100 of a mouse unit so the scaling costs no precision
+// -- at a steady 60 Hz the emitted delta is exactly what it was before.
+static int stick_look(ps3input_core *core, int v, int *active, int *acc, int dt60)
 {
     int dead, span, a, mag, out;
     int dz = core->cfg.look_deadzone, rel = core->cfg.look_release;
@@ -584,9 +646,9 @@ static int stick_look(ps3input_core *core, int v, int *active, int *acc)
     mag = (a - dead) * 127 / span;
     if(mag > 127) mag = 127;
 
-    *acc += (v < 0 ? -mag : mag) * core->cfg.look_speed;
-    out = *acc / 128;
-    *acc -= out * 128;
+    *acc += (v < 0 ? -mag : mag) * core->cfg.look_speed * dt60;
+    out = *acc / (128 * 100);
+    *acc -= out * (128 * 100);
     return out;
 }
 
@@ -658,8 +720,13 @@ void ps3input_core_pad(ps3input_core *core, const ps3input_padreport *report, ps
 
     // 3. right stick -> mouse motion (AC's mousemove(dx, dy)).
     {
-        int dx = stick_look(core, rx, &core->lookactivex, &core->lookaccx);
-        int dy = stick_look(core, ry, &core->lookactivey, &core->lookaccy);
+        // W8-R28: one frame time, in 1/100 of a 60 Hz frame (dt * 6 for dt in
+        // ms).  core->dt is 0 only before the first ps3input_poll() or in a
+        // host test that drives the core directly; 17 ms (one 50-60 Hz frame)
+        // keeps those paths behaving exactly as they did before this round.
+        int dt60 = (core->dt > 0 ? core->dt : 17) * 6;
+        int dx = stick_look(core, rx, &core->lookactivex, &core->lookaccx, dt60);
+        int dy = stick_look(core, ry, &core->lookactivey, &core->lookaccy, dt60);
         if(core->cfg.invert_look_y) dy = -dy;
         if(dx || dy) emit_motion(core, sink, dx, dy, -1, -1);
     }
@@ -822,6 +889,10 @@ enum
 
 #ifdef PS3
 static int s_osk_state = PS3OSK_IDLE;
+// r110: edit mode (a menu text field opened with X): the whole result replaces the field, so it is
+// kept here for ps3input_osk_take_edit() instead of being typed in as TEXT events + RETURN.
+static int s_osk_edit = 0, s_osk_edit_ready = 0, s_osk_idle_at = 0;
+static char s_osk_edit_text[PS3INPUT_OSK_TEXT];
 static int s_osk_container_ok = 0;
 static int s_osk_registered = 0;
 static int s_osk_opened = 0;
@@ -911,6 +982,8 @@ static void ps3_osk_pump(int now)
     {
         oskAbort();                     // never let a stuck panel wedge the game
         s_osk_state = PS3OSK_IDLE;
+        s_osk_edit = 0;
+        s_osk_idle_at = now;
     }
 }
 #endif // PS3
@@ -964,6 +1037,7 @@ int ps3input_osk_open(const char *prompt, const char *starttext)
 
     if(s_osk_state != PS3OSK_IDLE) return 0;            // already up
     if(!s_osk_container_ok && ps3input_osk_init() != 0) return -1;
+    s_osk_edit = 0;
 
     memset(s_osk_prompt, 0, sizeof(s_osk_prompt));
     memset(s_osk_start, 0, sizeof(s_osk_start));
@@ -1005,6 +1079,43 @@ void ps3input_osk_close(void)
     if(s_osk_state == PS3OSK_IDLE) return;
     oskAbort();
     s_osk_state = PS3OSK_IDLE;
+    s_osk_edit = 0;
+    s_osk_idle_at = s_core.now;
+#endif
+}
+
+int ps3input_osk_edit(const char *prompt, const char *starttext)
+{
+#ifdef PS3
+    if(s_osk_state != PS3OSK_IDLE) return -1;
+    s_osk_edit_ready = 0;
+    if(ps3input_osk_open(prompt, starttext) != 0 || s_osk_state == PS3OSK_IDLE) return -1;
+    s_osk_edit = 1;
+    return 0;
+#else
+    (void)prompt; (void)starttext;
+    return -1;
+#endif
+}
+
+const char *ps3input_osk_take_edit(void)
+{
+#ifdef PS3
+    if(!s_osk_edit_ready) return NULL;
+    s_osk_edit_ready = 0;
+    return s_osk_edit_text;
+#else
+    return NULL;
+#endif
+}
+
+int ps3input_osk_idle_ms(void)
+{
+#ifdef PS3
+    if(s_osk_state != PS3OSK_IDLE) return 0;
+    return s_core.now - s_osk_idle_at;
+#else
+    return 1 << 30;
 #endif
 }
 
@@ -1043,9 +1154,29 @@ void ps3input_osk_sysutil(unsigned long long status, unsigned long long param)
         s_osk_state = PS3OSK_CLOSING;
         return;
     }
+    if((u64)status == SYSUTIL_OSK_UNLOADED && s_osk_state == PS3OSK_IDLE && s_osk_edit)
+    {
+        // edit mode: confirmed text (possibly empty) replaces the field; cancel leaves it alone
+        s_osk_edit = 0;
+        s_osk_idle_at = s_core.now;
+        if(s_osk_return.res == OSK_OK)
+        {
+            int i, n = 0;
+            for(i = 0; i < (int)s_osk_return.len && i < PS3INPUT_OSK_TEXT - 1 && s_osk_result[i]; i++)
+            {
+                int ch = (int)s_osk_result[i];
+                if(ch >= 32 && ch <= 126) s_osk_edit_text[n++] = (char)ch;
+            }
+            s_osk_edit_text[n] = '\0';
+            s_osk_edit_ready = 1;
+        }
+        memset(&s_osk_return, 0, sizeof(s_osk_return));
+        return;
+    }
     if((u64)status == SYSUTIL_OSK_UNLOADED && s_osk_state == PS3OSK_IDLE)
     {
         int typed = 0;
+        s_osk_idle_at = s_core.now;
         if(s_osk_return.res == OSK_OK && s_osk_return.len > 0) typed = ps3_osk_queue_text(s_osk_return.str, (int)s_osk_return.len);
         if(typed)
         {
@@ -1072,13 +1203,18 @@ void ps3input_osk_sysutil(unsigned long long status, unsigned long long param)
 static int s_kb_port = -1, s_mouse_port = -1, s_pad_port = -1;
 static padData s_pad_data;
 
-static void ps3_poll_keyboard(void)
+static void ps3_poll_keyboard(int probe)
 {
     KbInfo info;
     KbData data;
     ps3input_kbreport report;
     int i, port, n;
 
+    /* W8-R29: a device class that is absent is re-probed only every 30th
+       frame (~0.5 s at 60 fps) instead of paying the info syscall every frame.
+       A hot-plug is therefore noticed within half a second, and the held-key
+       release below still fires on the probe that sees the disconnect. */
+    if(!(s_devices & PS3INPUT_DEV_KEYBOARD) && !probe) return;
     if(ioKbGetInfo(&info) != 0) return;
     if(!info.connected || !info.max)
     {
@@ -1155,7 +1291,7 @@ static void ps3_poll_keyboard(void)
     ps3input_core_kb(&s_core, &report, &s_sink);
 }
 
-static void ps3_poll_mouse(void)
+static void ps3_poll_mouse(int probe)
 {
     mouseInfo info;
     mouseDataList list;
@@ -1163,6 +1299,7 @@ static void ps3_poll_mouse(void)
     unsigned int i, n;
     int got = 0;
 
+    if(!(s_devices & PS3INPUT_DEV_MOUSE) && !probe) return;
     if(ioMouseGetInfo(&info) != 0) return;
     if(!info.connected)
     {
@@ -1204,12 +1341,13 @@ static void ps3_poll_mouse(void)
     ps3input_core_mouse(&s_core, &report, &s_sink);
 }
 
-static void ps3_poll_pad(void)
+static void ps3_poll_pad(int probe)
 {
     padInfo info;
     ps3input_padreport report;
     int i, port;
 
+    if(!(s_devices & PS3INPUT_DEV_PAD) && !probe) return;
     if(ioPadGetInfo(&info) != 0) return;
     if(!info.connected || !info.max)
     {
@@ -1342,21 +1480,75 @@ void ps3input_shutdown(void)
 
 int ps3input_poll(int now)
 {
+#ifdef PS3
+    /* W8-R44: with `inlog=1` every stage of the poll is timed and reported on one
+       ACPS3-IN line per frame (capped), so the ACPS3-PASS "inp" bucket can be
+   split into kb / mouse / pad / osk+repeat instead of one number. */
+    const int dbg = acps3_dbg_inlog;
+    unsigned long long u[6] = { 0, 0, 0, 0, 0, 0 };
+    unsigned ev0 = 0, mot0 = 0;
+    int dx0 = 0, dy0 = 0;
+    static unsigned poll_n = 0;
+    if(dbg)
+    {
+        u[0] = acps3_microseconds();
+        ev0 = s_ev_total; mot0 = s_ev_motion; dx0 = s_mot_dx; dy0 = s_mot_dy;
+    }
+#endif
     if(!s_inited) return -1;
     s_core.now = now;
-#ifdef PS3
-    if(s_core.cfg.kbm_enabled)
+    /* W8-R28: how long this frame is in wall-clock terms, for the look scaling
+       (see stick_look()).  Clamped at both ends: 0 would be a frame that covers
+       no time, and a stall (map load, screenshot, the file browser) must not
+       whip the view round by 300 ms worth of stick. */
+    if(s_core.dtlast)
     {
-        ps3_poll_keyboard();
-        ps3_poll_mouse();
+        int dt = now - s_core.dtlast;
+        if(dt < 1) dt = 1;
+        if(dt > 100) dt = 100;
+        s_core.dt = dt;
     }
-    if(s_core.cfg.pad_enabled) ps3_poll_pad();
+    s_core.dtlast = now;
+#ifdef PS3
+    if(dbg) u[1] = acps3_microseconds();
+    /* W8-R29: `probe` is due every 30th iteration, so an absent device costs
+       no syscall at all on the other 29. */
+    {
+        static int tick = 0;
+        int probe = (++tick % 30) == 0;
+        if(s_core.cfg.kbm_enabled)
+        {
+            ps3_poll_keyboard(probe);
+            if(dbg) u[2] = acps3_microseconds();
+            ps3_poll_mouse(probe);
+            if(dbg) u[3] = acps3_microseconds();
+        }
+        if(s_core.cfg.pad_enabled) ps3_poll_pad(probe);
+        if(dbg) u[4] = acps3_microseconds();
+    }
     // The OSK owns the sysutil callback queue while its panel is up (wave 3).
     if(s_osk_state != PS3OSK_IDLE) ps3_osk_pump(now);
+    if(dbg) u[5] = acps3_microseconds();
 #endif
     // Held keys repeat SDL-style; AC forwards the repeats only where it wants
     // them (keyrepeatmask: console + menus), see ps3input_core_repeat().
     if(s_core.cfg.key_repeat_delay > 0) ps3input_core_repeat(&s_core, &s_sink);
+#ifdef PS3
+    if(dbg)
+    {
+        unsigned long long u6 = acps3_microseconds();
+        if(poll_n < 6000)
+            acps3_bootlogf("ACPS3-IN p=%u kb=%u mouse=%u pad=%u osk=%u rep=%u tot=%u ev=%u+%u key=%u mot=%u+%u dx=%d dy=%d dt=%d\n",
+                           poll_n,
+                           (unsigned)(u[2]-u[1]), (unsigned)(u[3]-u[2]),
+                           (unsigned)(u[4]-u[3]), (unsigned)(u[5]-u[4]),
+                           (unsigned)(u6-u[5]), (unsigned)(u6-u[0]),
+                           s_ev_total, s_ev_total-ev0, s_ev_key,
+                           s_ev_motion, s_ev_motion-mot0,
+                           s_mot_dx-dx0, s_mot_dy-dy0, s_core.dt);
+        poll_n++;
+    }
+#endif
     (void)now;
     return 0;
 }

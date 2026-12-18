@@ -4,6 +4,7 @@
 // very robust (uses discrete steps at fixed fps).
 
 #include "cube.h"
+#include "ps3prof.h"
 
 float raycube(const vec &o, const vec &ray, vec &surface)
 {
@@ -397,6 +398,7 @@ FVARP(flyspeed, 1.0, 2.0, 5.0);
 
 void moveplayer(physent *pl, int moveres, bool local, int curtime)
 {
+    PROF(PF_PHYS_STEP);
     bool water = false;
     const bool editfly = pl->state==CS_EDITING;
     const bool specfly = pl->type==ENT_PLAYER && ((playerent *)pl)->spectatemode==SM_FLY;

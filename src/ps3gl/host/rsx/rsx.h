@@ -42,6 +42,8 @@ typedef struct _rsxProgramConst {
 
 /* Attribute types */
 #define GCM_VERTEX_DATA_TYPE_F32         0x02
+#define GCM_INDEX_TYPE_32B               0   /* R70: values as in the real gcm_sys.h */
+#define GCM_INDEX_TYPE_16B               1
 #define GCM_VERTEX_DATA_TYPE_U8        0x04  /* 4 packed bytes, big-endian A8R8G8B8 */
 
 /* Primitive types */

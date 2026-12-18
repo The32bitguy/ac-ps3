@@ -542,7 +542,7 @@ public:
         if(weaponsel) prevweaponsel = weaponsel;
         weaponsel = weapons[(gunselect = w)];
         if(!prevweaponsel) prevweaponsel = weaponsel;
-        if(other && (prevweaponsel != weaponsel)) weaponswitch(weaponsel, true);
+        if(other && (prevweaponsel != weaponsel)) { prevweaponsel->ondeselecting(); weaponswitch(weaponsel, true); }  /* weaponswitch deselects weaponsel, which is already the new weapon here */
     }
 
     void setprimary(int w) { if(!valid_weapon(w)) return; primweap = weapons[(primary = w)]; }

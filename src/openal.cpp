@@ -342,6 +342,9 @@ bool sbuffer::load(bool trydl)
                 };
             }
 
+#ifdef PS3
+            acps3_bootlogf("ACPS3-SNDBUF id=%u name=%s\n", id, name);   /* R80: maps ACPS3-SND buf ids to names */
+#endif
             return true;
         }
         if(trydl) requirepackage(PCK_AUDIO, name); // only try donwloading after trying all extensions

@@ -20,6 +20,7 @@
 #include "ps3gl.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 /* The four mipmap minification codes of the RSX sampler.  PSL1GHT defines them
  * in gcm_sys.h:384-389 with exactly these values; the desktop stub headers
@@ -348,6 +349,35 @@ ps3gl_texture_t *ps3gl_texture_alloc(GLuint name)
     return NULL;
 }
 
+/* W10-TEX: RSX texture accounting.  Every texel block that ps3gl allocates or
+ * frees is counted here, so the log shows whether memory grows across maps
+ * (the cache in texture.cpp keeps GL names for the whole session; only
+ * resetgl() deletes them, and a map change does not).  Logged at each 32 MB
+ * step and at every allocation failure. */
+static size_t s_tex_bytes = 0;
+static int s_tex_count = 0;
+static size_t s_tex_next_log = 32u * 1024u * 1024u;
+
+static void tex_account(int alloc, int width, int height)
+{
+    size_t b = (size_t)ps3gl_texture_chain_bytes(width, height);
+    if (alloc) {
+        s_tex_bytes += b;
+        s_tex_count++;
+        if (s_tex_bytes >= s_tex_next_log) {
+            ps3gl_log("[ps3gl] TEX live=%d bytes=%uMB (step)\n", s_tex_count,
+                      (unsigned)(s_tex_bytes >> 20));
+            s_tex_next_log += 32u * 1024u * 1024u;
+        }
+    } else {
+        s_tex_bytes = (s_tex_bytes >= b) ? s_tex_bytes - b : 0;
+        if (s_tex_count > 0) s_tex_count--;
+        while (s_tex_next_log > 32u * 1024u * 1024u &&
+               s_tex_bytes + 32u * 1024u * 1024u <= s_tex_next_log)
+            s_tex_next_log -= 32u * 1024u * 1024u;
+    }
+}
+
 /* Texel blocks cannot be freed while a queued draw may still sample them, so
  * glDeleteTextures waits for the pipeline first and calls this afterwards. */
 void ps3gl_defer_texture_free(void *data)
@@ -371,6 +401,36 @@ void ps3gl_textures_init(void)
         ps3gl.textures[i].data = NULL;
     }
     ps3gl.tex_next_name = 1;
+}
+
+/* W10-TEX: one line per map load: live texture count and RSX MB held by ps3gl. */
+static char s_fp_map[80];
+static uint32_t s_fp_frames = 0;
+static int s_fp_done = 1;
+
+void ps3gl_texture_mapchange_log(const char *map)
+{
+    ps3gl_log("[ps3gl] TEX map=%s live=%d bytes=%uMB\n", map ? map : "?",
+              s_tex_count, (unsigned)(s_tex_bytes >> 20));
+    /* R62: menu thumbnails do not restart the footprint timer, only real map starts do. */
+    if (map && !strstr(map, "preview") && strcmp(map, "thumb-no-glname")) {
+        strncpy(s_fp_map, map, sizeof(s_fp_map) - 1);
+        s_fp_map[sizeof(s_fp_map) - 1] = 0;
+        s_fp_frames = 0;
+        s_fp_done = 0;
+    }
+}
+
+/* R62: the textures a map actually uses are loaded lazily while it renders, so the
+ * count at map start is too low. This logs the count again after 900 frames (about
+ * 15 s at 60 fps), once per map: the working set a full free-and-reload would keep. */
+void ps3gl_texture_footprint_tick(void)
+{
+    if (s_fp_done) return;
+    if (++s_fp_frames < 900) return;
+    s_fp_done = 1;
+    ps3gl_log("[ps3gl] TEX settled map=%s frames=900 live=%d bytes=%uMB\n", s_fp_map,
+              s_tex_count, (unsigned)(s_tex_bytes >> 20));
 }
 
 void ps3gl_textures_shutdown(void)
@@ -407,6 +467,15 @@ void glBindTexture(GLenum target, GLuint texture)
     tmu = &ps3gl.tmu[ps3gl.active_tmu];
     t = (texture == 0) ? NULL : ps3gl_texture_alloc(texture);
 
+    /* R64: a name that was never uploaded (stale, evicted, or never created) makes an
+     * empty slot here and samples as black without any warning. Log the first few. */
+    if (t && !t->data) {
+        static unsigned r64_empty_binds = 0;
+        if (++r64_empty_binds <= 64)
+            ps3gl_log("[ps3gl] R64 bind of GL name %u with no data (draws black), count %u\n",
+                      (unsigned)texture, r64_empty_binds);
+    }
+
     if (tmu->bound != t) {
         tmu->bound = t;
         tmu->dirty = 1;
@@ -434,8 +503,10 @@ void glDeleteTextures(GLsizei n, const GLuint *textures)
         for (k = 0; k < PS3GL_MAX_TMUS; k++)
             if (ps3gl.tmu[k].bound == t)
                 ps3gl.tmu[k].bound = NULL;
-        if (t->data)
+        if (t->data) {
+            tex_account(0, t->width, t->height);
             rsxFree(t->data);
+        }
         memset(t, 0, sizeof(*t));
         t->glname = -1;
     }
@@ -453,7 +524,8 @@ void glTexParameteri(GLenum target, GLenum pname, GLint param)
     case GL_TEXTURE_WRAP_T:      t->wrap_t = (uint8_t)gcm_wrap((GLenum)param); break;
     case GL_TEXTURE_MIN_FILTER:  t->min_filter = (uint8_t)gcm_filter((GLenum)param); break;
     case GL_TEXTURE_MAG_FILTER:  t->mag_filter = (uint8_t)gcm_filter((GLenum)param); break;
-    case GL_TEXTURE_MAX_ANISOTROPY_EXT: break;   /* RSX: fixed 1x, see note below */
+    case GL_TEXTURE_MAX_ANISOTROPY_EXT:          /* r103: the RSX sampler's own max-aniso */
+        t->aniso = (uint8_t)(param < 1 ? 1 : param > 16 ? 16 : param); break;
     default: break;
     }
     t->dirty = 1;
@@ -562,17 +634,34 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
         if (t->data) {
             ps3gl_wait_idle(ps3gl_get_ctx());
+            tex_account(0, t->width, t->height);
             rsxFree(t->data);
             t->data = NULL;
         }
         block = (uint8_t *)rsxMemalign(128, (u32)chain);
+        if (block) {
+            /* W8-R21: the base-pitch layout leaves a lot of the block unwritten
+             * on purpose -- level N's rows are w0*4 bytes wide but only
+             * (w0>>N)*4 bytes are real, so a 256x256 chain is 524 288 B while
+             * the texels are 349 525 B (33 % padding, 99.6 % of the last level).
+             * rsxMemalign() does not zero what it hands back, so that padding
+             * used to hold whatever the RSX memory previously contained, and
+             * maxlod = (levels-1)<<8 lets the sampler walk into it.  Zeroing is
+             * cheap (once per texture, at load) and makes the padding
+             * deterministic instead of machine-state dependent.  See
+             * build-ps3-logs/w8s9/ANALYSIS.md (H1). */
+            memset(block, 0, (size_t)chain);
+        }
         if (!block) {
-            ps3gl_log("[ps3gl] WARNING: texture %d allocation failed (%dx%d, %llu bytes)\n",
-                      t->glname, width, height, (unsigned long long)chain);
+            ps3gl_log("[ps3gl] WARNING: texture %d allocation failed (%dx%d, %llu bytes) "
+                      "live=%d bytes=%uMB\n",
+                      t->glname, width, height, (unsigned long long)chain,
+                      s_tex_count, (unsigned)(s_tex_bytes >> 20));
             t->num_levels = 0;
             return;
         }
         t->data = block;
+        tex_account(1, width, height);
         t->width = (uint16_t)width;
         t->height = (uint16_t)height;
         t->bpp = 4;
@@ -597,6 +686,19 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         t->gcm_tex.offset    = t->offset;
 
         ps3gl_textures_note_chain(chain);
+#ifdef PS3
+        /* W8-R21: one line per texture object, so a hardware run can be matched
+         * against the map's slots by size/order.  Bounded by the number of
+         * texture objects the client creates (a few hundred per map), and it is
+         * the cheap half of the D1-D5 procedure in
+         * build-ps3-logs/w8s9/ANALYSIS.md for the ac_arctic black surfaces. */
+        {
+            extern void acps3_bootlogf(const char *fmt, ...);
+            acps3_bootlogf("[ps3gl] tex %d %dx%d lv=%d chain=%u bpp=%d\n",
+                           t->glname, (int)width, (int)height, (int)levels,
+                           (unsigned)chain, (int)t->bpp);
+        }
+#endif
     } else {
         int lw, lh;
 
@@ -832,14 +934,43 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
         }
         if (sx + w > (GLint)sw)
             w = (GLsizei)((GLint)sw - sx);
-        if (w > 0)
+        if (w > 0) {
             memcpy(drow, base + (size_t)sy * pitch + (size_t)sx * 4, (size_t)w * 4);
+        }
     }
     (void)rx;
     (void)ry;
 
     t->content_dirty = 1;
     ps3gl.tmu[ps3gl.active_tmu].dirty = 1;
+}
+
+/* r104: the FXAA pass's source.  A blit-engine copy of the colour buffer being drawn
+ * into `tex` (RSX local, LIN, same size), queued in the FIFO behind the world's draws:
+ * no CPU wait.  Returns 0 (and the caller skips the pass) on any mismatch. */
+extern int ps3video_color_target(uint32_t *off, uint32_t *pitch, uint32_t *w, uint32_t *h);
+int ps3gl_fxaa_grab(GLuint tex)
+{
+#ifndef PS3
+    (void)tex;
+    return 0;   /* host null build: no RSX */
+#else
+    uint32_t off, pitch, w, h;
+    ps3gl_texture_t *t = ps3gl_texture_find(tex);
+    gcmContextData *ctx;
+    if (!ps3gl_ptr || !t || !t->data) return 0;
+    if (!ps3video_color_target(&off, &pitch, &w, &h)) return 0;
+    if (w != t->width || h != t->height) return 0;
+    ps3gl_flush_imm();
+    ps3gl_fifo_guard("fxaa");
+    ctx = ps3gl_get_ctx();
+    rsxSetTransferImage(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL,
+                        t->offset, t->gcm_tex.pitch, 0, 0,
+                        off, pitch, 0, 0, w, h, 4);
+    rsxInvalidateTextureCache(ctx, GCM_INVALIDATE_TEXTURE);
+    t->dirty = 1;
+    return 1;
+#endif
 }
 
 /* ---------------------------------------------------------------- */
@@ -883,7 +1014,10 @@ void ps3gl_apply_textures(void)
              * "Always upload full mipmap chains"). */
             uint8_t  lv     = t->num_levels ? t->num_levels : 1;
             uint16_t maxlod = (uint16_t)((lv - 1) << 8);
-            rsxTextureControl(ctx, (u8)i, GCM_TRUE, 0, maxlod, GCM_TEXTURE_MAX_ANISO_1);
+            /* r103: GL max anisotropy -> the sampler's MAX_ANISO code (1,2,4,6,8,10,12,16 = 0..7) */
+            uint8_t  an     = t->aniso;
+            uint8_t  acode  = an >= 16 ? 7 : an >= 12 ? 6 : an >= 10 ? 5 : an >= 8 ? 4 : an >= 6 ? 3 : an >= 4 ? 2 : an >= 2 ? 1 : 0;
+            rsxTextureControl(ctx, (u8)i, GCM_TRUE, 0, maxlod, acode);
         }
         /* min filter keeps its mip mode whenever the chain can actually be
          * sampled (see gcm_filter()/ps3gl_min_filter()); mag always does. */

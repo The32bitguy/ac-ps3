@@ -12,6 +12,7 @@
 
 #include "cube.h"
 #include "bot.h"
+#include "../ps3prof.h"
 
 vector<botent *> bots;
 
@@ -102,7 +103,7 @@ void CBot::Think()
         SendBotInfo();
         return;
     }
-    CheckItemPickup();
+    { PROF(PF_BOT_ITEMS); CheckItemPickup(); }
     TLinkedList<unreachable_ent_s*>::node_s *p = m_UnreachableEnts.GetFirst(), *tmp;
     while(p)
     {
@@ -116,7 +117,7 @@ void CBot::Think()
         }
         p = p->next;
     }
-    if (!BotManager.IdleBots()) { MainAI(); }
+    if (!BotManager.IdleBots()) { PROF(PF_BOT_AI); MainAI(); }
     else { ResetMoveSpeed(); }
     // Aim to ideal yaw and pitch
     AimToIdeal();
@@ -125,9 +126,9 @@ void CBot::Think()
     // Don't check for stuck if the bot doesn't want to move
     if (!m_pMyEnt->move && !m_pMyEnt->strafe) m_iStuckCheckDelay = max(m_iStuckCheckDelay, lastmillis+100.0f);
     // Move the bot
-    moveplayer(m_pMyEnt, 1, true);
+    { PROF(PF_BOT_MOVE); moveplayer(m_pMyEnt, 1, true); }
     // Update bot info on all clients
-    SendBotInfo();
+    { PROF(PF_BOT_SENDINFO); SendBotInfo(); }
 }
 
 void CBot::AimToVec(const vec &o)

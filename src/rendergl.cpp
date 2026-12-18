@@ -2,6 +2,7 @@
 
 #include "cube.h"
 #include "bot/bot.h"
+#include "ps3prof.h"   /* R66: update and model scope timers */
 
 #ifdef PS3
 // ps3gl implements the GL 1.1 subset statically, so the ARB/EXT entry points
@@ -9,6 +10,414 @@
 // the same drop-in one platform.h already reached through <SDL_opengl.h>
 // (src/ps3gl/include, first on the client build's include path).
 #include "ps3gl/ps3gl.h"
+#include "ps3platform.h"  /* W8-R20: acps3_bootlogf pass traces */
+/* W8-R23: per-pass CPU timing, printed as one average line every 300 frames.
+ *
+ * Why: the W8-R22 hitch census showed the overrun frames are dominated by PPE
+ * time, not GPU waits (fence 0 ms, wrap 41 ms, drain 316 ms across 120 overrun
+ * frames, whose CPU time was p50 31 ms / p90 78 ms).  This splits that CPU time
+ * by pass so the next round optimises the expensive one instead of guessing. */
+/* W8-R24: what an overrun frame actually spends its time on.
+ *
+ * W8-R23 collected two things that, put together, say where the hitching is
+ * *not*: the ACPS3-HITCH census (every frame with >= 25 ms of CPU time, with
+ * its fence/wrap/drain/idle waits) and this per-pass average.  On hardware the
+ * waits were ~0 (fence 0 ms, wrap 1 ms, drain 5-6 ms), so the overrun frames
+ * are PPE time inside the passes -- but a 300-frame *average* cannot say which
+ * pass spikes, because a 14 ms strip frame next to 299 frames of 6 ms only
+ * moves the average by 0.03 ms.
+ *
+ * So the same marks now feed two accumulators:
+ *
+ *   acst_us[]       the 300-frame window, printed as ACPS3-PASS (unchanged);
+ *   acst_frame_us[] the *current* frame, closed at the "entry" mark of the
+ *                   next one -- i.e. one full frame, engine gap included --
+ *                   and if that frame overran (ACST_OVERRUN_US) it is folded
+ *                   into the ACPS3-HITP window: average and maximum per pass
+ *                   over the overrun frames only, plus the single worst frame
+ *                   broken out.
+ *
+ * ACPS3-HITP is the line that answers "which pass do I optimise": it is the
+ * same measurement restricted to the frames the player feels.
+ *
+ * W8-R24 also splits what used to be one "engine" bucket (everything outside
+ * gl_drawframe, ~5 ms) into the main-loop stages, marked from src/main.cpp via
+ * acps3_pass_mark(): input, the client world update, the local server slice,
+ * the audio mix, the display-buffer/flip wait and the present.
+ */
+enum { ACST_ENGINE, ACST_INPUT, ACST_UPD, ACST_SRV, ACST_SND,
+       ACST_FLIP, ACST_PRES, ACST_SHOT, ACST_WD,
+       ACST_MINIMAP, ACST_REFLECT, ACST_WORLD, ACST_SKY, ACST_STRIPS,
+       ACST_MODELS, ACST_PARTICLES, ACST_WATER, ACST_HUD,
+       ACST_INP, ACST_INC, ACST_MENU, ACST_FWAIT, ACST_LOOP,
+       ACST_SETUP, ACST_CLIENTS, ACST_ENTS, ACST_HUDGUN, ACST_WAYPTS, ACST_READD, ACST_STENCIL, ACST_ENVBOX, ACST_COUNT };
+static const char *const acst_name[ACST_COUNT] = {
+    "engine", "input", "upd", "srv", "audio",
+    "flip", "present", "shot", "wd",
+    "minimap", "reflect", "world", "sky", "strips",
+    "models", "particles", "water", "hud",
+    "inp", "inc", "menu", "fwait", "loopgap",  /* W8-R44: device poll / checkinput() event drain; W10-R52: menus incl. scoreboard */
+    "setup", "clients", "ents", "hudgunp", "waypts", "readd", "stencil",   /* R68: pieces of the old engine bucket */
+    "envbox"   /* r101: the sky box, split out of "strips" */
+};
+
+#define ACST_OVERRUN_US 18000u   /* W8-R24: 16.6 ms is the 60 Hz budget, 18 ms is a
+                                  * frame that missed its vsync slot by a hair and
+                                  * cost the player a whole 33 ms of wall clock.
+                                  * (ACPS3-HITCH keeps its 25 ms "catastrophic"
+                                  * threshold; this one is for attribution, so it
+                                  * must catch the merely-late frames too -- the
+                                  * user hitches at a nominal 60 fps.) */
+#define ACST_PASS_EVERY 300u     /* frames per ACPS3-PASS line */
+#define ACST_HITP_EVERY 30u      /* overrun frames per ACPS3-HITP line */
+#define ACST_HITP_LINES 40u      /* and stop reporting after this many */
+
+static uint32_t acst_us[ACST_COUNT];        /* this window, sum */
+static uint32_t acst_frames;
+static unsigned long long acst_last;
+
+static uint32_t acst_frame_us[ACST_COUNT];  /* this frame, sum */
+/* W8-R26: the frame that was just closed, kept for ACPS3-HITF.  When the
+ * frame budget blows and no pass owns the time, that is the signature of a
+ * stall outside the marked region (an interrupt handler, a syscall in the loop
+ * tail).  R25 could not tell that apart from a cheap pass, and three rounds
+ * went into the flip handler because of it. */
+static uint32_t acst_prev_us[ACST_COUNT];
+static uint32_t acst_prev_total;
+/* W8-R27: the video layer measures frame N, but the passes of frame N are only
+ * complete at the *next* `entry` mark.  R26 printed them from inside
+ * present(N), i.e. one frame early -- which is why HITF showed cpu=60ms next
+ * to sum=16ms and briefly looked like "the time is nowhere".  The cpu number is
+ * now stored here and printed by the close that completes the same frame. */
+static unsigned acst_pend_cpu_ms;
+
+static uint32_t acst_over;                  /* overrun frames, whole run */
+static uint32_t acst_hsum[ACST_COUNT];
+static uint32_t acst_hmax[ACST_COUNT];
+static uint32_t acst_hn;
+static uint32_t acst_hlines;
+static uint32_t acst_worst_us[ACST_COUNT];
+static uint32_t acst_worst_total;
+static uint32_t acst_worst_frame;
+
+static int acst_index(const char *s)
+{
+    /* the src/main.cpp marks (acps3_pass_mark) */
+    if(!strcmp(s, "inp"))     return ACST_INP;
+    if(!strcmp(s, "inc"))     return ACST_INC;
+    if(!strcmp(s, "in"))      return ACST_INPUT;
+    if(!strcmp(s, "upd"))     return ACST_UPD;
+    if(!strcmp(s, "srv"))     return ACST_SRV;
+    if(!strcmp(s, "audio"))   return ACST_SND;
+    if(!strcmp(s, "flip"))    return ACST_FLIP;
+    if(!strcmp(s, "present")) return ACST_PRES;
+    if(!strcmp(s, "shot"))    return ACST_SHOT;
+    if(!strcmp(s, "wd") || !strcmp(s, "wdpre")) return ACST_WD;
+    /* the gl_drawframe / drawreflection passes */
+    if(!strcmp(s, "drawminimap")) return ACST_MINIMAP;
+    if(!strcmp(s, "world"))       return ACST_WORLD;
+    if(!strcmp(s, "sky"))         return ACST_SKY;
+    if(!strcmp(s, "strips"))      return ACST_STRIPS;
+    if(!strcmp(s, "mapmodels"))   return ACST_MODELS;
+    if(!strcmp(s, "particles1"))  return ACST_PARTICLES;
+    if(!strcmp(s, "particles2"))  return ACST_PARTICLES;
+    if(!strcmp(s, "water"))       return ACST_WATER;
+    if(!strcmp(s, "hud") || !strcmp(s, "hudpre")) return ACST_HUD;
+    if(!strcmp(s, "menu"))        return ACST_MENU;
+    if(!strcmp(s, "fwait"))       return ACST_FWAIT;
+    if(!strcmp(s, "loopgap"))     return ACST_LOOP;
+    /* R68: the engine bucket split.  A mark books the time since the previous mark, so "clients" is
+       renderclients()+its model batch, "setup" is everything from entry to the world traversal. */
+    if(!strcmp(s, "dodynlights") || !strcmp(s, "cam") || !strcmp(s, "mats") || !strcmp(s, "clear") || !strcmp(s, "pre-world")) return ACST_SETUP;
+    if(!strcmp(s, "clients"))     return ACST_CLIENTS;
+    if(!strcmp(s, "entities"))    return ACST_ENTS;
+    if(!strcmp(s, "hudgun"))      return ACST_HUDGUN;
+    if(!strcmp(s, "pre-waypoints") || !strcmp(s, "waypoints")) return ACST_WAYPTS;
+    if(!strcmp(s, "readdepth") || !strcmp(s, "pre-readdepth") || !strcmp(s, "editents")) return ACST_READD;
+    if(!strcmp(s, "stencil") || !strcmp(s, "pre-stencil")) return ACST_STENCIL;
+    if(!strcmp(s, "envbox"))      return ACST_ENVBOX;
+    if(s[0] == 'r' && s[1] == 'e' && s[2] == 'f') return ACST_REFLECT;   /* refl-*, refr-* */
+    return ACST_ENGINE;           /* entry, cam, mats, clear, pre-*, dodynlights, clients, ... */
+}
+
+#ifdef PS3
+extern "C" void ps3video_stage_set(const char *s);   /* ps3video.c is C */
+extern "C" void ps3video_gpu_poll(void);             /* R68 */
+extern "C" void ps3video_gpu_ts(int idx, const char *const *names, int count);   /* r90 */
+extern "C" void ps3video_zstats_mark(int phase);   /* r101 */
+extern "C" float ps3video_aspect(void);   /* r94 */
+#endif
+static void acst_mark(const char *s)
+{
+    unsigned long long now = acps3_microseconds();
+    int idx = acst_index(s);
+#ifdef PS3
+    ps3video_stage_set(s);   /* R63 */
+    ps3video_gpu_ts(idx, acst_name, ACST_COUNT);   /* r90: RSX time per pass (ACPS3-GPUP) */
+    ps3video_gpu_poll();     /* R68: sub-pass resolution for the RSX frame-finish label */
+#endif
+
+    if(acst_last)
+    {
+        uint32_t dt = (uint32_t)(now - acst_last);
+        acst_us[idx]        += dt;
+        acst_frame_us[idx]  += dt;
+    }
+    acst_last = now;
+}
+
+/* Closes the frame that ended at the "entry" mark just taken, and folds it into
+   the overrun window when it earned it.  Called from gl_drawframe() only. */
+#ifdef PS3
+/* W10-R52: lets renderhud.cpp split the HUD into its menu/scoreboard part. */
+void acps3_hud_mark(const char *s) { acst_mark(s); }
+#endif
+
+#ifdef PS3
+/* R81: the owner sees picture and sound freeze briefly when a sound first plays.  For each frame
+ * in which a sound started for the first time (or after 10 s idle; ps3audio.c sets
+ * acps3_snd_mark), log the frame before it, that frame and the two after it: wall time
+ * between frame closes, the passes, and how many flips completed / frames were skipped. */
+extern "C" volatile int acps3_snd_mark;
+extern "C" uint32_t ps3video_flip_count(void);
+extern "C" uint32_t ps3video_frames_skipped(void);
+struct acsnd_rec { unsigned f; float wall, sum; unsigned flips, skipped; uint32_t us[ACST_COUNT]; };
+static acsnd_rec acsnd_prev;
+static int acsnd_after, acsnd_lines;
+static void acsnd_log(const char *tag, const acsnd_rec &r)
+{
+    char line[512];
+    int n = snprintf(line, sizeof(line), "ACPS3-SNDF %s f=%u wall=%.1fms sum=%.1fms flips=%u skipped=%u",
+                     tag, r.f, r.wall, r.sum, r.flips, r.skipped);
+    for(int i = 0; i < ACST_COUNT && n > 0 && n < (int)sizeof(line) - 24; i++)
+        if(r.us[i] >= 300u) n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%.1f", acst_name[i], (double)r.us[i] / 1000.0);
+    acps3_bootlogf("%s\n", line);
+    acsnd_lines++;
+}
+static void acsnd_frame(uint32_t total)
+{
+    static unsigned long long last;
+    unsigned long long now = acps3_microseconds();
+    acsnd_rec cur;
+    cur.f = (unsigned)ps3gl_frame_index();
+    cur.wall = last ? (float)((double)(now - last) / 1000.0) : 0.0f;
+    cur.sum = (float)((double)total / 1000.0);
+    cur.flips = ps3video_flip_count();
+    cur.skipped = ps3video_frames_skipped();
+    for(int i = 0; i < ACST_COUNT; i++) cur.us[i] = acst_frame_us[i];
+    last = now;
+    if(acsnd_lines < 2000)
+    {
+        if(acps3_snd_mark)
+        {
+            acps3_snd_mark = 0;
+            if(!acsnd_after) acsnd_log("before", acsnd_prev);
+            acsnd_log("start", cur);
+            acsnd_after = 2;
+        }
+        else if(acsnd_after)
+        {
+            acsnd_log("after", cur);
+            acsnd_after--;
+        }
+    }
+    acsnd_prev = cur;
+}
+#endif
+
+static void acst_frame_close(void)
+{
+    uint32_t total = 0;
+    int i;
+
+    for(i = 0; i < ACST_COUNT; i++) total += acst_frame_us[i];
+#ifdef PS3
+    acsnd_frame(total);
+#endif
+
+    if(total >= ACST_OVERRUN_US)
+    {
+        acst_over++;
+        if(acst_hlines < ACST_HITP_LINES)
+        {
+            for(i = 0; i < ACST_COUNT; i++)
+            {
+                acst_hsum[i] += acst_frame_us[i];
+                if(acst_frame_us[i] > acst_hmax[i]) acst_hmax[i] = acst_frame_us[i];
+            }
+            if(total > acst_worst_total)
+            {
+                acst_worst_total = total;
+                acst_worst_frame = (uint32_t)ps3gl_frame_index();
+                for(i = 0; i < ACST_COUNT; i++) acst_worst_us[i] = acst_frame_us[i];
+            }
+            if(++acst_hn >= ACST_HITP_EVERY)
+            {
+                char line[512];
+                int n = snprintf(line, sizeof(line),
+                                 "ACPS3-HITP tot=%u n=%u worst=%.1fms@f%u",
+                                 (unsigned)acst_over, (unsigned)acst_hn,
+                                 (double)acst_worst_total / 1000.0,
+                                 (unsigned)acst_worst_frame);
+                for(i = 0; i < ACST_COUNT && n > 0 && n < (int)sizeof(line) - 40; i++)
+                    n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%.1f/%.1f",
+                                  acst_name[i],
+                                  (double)acst_hsum[i] / (1000.0 * (double)acst_hn),
+                                  (double)acst_hmax[i] / 1000.0);
+                acps3_bootlogf("%s\n", line);
+                /* ... and the worst frame of the window on its own, passes of
+                   2 ms and more only, so the line stays readable at a glance
+                   and names the one frame the player felt. */
+                n = snprintf(line, sizeof(line), "ACPS3-HITW f=%u tot=%.1fms",
+                             (unsigned)acst_worst_frame,
+                             (double)acst_worst_total / 1000.0);
+                for(i = 0; i < ACST_COUNT && n > 0 && n < (int)sizeof(line) - 24; i++)
+                    if(acst_worst_us[i] >= 2000u)
+                        n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%.1f",
+                                      acst_name[i], (double)acst_worst_us[i] / 1000.0);
+                acps3_bootlogf("%s\n", line);
+                acst_hlines++;
+                acst_hn = 0;
+                acst_worst_total = 0;
+                for(i = 0; i < ACST_COUNT; i++)
+                {
+                    acst_hsum[i] = 0;
+                    acst_hmax[i] = 0;
+                    acst_worst_us[i] = 0;
+                }
+            }
+        }
+    }
+    for(i = 0; i < ACST_COUNT; i++)
+    {
+        acst_prev_us[i] = acst_frame_us[i];
+        acst_frame_us[i] = 0;
+    }
+    acst_prev_total = total;
+
+    if(acst_pend_cpu_ms)
+    {
+        static unsigned dumps;
+        char line[512];
+        int n;
+
+        if(dumps++ < 120)
+        {
+            n = snprintf(line, sizeof(line),
+                         "ACPS3-HITF f=%u cpu=%ums sum=%ums out=%ums",
+                         (unsigned)(ps3gl_frame_index() - 1u), acst_pend_cpu_ms,
+                         (unsigned)(total / 1000u),
+                         (unsigned)((acst_pend_cpu_ms * 1000u > total)
+                                        ? (acst_pend_cpu_ms * 1000u - total) / 1000u
+                                        : 0u));
+            for(i = 0; i < ACST_COUNT && n > 0 && n < (int)sizeof(line) - 24; i++)
+                if(acst_prev_us[i] >= 500u)
+                    n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%.1f",
+                                  acst_name[i], (double)acst_prev_us[i] / 1000.0);
+            acps3_bootlogf("%s\n", line);
+        }
+        acst_pend_cpu_ms = 0;
+    }
+}
+
+/* W8-R27: src/ps3video.c calls this with the CPU time it measured for the frame
+ * it just presented; the ACPS3-HITF line itself is printed by acst_frame_close()
+ * on the next `entry` mark, when the same frame's passes are complete.  `sum` is
+ * what the passes account for and `out` is the part no pass can see -- a stall in
+ * an interrupt handler, a syscall in the loop tail, a frame that was never drawn.
+ * If out is large, the time is outside the marked region and the next step is to
+ * mark that region, not to optimise a pass. */
+extern "C" void acps3_hitch_dump(unsigned cpu_ms)
+{
+    acst_pend_cpu_ms = cpu_ms ? cpu_ms : 1u;
+}
+
+/* R66: scope-timer table (ps3prof.h).  Per window: sum of microseconds, calls, worst single call. */
+static const char *const acprof_name[PF_COUNT] = {
+    "sleeps", "syncent", "physframe", "weaponstate", "shoot", "bounceents",
+    "otherplayers", "gets2c", "bots", "bot_items", "bot_ai", "bot_move", "bot_sendinfo",
+    "movelocal", "c2sinfo", "phys_step", "serverslice", "waypoints",
+    "raytable", "mapmodels_loop", "rendermodel", "loadmodel", "isoccluded_mdl", "model_render", "model_shadow",
+    "renderclients", "renderentities", "bounceents_draw", "hudgun", "endbatches",
+    "mdl_occluded", "w_occ", "w_cells"
+};
+static uint32_t acprof_us[PF_COUNT], acprof_calls[PF_COUNT], acprof_max[PF_COUNT];
+void acps3_prof_add(int id, unsigned us)
+{
+    if(id < 0 || id >= PF_COUNT) return;
+    acprof_us[id] += us; acprof_calls[id]++;
+    if(us > acprof_max[id]) acprof_max[id] = us;
+}
+void acps3_prof_count(int id, unsigned n)
+{
+    if(id < 0 || id >= PF_COUNT) return;
+    acprof_calls[id] += n;
+}
+extern void acps3_prof_model_report(unsigned frames);   /* rendermodel.cpp */
+
+static void acprof_report(unsigned frames)
+{
+    char line[480];
+    int n = 0, i, part = 0;
+    if(!frames) return;
+    n = snprintf(line, sizeof(line), "ACPS3-PROF n=%u", frames);
+    for(i = 0; i < PF_COUNT; i++)
+    {
+        if(!acprof_calls[i]) continue;
+        if(n > (int)sizeof(line) - 64)
+        {
+            acps3_bootlogf("%s\n", line);
+            n = snprintf(line, sizeof(line), "ACPS3-PROF n=%u part=%d", frames, ++part);
+        }
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%.2f|%.1f|%.1f", acprof_name[i],
+                      (double)acprof_us[i] / (1000.0 * (double)frames),
+                      (double)acprof_calls[i] / (double)frames,
+                      (double)acprof_max[i] / 1000.0);
+    }
+    acps3_bootlogf("%s\n", line);
+    for(i = 0; i < PF_COUNT; i++) acprof_us[i] = acprof_calls[i] = acprof_max[i] = 0;
+    /* r96: immediate GL_QUADS merge: blocks appended to a pending one, merged draws issued, quads in them */
+    acps3_bootlogf("ACPS3-IMMMERGE n=%u on=%d appends/f %.1f merged-draws/f %.1f quads/f %.1f\n", frames, ps3gl_imm_merge,
+                   (double)ps3gl_merge_appends / frames, (double)ps3gl_merge_batches / frames, (double)ps3gl_merge_quads / frames);
+    ps3gl_merge_appends = ps3gl_merge_batches = ps3gl_merge_quads = 0;
+    acps3_prof_model_report(frames);
+}
+
+static void acst_report(void)
+{
+    int i;
+    char line[512];
+    int n;
+
+    if(++acst_frames < ACST_PASS_EVERY) return;
+    {
+        uint32_t total = 0;
+        for(i = 0; i < ACST_COUNT; i++) total += acst_us[i];
+        n = snprintf(line, sizeof(line), "ACPS3-PASS n=%u frame=%.1fms ov=%u",
+                     (unsigned)acst_frames,
+                     (double)total / (1000.0 * (double)acst_frames),
+                     (unsigned)acst_over);
+    }
+    for(i = 0; i < ACST_COUNT && n > 0 && n < (int)sizeof(line) - 24; i++)
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%.1f",
+                      acst_name[i], (double)acst_us[i] / (1000.0 * (double)acst_frames));
+    acps3_bootlogf("%s\n", line);
+    acprof_report(acst_frames);
+    for(i = 0; i < ACST_COUNT; i++) acst_us[i] = 0;
+    acst_frames = 0;
+}
+
+/* W8-R24: the main-loop stages in src/main.cpp mark through this.  A no-op on the
+   host build, where the PS3 frame loop does not exist. */
+void acps3_pass_mark(const char *s)
+{
+    acst_mark(s);
+}
+
+/* W8-R20j: file-scope trace usable outside gl_drawframe() (drawreflection) */
+#define PS3TRF(s) do { if(acps3_trace) acps3_bootlogf("ACPS3-TR %s f=%u\n", s, (unsigned)ps3gl_frame_index()); acst_mark(s); } while (0)
+#else
+#define PS3TRF(s) ((void)0)
 #endif
 
 bool hasTE = false, hasMT = false, hasMDA = false, hasDRE = false, hasstencil = false, hasST2 = false, hasSTW = false, hasSTS = false, hasAF;
@@ -512,7 +921,7 @@ void renderaboveheadicon(playerent *p)
     static Texture *tex = NULL;
     if(!tex) tex = textureload("packages/misc/com.png");
     float s = aboveheadiconsize/100.0f;
-    quad(tex->id, vec(s/2.0f, 0.0f, s), vec(s/-2.0f, 0.0f, 0.0f), 0.0f, 0.0f, 1.0f, 1.0f);
+    quad(ps3_texid(tex), vec(s/2.0f, 0.0f, s), vec(s/-2.0f, 0.0f, 0.0f), 0.0f, 0.0f, 1.0f, 1.0f);
     glDisable(GL_BLEND);
     glPopMatrix();
 }
@@ -570,7 +979,18 @@ float dynfov()
 {
     bool isscoped = player1->weaponsel->type == GUN_SNIPER && ((sniperrifle *)player1->weaponsel)->scoped;
     bool useremote = spectfovremote && camera1 != player1 && camera1->type == ENT_PLAYER && ((playerent *)camera1)->ffov && ((playerent *)camera1)->scopefov;
-    if(camera1 != player1 && camera1->type < ENT_CAMERA) isscoped = ((playerent *)camera1)->scoping;
+    if(camera1 != player1 && camera1->type < ENT_CAMERA)
+    {
+        /* upstream bug: the followed player's scoping flag can outlive the sniper rifle
+           (a remote weapon change runs ondeselecting on the new weapon, not the sniper), so
+           the spectator stayed zoomed after the player swapped weapons.  Only a sniper scopes. */
+        playerent *cp = (playerent *)camera1;
+        isscoped = cp->scoping && cp->weaponsel && cp->weaponsel->type == GUN_SNIPER;
+#ifdef PS3
+        static int stale = 0, stale_logged = 0;
+        if(cp->scoping && !isscoped && ++stale >= stale_logged * 2 + 1) { stale_logged = stale; acps3_bootlogf("ACPS3-SCOPEFIX stale scope ignored n=%d gun=%d\n", stale, cp->weaponsel ? cp->weaponsel->type : -1); }
+#endif
+    }
     if(isscoped) return (float) (useremote ? ((playerent *)camera1)->scopefov : scopefov);
     else if(player1->isspectating()) return (float)(useremote ? ((playerent *)camera1)->ffov : spectfov);
     else return (float)fov;
@@ -734,8 +1154,10 @@ VAR(reflectclip, 0, 3, 100);
  * console (`/waterreflect 1`) or a config, and the desktop/control build keeps
  * upstream's default of 1 -- the parity comparison for everything *else* in the
  * frame is taken with the reflection off on neither side, see
- * build-ps3-logs/w8s1/REPORT.md. */
-VARP(waterreflect, 0, 0, 1);
+ * build-ps3-logs/w8s1/REPORT.md.
+ * r103: the reflection pass only draws a wavy blue texture on the console, so it is off and
+ * no longer settable (removed from the video menu at the owner's request). */
+VARP(waterreflect, 0, 0, 0);
 #else
 VARP(waterreflect, 0, 1, 1);
 #endif
@@ -799,6 +1221,7 @@ void drawreflection(float hf, int w, int h, float changelod, bool refract)
     }
 #endif
 
+    PS3TRF("refr-enter");
     if(!refract) glCullFace(GL_BACK);
     glViewport(0, 0, size, size);
     glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
@@ -807,6 +1230,7 @@ void drawreflection(float hf, int w, int h, float changelod, bool refract)
 
     render_world(camera1->o.x, camera1->o.y, refract ? camera1->o.z : hf, changelod,
             (int)camera1->yaw, (refract ? 1 : -1)*(int)camera1->pitch, dynfov(), fovy, size, size);
+    PS3TRF("refr-world");
 
     setupstrips();
 
@@ -845,13 +1269,18 @@ void drawreflection(float hf, int w, int h, float changelod, bool refract)
     setuptmu(0, "T * P x 2");
 
     renderstrips();
+    PS3TRF("refr-strips");
+    PROFPHASE(5);
     rendermapmodels();
     renderentities();
     renderclients();
+    PROFPHASE(6);
+    PS3TRF("refr-models");
 
     resettmu(0);
 
     render_particles(-1);
+    PS3TRF("refr-particles");
 
     if(refract) glLoadIdentity();
     glMatrixMode(GL_PROJECTION);
@@ -885,11 +1314,39 @@ void drawreflection(float hf, int w, int h, float changelod, bool refract)
     glDisable(GL_SCISSOR_TEST);
 
     glBindTexture(GL_TEXTURE_2D, refract ? refracttex : reflecttex);
+#ifdef PS3
+    /* R60 diagnostic: is the mirror render itself producing pixels, before the copy?
+     * Reads the size x size viewport the mirror was drawn into, on the first 3
+     * reflection frames only (glReadPixels stalls the GPU). */
+    {
+        static int r60_frames = 0;
+        static unsigned char r60_buf[512*512*3];
+        if(r60_frames < 3 && size <= 512)
+        {
+            r60_frames++;
+            glReadPixels(0, 0, size, size, GL_RGB, GL_UNSIGNED_BYTE, r60_buf);
+            unsigned long long sum = 0; int n = 0, nonblack = 0, blue = 0;
+            for(int yy = 0; yy < size; yy += 4) for(int xx = 0; xx < size; xx += 4)
+            {
+                const unsigned char *p = r60_buf + (yy*size + xx)*3;
+                int lum = (p[0] + p[1] + p[2]) / 3;
+                sum += lum; n++;
+                if(lum > 4) nonblack++;
+                if(p[2] > p[0] + 40 && p[2] > p[1] + 20) blue++;
+            }
+            acps3_bootlogf("ACPS3-R60 mirror size=%d scissor sx=%d sy=%d sw=%d sh=%d mean=%.1f nonblack=%d%% bluish=%d%% (samples %d)\n",
+                size, sx, sy, sw, sh, n ? double(sum)/n : 0.0, n ? nonblack*100/n : 0, n ? blue*100/n : 0, n);
+        }
+    }
+#endif
+    PS3TRF("refr-copy-pre");
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, sx, sy, sx, sy, sw, sh);
+    PS3TRF("refr-copy-post");
 
     glDisable(GL_TEXTURE_2D);
 
     reflecting = refracting = false;
+    PS3TRF("refr-done");
 }
 
 bool minimap = false, minimapdirty = true;
@@ -1912,10 +2369,65 @@ static void ps3gl_probe_overlay()
 }
 #endif
 
+#ifdef PS3
+/* r104: FXAA on the world frame (the HUD is drawn after it and stays sharp).  The frame
+ * is copied GPU-side into a screen-sized texture (ps3gl_fxaa_grab) and drawn back over
+ * itself through ac_fp_fxaa.fcg. */
+VARP(fxaa, 0, 0, 1);
+static GLuint ps3_fxaa_tex = 0;
+static int ps3_fxaa_w = 0, ps3_fxaa_h = 0;
+static void ps3_fxaa_pass()
+{
+    if(!fxaa) return;
+    if(!ps3_fxaa_tex || ps3_fxaa_w != screenw || ps3_fxaa_h != screenh)
+    {
+        if(!ps3_fxaa_tex) glGenTextures(1, &ps3_fxaa_tex);
+        glBindTexture(GL_TEXTURE_2D, ps3_fxaa_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, screenw, screenh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        ps3_fxaa_w = screenw; ps3_fxaa_h = screenh;
+        acps3_bootlogf("ACPS3-FXAA: source texture %dx%d\n", screenw, screenh);
+    }
+    if(!ps3gl_fxaa_grab(ps3_fxaa_tex)) return;
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity(); glOrtho(0, screenw, screenh, 0, -1, 1);
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+    glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glDisable(GL_BLEND); glDisable(GL_FOG); glDisable(GL_CULL_FACE);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, ps3_fxaa_tex);
+    ps3gl_prog_force = 15;   // PS3GL_PROG_FXAA
+    glColor4ub(screenw/8, screenh/8, 0, 255);
+    glBegin(GL_TRIANGLE_STRIP);
+    glTexCoord2f(0, 0); glVertex2f(0, 0);
+    glTexCoord2f(1, 0); glVertex2f(screenw, 0);
+    glTexCoord2f(0, 1); glVertex2f(0, screenh);
+    glTexCoord2f(1, 1); glVertex2f(screenw, screenh);
+    glEnd();
+    ps3gl_flush_imm();
+    ps3gl_prog_force = -1;
+    glColor4ub(255, 255, 255, 255);
+    glDepthMask(GL_TRUE); glEnable(GL_DEPTH_TEST);
+    glMatrixMode(GL_PROJECTION); glPopMatrix();
+    glMatrixMode(GL_MODELVIEW); glPopMatrix();
+}
+#endif
+
 void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
 {
 #if defined(PS3) && PS3_FRAMESTATS
     unsigned long long ps3perf_start = acps3_microseconds();
+#endif
+#ifdef PS3
+    ps3gl_imm_merge = acps3_dbg_immmerge;   /* r96 */
+#endif
+#ifdef PS3
+    /* W8-R20: pass-level trace for the first 200 frames */
+    const unsigned int tr_f = ps3gl_frame_index();
+#define PS3TR(s) do { if(acps3_trace) acps3_bootlogf("ACPS3-TR df f=%u %s\n", tr_f, s); acst_mark(s); } while (0)
+#else
+#define PS3TR(s) ((void)0)
 #endif
 #ifdef PS3
     /* The HUD, the menus, the console and the scoreboard are all drawn in AC's
@@ -1948,15 +2460,40 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     }
 #endif
     extern int mapoverride_nostencilshadows, mapoverride_nowaterreflect;
+#ifdef PS3
+    /* W8-R20k: the stencil-shadow path (shadow.cpp -> vertmodel
+     * genshadowvolume() -> modelcache) is what wedged the render thread on
+     * hardware: with it enabled the console froze after 1-215 frames at 20-30
+     * fps in genshadowvolume()/rendershadowtiles(), every time with the FIFO
+     * drained (put == get) and no fault line.  The allocator hardening below
+     * removed the corrupt-pointer part of it, and the remaining stall is inside
+     * AC's software shadow-volume caches.  The engine has a second, cheaper
+     * shadow model (the dynamic blob shadows drawn from rendermodel) that does
+     * not use those caches at all, so the console build uses that until the
+     * volume path is fixed -- see build-ps3-logs/w8p/r20/README.md. */
+    effective_stencilshadow = 0;
+#else
     effective_stencilshadow = mapoverride_nostencilshadows && !ignoreoverride_nostencilshadows ? 0 : stencilshadow;
+#endif
     bool effective_waterreflect = waterreflect && !editmode && (!mapoverride_nowaterreflect || ignoreoverride_nowaterreflect);
 
+    PS3TR("entry");          /* also closes the previous frame's per-pass totals */
+#ifdef PS3
+    acst_frame_close();      /* W8-R24: ACPS3-HITP/HITW overrun-frame attribution */
+#endif
     dodynlights();
+    PS3TR("dodynlights");
     drawminimap(w, h);
+    PS3TR("drawminimap");
 
     recomputecamera();
+    PS3TR("cam");
 
+#ifdef PS3
+    aspect = ps3video_aspect();   /* r94: 1280/1440/1600x1080 are shown 16:9 */
+#else
     aspect = float(w)/h;
+#endif
     fovy = 2*atan2(tan(float(dynfov())/2*RAD), aspect)/RAD;
 
     float hf = waterlevel - 0.3f;
@@ -2016,15 +2553,70 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     transplayer();
     readmatrices();
     ps3gl_matrix_probe(w, h);   /* W8-M: host control and console print the same line */
+    PS3TR("mats");
 
+    /* W10-R51: the mirror pass is a full second scene draw.  It was gated only on
+     * "some floor is below the water level in view" (wx1 >= 0), so ac_africa
+     * (no water) paid ~11 ms a frame for it.  Now it also needs the on-screen
+     * water rectangle to cover at least `reflmin` percent of the screen
+     * (cfg key; 0 = upstream behaviour).  Transitions are logged. */
+    bool reflected = false;
     if(!underwater && effective_waterreflect)
     {
         extern int wx1;
         if(wx1>=0)
         {
-            if(reflectscissor) calcwaterscissor();
-            drawreflection(hf, w, h, changelod, false);
-            if(waterrefract) drawreflection(hf, w, h, changelod, true);
+            extern float wsx1, wsy1, wsx2, wsy2;
+            extern int wsvisible;
+            calcwaterscissor();
+            /* NDC area 4 = 100%.  W10-R53b: a rectangle with no corner in front of
+             * the camera (wsvisible 0) is not on screen, whatever the full-screen
+             * fallback says, and a clipped rectangle with no overlap has no area. */
+            float dx = wsx2-wsx1, dy = wsy2-wsy1;
+            float areapct = (wsvisible && dx > 0 && dy > 0) ? 25.0f*dx*dy : 0.0f;
+#ifdef PS3
+            int minpct = acps3_dbg_reflmin;
+#else
+            int minpct = 0;
+#endif
+            bool go = minpct<=0 || areapct>=minpct;
+#ifdef PS3
+            static int s_refl_state = -1;
+            if(go != s_refl_state)
+            {
+                acps3_bootlogf("[ps3] water reflect %s: area %d%% min %d%% waterreflect %d\n",
+                    go ? "on" : "skipped", (int)areapct, minpct, waterreflect);
+                s_refl_state = go;
+            }
+#endif
+            if(go)
+            {
+#ifdef PS3
+                unsigned long long r0 = acps3_microseconds();
+#endif
+                PS3TR("refl-pre");
+                drawreflection(hf, w, h, changelod, false);
+                PS3TR("refl-done");
+                if(waterrefract) drawreflection(hf, w, h, changelod, true);
+                PS3TR("refl-post");
+                reflected = true;
+#ifdef PS3
+                /* W10-R53d: cost of the mirror pass per frame, logged every 120 frames */
+                {
+                    static unsigned long long s_us = 0, s_max = 0;
+                    static int s_n = 0;
+                    unsigned long long dt = acps3_microseconds() - r0;
+                    s_us += dt;
+                    if(dt > s_max) s_max = dt;
+                    if(++s_n >= 120)
+                    {
+                        acps3_bootlogf("ACPS3-REFL n=%d mirror avg=%.2fms max=%.2fms\n",
+                            s_n, (double)s_us/(1000.0*s_n), (double)s_max/1000.0);
+                        s_us = 0; s_max = 0; s_n = 0;
+                    }
+                }
+#endif
+            }
         }
     }
 
@@ -2040,22 +2632,28 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
      * whatever the sky pass does not cover is the map's fog colour, exactly as
      * it is when the camera is outside the map.  */
 #ifdef PS3
-    const GLbitfield clearmask = GL_COLOR_BUFFER_BIT;
+    /* r98: `clrskip=1` goes back to upstream's rule inside the map (outside, still clear).  Only
+       valid if the world + sky now cover every pixel; checked in OBS for leftovers before use */
+    const GLbitfield clearmask = acps3_dbg_clrskip && !outsidemap(camera1) ? 0 : GL_COLOR_BUFFER_BIT;
 #else
     const GLbitfield clearmask = outsidemap(camera1) ? GL_COLOR_BUFFER_BIT : 0;
 #endif
     glClear(clearmask | GL_DEPTH_BUFFER_BIT | (effective_stencilshadow && hasstencil && stencilbits >= 8 ? GL_STENCIL_BUFFER_BIT : 0));
+    PS3TR("clear");
 
     glEnable(GL_TEXTURE_2D);
 
     resetcubes();
 
+    PS3TR("pre-world");
     render_world(camera1->o.x, camera1->o.y, camera1->o.z, changelod,
             (int)camera1->yaw, (int)camera1->pitch, dynfov(), fovy, w, h);
+    PS3TR("world");
 
     setupstrips();
 
     renderstripssky();
+    PS3TR("sky");
 
     glLoadIdentity();
     glRotatef(camera1->pitch, -1, 0, 0);
@@ -2064,8 +2662,23 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     glColor3f(1, 1, 1);
     glDisable(GL_FOG);
     glDepthFunc(GL_GREATER);
+#ifdef PS3
+    ps3video_zstats_mark(0);
+    {
+        extern int ps3_sky_any, ps3_sky_full, ps3_sky_rect[4];
+        const bool sel = acps3_skysel_on(), scis = sel && ps3_sky_any && !ps3_sky_full;
+        if(scis) { glEnable(GL_SCISSOR_TEST); glScissor(ps3_sky_rect[0], ps3_sky_rect[1], ps3_sky_rect[2], ps3_sky_rect[3]); }
+        if(!sel || ps3_sky_any) draw_envbox(fog*4/3);   // no sky strips: GREATER against the cleared 1.0 passes nowhere
+        if(scis) glDisable(GL_SCISSOR_TEST);
+    }
+#else
     draw_envbox(fog*4/3);
+#endif
     glDepthFunc(GL_LESS);
+#ifdef PS3
+    ps3video_zstats_mark(1);
+#endif
+    PS3TR("envbox");
     fixresizedscreen();
     glEnable(GL_FOG);
 
@@ -2074,6 +2687,10 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     setuptmu(0, "T * P x 2");
 
     renderstrips();
+#ifdef PS3
+    ps3video_zstats_mark(2);
+#endif
+    PS3TR("strips");
     ps3gl_ndc_probe(w, h);
 #ifdef PS3
     /* W8-M: the texture census has to be taken *here*, between the world's
@@ -2086,40 +2703,60 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
 
     xtraverts = 0;
 
+    PROFPHASE(0);
     startmodelbatches();
-    rendermapmodels();
-    endmodelbatches();
+    { PROF(PF_MM_LOOP); rendermapmodels(); }
+    { PROF(PF_ENDBATCHES); endmodelbatches(); }
+    PS3TR("mapmodels");
 
+    PS3TR("pre-stencil");
     if(effective_stencilshadow && hasstencil && stencilbits >= 8) drawstencilshadows();
+    PS3TR("stencil");
 
+    PROFPHASE(1);
     startmodelbatches();
     rendereditentities();
     endmodelbatches();
+    PS3TR("editents");
 
+    PS3TR("pre-readdepth");
     readdepth(w, h, worldpos);
+    PS3TR("readdepth");
 
+    PROFPHASE(2);
     startmodelbatches();
-    renderclients();
-    endmodelbatches();
+    { PROF(PF_CLIENTS); renderclients(); }
+    { PROF(PF_ENDBATCHES); endmodelbatches(); }
+    PS3TR("clients");
 
+    PROFPHASE(3);
     startmodelbatches();
-    renderentities();
-    renderbounceents();
-    endmodelbatches();
+    { PROF(PF_ENTITIES); renderentities(); }
+    { PROF(PF_BOUNCEENTS); renderbounceents(); }
+    { PROF(PF_ENDBATCHES); endmodelbatches(); }
+    PS3TR("entities");
 
-    WaypointClass.Think();// Rick: Need to do here because of drawing the waypoints
-    
-    drawhudgun();
+    PS3TR("pre-waypoints");
+    { PROF(PF_WAYPOINTS); WaypointClass.Think(); }// Rick: Need to do here because of drawing the waypoints
+    PS3TR("waypoints");
+
+    PROFPHASE(4);
+    { PROF(PF_HUDGUN); drawhudgun(); }
+    PROFPHASE(6);
+    PS3TR("hudgun");
 
     resettmu(0);
 
     glDisable(GL_CULL_FACE);
 
     render_particles(curtime, PT_DECAL_MASK);
+    PS3TR("particles1");
 
-    int nquads = renderwater(hf, !effective_waterreflect || underwater ? 0 : reflecttex, !effective_waterreflect || !waterrefract || underwater ? 0 : refracttex);
+    int nquads = renderwater(hf, !reflected || underwater ? 0 : reflecttex, !reflected || !waterrefract || underwater ? 0 : refracttex);
+    PS3TR("water");
 
     render_particles(curtime, ~PT_DECAL_MASK);
+    PS3TR("particles2");
 
     glDisable(GL_FOG);
     glDisable(GL_TEXTURE_2D);
@@ -2143,7 +2780,12 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     if(ps3glprobe & 16) ps3gl_probe_grid("world ");
     if(ps3glprobe & 8) ps3gl_probe_hud_scan(0);
 #endif
+#ifdef PS3
+    ps3_fxaa_pass();
+#endif
+    PS3TR("pre-hud");
     gl_drawhud(w, h, int(curfps + 0.5f), nquads, verts.length(), underwater, elapsed);
+    PS3TR("hud");
 #ifdef PS3
     if(ps3glprobe & 8) ps3gl_probe_hud_scan(1);
 #endif
@@ -2218,6 +2860,37 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
         glClearColor(1, 0, 0, 1);
         if(!once) { once = 1; acps3_log("[ps3glprobe] end-of-frame clear: green, full surface\n"); }
     }
+#endif
+
+#ifdef PS3
+    /* W8-R19 hardware watchdog: one line a second (every PS3GL_HWDEBUG_FRAMES
+     * frames) into the boot log's files and UDP sink -- frame index, fps,
+     * vertex-ring drops, FIFO used/wraps, the RSX's put/get, the flip counters
+     * and the emitter tag of the pass that was running.
+     *
+     * The console build boots, plays at 60 fps and returns to the XMB ~10 s in
+     * with no fatal() line, so /dev_hdd0/tmp/acps3-boot.log stops at
+     * "mainloop reached": the last of these lines is the only record of what
+     * the machine was doing when it faulted.  It is placed after the HUD (the
+     * last thing a frame queues) and before the frame-stats line, so it
+     * describes a frame that was fully emitted.  See
+     * ps3gl_hwdebug_watchdog() in src/ps3gl/ps3gl_main.c for the field map and
+     * build-ps3-logs/w8p/r19/README.md for the hardware protocol. */
+    {
+        static unsigned int ps3wd_frame = 0;
+        /* W8-R25: `wf=0` in acps3-dbg.cfg turns this line off completely, which
+           is the cleanest experiment for the once-a-second stall that R24's log
+           showed on exactly the frames that write it. */
+        if (acps3_dbg_wf > 0 && ++ps3wd_frame % (unsigned)acps3_dbg_wf == 0)
+        {
+            /* Marked on both sides: whatever this costs lands in the "wd"
+               bucket instead of being smeared over "present" and "engine". */
+            acst_mark("wdpre");
+            ps3gl_hwdebug_watchdog();
+            acst_mark("wd");
+        }
+    }
+    acst_report();   /* W8-R23: one per-pass average line every 300 frames */
 #endif
 
 #if defined(PS3) && PS3_FRAMESTATS

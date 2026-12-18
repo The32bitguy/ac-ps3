@@ -434,6 +434,7 @@ extern Texture *textureload(const char *name, int clamp = 0, bool mipmap = true,
 extern Texture *lookuptexture(int tex, Texture *failtex = notexture, bool trydl = false);
 extern const char *gettextureslot(int i);
 extern bool reloadtexture(Texture &t);
+extern GLuint ps3_texid(Texture *t);   /* R64: name of a texture, queued for reload if evicted */
 extern void reloadtextures();
 extern bool loadskymap(bool reload);
 extern void *texconfig_copy();

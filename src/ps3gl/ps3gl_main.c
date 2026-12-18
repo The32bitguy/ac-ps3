@@ -4,6 +4,28 @@
 #include "ps3gl.h"
 #ifdef PS3
 #include "ps3platform.h"   /* acps3_bootlog(): the hardware boot trace */
+#include "ps3video.h"      /* ps3video_flip_*(): the watchdog's present side */
+#endif
+
+/* W9-R46: `trace=` in acps3-dbg.cfg (src/ps3platform.cpp) gates the per-frame
+ * report and its readbacks -- see report_wanted() below.  ps3platform.h already
+ * declares it for the console build; the host test builds (glshim_test,
+ * shot_test) have no cfg file and keep the historical cadence, which is what
+ * their expectations were written against. */
+#ifdef PS3
+extern int acps3_dbg_trace;
+#else
+static const int acps3_dbg_trace = 1;
+#endif
+
+/* W9-R50: `fullwrap=1` in acps3-dbg.cfg brings back the pre-R50 FIFO wrap (full
+ * drain + wait for the JUMP on every wrap).  The default, 0, wraps without
+ * draining -- see ps3gl_fifo_wrap().  The host test builds keep the old wrap,
+ * which is what their expectations were written against. */
+#ifdef PS3
+extern int acps3_dbg_fullwrap;
+#else
+static const int acps3_dbg_fullwrap = 1;
 #endif
 
 #include <stdio.h>
@@ -33,6 +55,46 @@ static uint32_t s_frame_index = 0;
  * exactly that, so the two agree. */
 static uint32_t s_ring_base = 4096u;
 
+/* W9-R50 non-draining wrap: after a wrap the RSX may still be executing the end
+ * of the previous lap while ps3gl already writes the new one from the base.
+ * s_lap_pending is 1 from the wrap until the RSX is seen inside the new lap
+ * (get <= put); s_seen_get caches the last `get` read while it was still in the
+ * old lap, so most batches need no control-register read at all. */
+static int      s_lap_pending;
+static uint32_t s_seen_get;
+
+/* W8-R22 hitch accounting (ps3platform's acps3_bootlogf() is declared in
+ * ps3platform.h, which the console build includes; the host test builds of this
+ * file only ever see the counters, never the log call). */
+extern unsigned long long acps3_microseconds(void);
+static uint32_t s_us_fence;      /* waiting for the vring segment fence   */
+static uint32_t s_us_wrap;       /* waiting for the RSX to take a JUMP    */
+static uint32_t s_us_drain;      /* waiting for the RSX to consume the FIFO */
+/* W8-R23: time spent inside ps3gl_wait_idle().  This is the wait that is NOT a
+ * FIFO wait -- it appears inside the frame (glCopyTexSubImage2D for the map
+ * texture / water mirror, glDeleteTextures, readbacks), so it has to be
+ * accounted separately or it hides inside "cpu". */
+static uint32_t s_us_idle;
+void ps3gl_note_idle_us(uint32_t us) { s_us_idle += us; }
+uint32_t ps3gl_idle_us(void) { return s_us_idle; }
+
+void ps3gl_wait_stats(uint32_t *fence_us, uint32_t *wrap_us, uint32_t *drain_us)
+{
+    if (fence_us) *fence_us = s_us_fence;
+    if (wrap_us)  *wrap_us  = s_us_wrap;
+    if (drain_us) *drain_us = s_us_drain;
+}
+
+int ps3gl_trace_on(void)
+{
+    return acps3_dbg_trace;
+}
+
+void ps3gl_wait_stats_reset(void)
+{
+    s_us_fence = s_us_wrap = s_us_drain = s_us_idle = 0;
+}
+
 /* Bounded waits on the RSX: 2000 x 50 us = 100 ms.  A FIFO that has not moved
  * by then is not going to, and waiting longer only turns a bad frame into a
  * multi-minute stall (R11 was that, at 100 us x 2000 per readback). */
@@ -44,12 +106,21 @@ gcmContextData *ps3gl_get_ctx(void)
     return ps3gl_ptr ? ps3gl_ptr->ctx : NULL;
 }
 
+/* W10-R58: stderr is the RPCS3 TTY only -- the console's /dev_hdd0/tmp/acps3-boot.log
+ * never sees it.  So every ps3gl_log() line (WARNING, TEX, ...) is also written
+ * to the boot log.  Earlier rounds read "no WARNING lines" as "no failures"; those
+ * lines never reached the file at all. */
 void ps3gl_log(const char *fmt, ...)
 {
+    char line[512];
     va_list args;
     va_start(args, fmt);
-    vfprintf(stderr, fmt, args);
+    vsnprintf(line, sizeof(line), fmt, args);
     va_end(args);
+    fputs(line, stderr);
+#ifdef PS3
+    acps3_bootlog(line);
+#endif
 }
 
 uint32_t ps3gl_frame_index(void)
@@ -275,7 +346,40 @@ void ps3gl_begin_frame(void)
     if (!ps3gl_ptr) return;
 
     ps3gl_flush_imm();
-    ps3gl_wait_idle(ps3gl.ctx);
+    /* W8-R22 (hitching): this used to be a full `ps3gl_wait_idle()`, i.e. the
+     * CPU blocked until the RSX had executed *every* command of the previous
+     * frame.  That removes all CPU/GPU overlap: frame time becomes
+     * cpu + gpu instead of max(cpu, gpu), and any frame whose GPU side runs
+     * long becomes a visible hitch.  The drain was only there to protect the
+     * vertex-ring segment about to be reused -- and that segment already
+     * carries a backend label the RSX writes once it is finished with it
+     * (ps3gl_end_frame(): rsxSetWriteBackendLabel on PS3GL_LABEL_VRING_SEGn).
+     * So wait on that label, bounded, and fall back to the old drain only if
+     * the fence never arrives (a missed fence must never let the ring be
+     * overwritten under the RSX). */
+#ifdef PS3GL_HOST_NULL
+    ps3gl_wait_idle(ps3gl.ctx);      /* host mirror: no labels, no RSX */
+#else
+    {
+        int seg = ps3gl.vring.cur_seg ^ 1;      /* the segment about to be taken */
+        volatile uint32_t *lab = (volatile uint32_t *)ps3gl.vring.fence_label[seg];
+        uint32_t want = ps3gl.vring.fence_val[seg];
+
+        if (lab && *lab != want) {
+            unsigned long long t0 = acps3_microseconds();
+            int spins = 0;
+            /* 1000 x 50 us = 50 ms: well past a 60 Hz frame, short enough that
+             * a broken fence cannot turn into a multi-second stall. */
+            while (*lab != want && spins < 1000) { usleep(50); spins++; }
+            s_us_fence += (uint32_t)(acps3_microseconds() - t0);
+            if (*lab != want) {
+                ps3gl_log("[ps3gl] WARNING: vring segment %d fence timed out "
+                          "(%u/%u), draining\n", seg, (unsigned)*lab, (unsigned)want);
+                ps3gl_wait_idle(ps3gl.ctx);
+            }
+        }
+    }
+#endif
     ps3gl_flush_deferred_texture_frees();
 
     /* Say what the frame that just finished put in the command buffer, in the
@@ -584,14 +688,20 @@ static void fifo_validate(void)
 static int fifo_wait_get(uint32_t target, const char *why)
 {
     gcmControlRegister *ctrl = gcmGetControlRegister();
+    unsigned long long t0;
     int waited = 0;
 
     if (!ctrl) return 0;
 
+    t0 = acps3_microseconds();
     while ((uint32_t)ctrl->get != target && waited < PS3GL_FIFO_WAIT_SPINS) {
         usleep(PS3GL_FIFO_WAIT_US);
         waited++;
     }
+    /* W8-R22: split the wait that shows up as hitching -- "wrap" is the JUMP
+     * handshake, "drain" is a full catch-up (both are ring-size dependent). */
+    if (why[0] == 'w') s_us_wrap  += (uint32_t)(acps3_microseconds() - t0);
+    else               s_us_drain += (uint32_t)(acps3_microseconds() - t0);
     if ((uint32_t)ctrl->get != target) {
         ps3gl_log("[ps3gl] WARNING: FIFO %s wait timed out: get=%u want=%u "
                   "put=%u (%u words in flight)\n", why,
@@ -602,6 +712,51 @@ static int fifo_wait_get(uint32_t target, const char *why)
     return 1;
 }
 #endif /* !PS3GL_HOST_NULL */
+
+/* W9-R50: before ps3gl writes up to `need_words` from the start of the buffer,
+ * make sure the RSX is not still reading that region from the previous lap.
+ * While the RSX is in the old lap, `get` is above the published `put`; once it
+ * has taken the JUMP, get <= put and everything ahead of `current` is free.
+ * Waits only as long as the RSX is actually inside the region (usually never). */
+static void fifo_wait_room(uint32_t need_words)
+{
+#ifndef PS3GL_HOST_NULL
+    gcmControlRegister *ctrl;
+    uint32_t need_bytes;
+    unsigned long long t0 = 0;
+    int waited = 0;
+
+    if (!s_lap_pending) return;
+    need_bytes = s_ring_base + need_words * 4u;
+    if (need_bytes < s_seen_get) return;     /* get only grows inside the old lap */
+
+    ctrl = gcmGetControlRegister();
+    if (!ctrl) return;
+    for (;;) {
+        uint32_t get = (uint32_t)ctrl->get;
+        uint32_t put = (uint32_t)ctrl->put;
+
+        if (get <= put) {                    /* the RSX took the JUMP */
+            s_lap_pending = 0;
+            break;
+        }
+        s_seen_get = get;
+        if (get > need_bytes) break;         /* still in the old lap, but past us */
+        if (waited >= PS3GL_FIFO_WAIT_SPINS) {
+            ps3gl.fifo.wrap_fail++;
+            ps3gl_log("[ps3gl] WARNING: FIFO room wait timed out: get=%u need=%u "
+                      "put=%u\n", (unsigned)get, (unsigned)need_bytes, (unsigned)put);
+            break;
+        }
+        if (!t0) t0 = acps3_microseconds();
+        usleep(PS3GL_FIFO_WAIT_US);
+        waited++;
+    }
+    if (t0) s_us_wrap += (uint32_t)(acps3_microseconds() - t0);
+#else
+    (void)need_words;
+#endif
+}
 
 /* Wait until the RSX has executed everything published so far. */
 int ps3gl_fifo_drain(void)
@@ -658,6 +813,50 @@ void ps3gl_fifo_wrap(void)
 
     rsxFlushBuffer(ctx);
     put = (uint32_t)ctrl->put;
+
+    if (!acps3_dbg_fullwrap) {
+        /* W9-R50: wrap without draining.  The pre-R50 wrap waited for the RSX to
+         * execute everything queued and then again for it to reach the base,
+         * which on the console was 5-7 ms of CPU idle per heavy frame (the
+         * ACPS3-HITCH `drain`) with ~14 wraps a frame on the 28 KiB SDK FIFO: CPU
+         * and RSX never overlapped.  Here the JUMP is written and `put` moved to
+         * the base exactly as before, but nobody waits: fifo_wait_room() (called
+         * by the guard before every group) only stalls while the RSX is still
+         * reading the region about to be overwritten.
+         *
+         * One wait is still needed: if the RSX has not started this lap yet
+         * (get == base while commands are queued), setting put = base would read
+         * as "nothing queued" and the lap would never run. */
+        unsigned long long t0 = 0;
+        int waited = 0;
+
+        while ((uint32_t)ctrl->get == s_ring_base && put != s_ring_base) {
+            if (waited >= PS3GL_FIFO_WAIT_SPINS) {
+                ps3gl.fifo.wrap_fail++;
+                return;                      /* leave current alone, as before */
+            }
+            if (!t0) t0 = acps3_microseconds();
+            usleep(PS3GL_FIFO_WAIT_US);
+            waited++;
+        }
+        if (t0) s_us_wrap += (uint32_t)(acps3_microseconds() - t0);
+
+        rsxSetJumpCommand(ctx, s_ring_base);
+        __sync_synchronize();                /* JUMP word visible before put moves */
+        ctrl->put = s_ring_base;             /* the wrap signal */
+
+        ctx->current = ctx->begin;
+        s_lap_pending = 1;
+        s_seen_get = 0;
+        ps3gl.fifo.wraps++;
+        ps3gl.fifo.last_used = 0;
+        ps3gl.fifo.validated = 0;
+        ps3gl.fifo.peak_used = 0;
+        if (ps3gl.fifo.wraps <= 4u || (ps3gl.fifo.wraps % 128u) == 0u)
+            ps3gl_log("[ps3gl] FIFO: wrap %u (no drain), byte %u -> base %u\n",
+                      (unsigned)ps3gl.fifo.wraps, (unsigned)put, (unsigned)s_ring_base);
+        return;
+    }
 
     if ((uint32_t)ctrl->get != put && !ps3gl_fifo_drain()) {
         /* The RSX stopped consuming.  Do not move `current`: leaving the stream
@@ -792,6 +991,11 @@ void ps3gl_fifo_guard(const char *emitter)
         ps3gl_fifo_flush(emitter);
     }
 
+    /* W9-R50: after a non-draining wrap, the group about to be written must not
+     * land on commands the RSX has not read yet (previous lap). */
+    if (!acps3_dbg_fullwrap)
+        fifo_wait_room(ps3gl_fifo_used() + reserve);
+
 #if PS3GL_FIFO_DUMP
     /* First frame only, bounded: the emitter lineage of the very first in-world
      * frame is the forensic record a freeze needs, and 48 lines is cheap. */
@@ -810,10 +1014,18 @@ void ps3gl_fifo_guard(const char *emitter)
  * the ones a map load goes through, and a vanish happens in them; after that a
  * sample every 60 frames is enough to show the steady state is still drawing.
  * ps3gl_submit() uses the same predicate to decide whether to collect the
- * vertex bbox, so the scan costs nothing on the frames nobody reads. */
+ * vertex bbox, and ps3gl_end_frame() whether to take the three 1x1
+ * glReadPixels() samples, so this one answer also decides what the frame pays.
+ *
+ * W9-R46: `trace=0` (the default, see ps3platform.cpp) makes this return 0 on
+ * every frame -- no report lines, no bbox scan, no readbacks.  The readbacks are
+ * the expensive part: glReadPixels() drains the RSX FIFO, and the hardware
+ * measured 38 ms of CPU stall on every frame%60==0 (ACPS3-HITCH cpu=38ms
+ * fence=0 wrap=0 drain<=1 idle=2).  `trace=1` restores the pre-R46 behaviour
+ * exactly.  The ACPS3-WD line is acps3_dbg_wf's and is not affected. */
 static int report_wanted(uint32_t frame)
 {
-    return frame <= 24u || (frame % 60u) == 0u;
+    return acps3_dbg_trace ? (frame <= 24u || (frame % 60u) == 0u) : 0u;
 }
 
 void ps3gl_fifo_report(void)
@@ -993,6 +1205,143 @@ void ps3gl_fifo_report(void)
     else
         ps3gl.fifo.say = 0;
 }
+
+/* ======================================================================== */
+/* W8-R19 hardware watchdog                                                 */
+/* ======================================================================== */
+#ifdef PS3
+/* One boot-log line every PS3GL_HWDEBUG_FRAMES rendered frames -- once a second
+ * while the frame loop runs -- from src/rendergl.cpp:gl_drawframe().
+ *
+ * Why this exists: the client boots on HEN hardware, renders the game at 60 fps
+ * and then returns to the XMB about ten seconds in, and
+ * /dev_hdd0/tmp/acps3-boot.log stops at "mainloop reached" with no fatal()
+ * line.  That is a hard fault, not an orderly exit: nothing after it is ever
+ * written, so the last watchdog line is the only evidence of what the machine
+ * was doing when it died -- and of which counter had moved.
+ *
+ * What each field answers:
+ *
+ *   f      frame index (ps3gl_frame_index()).  Not advancing on the line before
+ *          the return means the frame loop stopped, not just the RSX.
+ *   t      ms since platform init (acps3_millis()).
+ *   <n>fps frames per second over the last PS3GL_HWDEBUG_FRAMES frames: 60 is
+ *          healthy, a slide from 60 is the stall starting.
+ *   vr     vertex-ring head / segment capacity, then peak head, in BYTES
+ *          (ps3gl.vring.head is a byte offset into the segment).  A head at the
+ *          capacity is W8-S6's ring overflow.
+ *   dr/ov/ms   carves refused (count / segment full / RSX offset misaligned).
+ *   fi     command FIFO used / capacity, in WORDS, and peak used: `used` ==
+ *          capacity on the line before the fault is the W6-A2 wrap path with
+ *          nothing left to emit into.
+ *   wr/wf  FIFO wraps and failed wraps this frame: ~14/frame on the SDK's
+ *          7168-word ring, 0-1 with the 1 MiB ring this round asks for.  If
+ *          `wr` is still ~14 the FIFO request did not take.
+ *   put/get   the RSX's own write/read pointers (gcmControlRegister).  put ==
+ *          get and both frozen across two lines means the RSX stopped
+ *          consuming, which is exactly what the wrap's "wait for get == base"
+ *          looks like from outside.
+ *   fp     flips completed / total, and ms spent waiting for a free colour
+ *          buffer.  Separates "the RSX stopped" from "the display/flip stopped".
+ *   em     emitter tag of the last FIFO group (ps3gl_fifo_trace()), i.e. which
+ *          pass was running: a fault during water/reflect reads differently
+ *          from one during the world pass.
+ *
+ * Everything here is our own counters plus one gcmControlRegister peek: no
+ * allocation, no lock, nothing that can fail on its own. */
+void ps3gl_hwdebug_watchdog(void)
+{
+    static uint32_t last_ms;
+    uint32_t now, dt, fps = 0;
+    gcmControlRegister *ctrl;
+    uint32_t put = 0, get = 0;
+    uint32_t pmin = 0, pmax = 0, pover = 0, pn = 0;
+    uint32_t pb[4] = { 0, 0, 0, 0 };
+    static uint32_t last_flips, last_skipped;
+    uint32_t sk = 0;
+
+    if (!ps3gl_ptr) return;
+
+    now = acps3_millis();
+    dt  = now - last_ms;
+    last_ms = now;
+    if (dt)
+    {
+        /* W8-R25: the cadence is a runtime value now (acps3-dbg.cfg wf=N).
+         *
+         * W8-R28: fps is now measured, not derived from the cadence.  With
+         * `vsync=0` frames are dropped before they are drawn (and so before
+         * ps3gl_begin_frame(), which is where this runs), so "60 calls ago"
+         * is no longer 60 display frames ago and the old estimate would have
+         * reported a fixed 60 whatever the loop did.  Counting the flips that
+         * actually completed against wall clock gives the presented rate, and
+         * `sk` gives the rest of the loop's rate. */
+        uint32_t flips = ps3video_flip_count();
+        uint32_t df = flips - last_flips;
+        last_flips = flips;
+        fps = (df * 1000u + dt / 2u) / dt;
+        sk  = ps3video_frames_skipped() - last_skipped;
+        last_skipped += sk;
+    }
+
+    /* W8-R25: `ctrl=0` in acps3-dbg.cfg skips the register read, so a session
+       can tell whether the once-a-second 30-60 ms stall is this line's
+       gcmGetControlRegister()/fprintf path or something else entirely. */
+    ctrl = acps3_dbg_ctrl ? gcmGetControlRegister() : NULL;
+    if (ctrl) {
+        put = (uint32_t)ctrl->put;
+        get = (uint32_t)ctrl->get;
+    }
+
+    /* W8-R25: pacing of the window just ended (min/max interval, and how many
+       intervals were longer than one 60 Hz slot).  This is the number that says
+       whether the player's "hitch" is a long frame or an uneven one. */
+    ps3video_pace_stats(&pmin, &pmax, &pover, &pn, pb);
+
+    acps3_bootlogf("ACPS3-WD f=%u t=%ums %ufps | vr %u/%u pk %u dr %u ov %u ms %u | "
+                   "fi %u/%u pk %u wr %u wf %u put %u get %u | fp %u/%u w %u sk %u | "
+                   "dc %u v %u mb %u | pace %u/%u/%u of %u [%u %u %u %u] | em %s\n",
+                   (unsigned)ps3gl_frame_index(), (unsigned)now, (unsigned)fps,
+                   (unsigned)ps3gl.vring.head,
+                   (unsigned)ps3gl.vring.seg_capacity,
+                   (unsigned)ps3gl.vring.peak_head,
+                   (unsigned)ps3gl.vring.drops,
+                   (unsigned)ps3gl.vring.overflow,
+                   (unsigned)ps3gl.vring.misaligned,
+                   (unsigned)ps3gl_fifo_used(),
+                   (unsigned)ps3gl.fifo.capacity,
+                   (unsigned)ps3gl.fifo.peak_used,
+                   (unsigned)ps3gl.fifo.wraps,
+                   (unsigned)ps3gl.fifo.wrap_fail,
+                   (unsigned)put, (unsigned)get,
+                   (unsigned)ps3video_flip_count(),
+                   (unsigned)ps3video_flip_wait_count(),
+                   (unsigned)(ps3video_flip_wait_us() / 1000u),
+                   /* W8-R28: frames this window did not draw because every
+                      colour buffer was still the RSX's.  With `vsync=0` (the
+                      default) this is the lead the loop runs at: 0 means it is
+                      exactly display-paced, and roughly (loop fps - 60) means it
+                      is dropping that many frames per second to stay free. */
+                   (unsigned)sk,
+                   /* W8-R24: this frame's draw calls (batches), vertices and
+                      largest single batch.  They answer what the W8-R23 census
+                      could not: is a 6 ms "strips" / 3 ms "models" pass slow
+                      because of the geometry, or because it issues hundreds of
+                      small batches?  dc in the hundreds with v in the thousands
+                      is call-bound (merge the batches); dc in the tens with v in
+                      the tens of thousands is bus-bound (the RSX, not the PPE).
+                      ps3gl.stats is per frame, reset by ps3gl_begin_frame(), and
+                      this line is emitted at the end of the frame it describes. */
+                   (unsigned)(ps3gl.stats.flushes + ps3gl.stats.array_draws +
+                              ps3gl.stats.list_draws),
+                   (unsigned)ps3gl.stats.verts,
+                   (unsigned)ps3gl.stats.max_batch_verts,
+                   (unsigned)(pmin / 1000u), (unsigned)(pmax / 1000u),
+                   (unsigned)pover, (unsigned)pn,
+                   (unsigned)pb[0], (unsigned)pb[1], (unsigned)pb[2], (unsigned)pb[3],
+                   ps3gl.fifo.emitter ? ps3gl.fifo.emitter : "-");
+}
+#endif /* PS3 */
 
 /* ---------------------------------------------------------------- */
 /* Extension entry points                                           */

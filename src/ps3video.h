@@ -62,12 +62,16 @@ int  ps3video_is_ready(void);
  * be replaced first; ps3gl measures the ring it actually got and prints it
  * ("[ps3gl] command buffer: N words").
  *
- * Guarded: the setter is a cellGcmSys import that RPCS3 does not implement and
- * faults on (Access violation at 0x4, before the RSX exists), so this asks
- * gcmGetDefaultCommandWordSize() first and does nothing when the loader reports
- * no default FIFO.  ACPS3_FIFO_WORDS=<words> overrides the size and forces the
- * call (hardware escape hatch).  Idempotent; returns 1 when a request was made,
- * 0 when it was skipped or on the host build.
+ * Guarded by the getter pair ONLY in the RPCS3 mode: on the console HEN's
+ * cellGcmSys answers gcmGetDefaultCommandWordSize() with 0 (measured, W8-S
+ * boot log) even though the setter works, so a getter canary silently kept the
+ * SDK's 7168-word ring and ~14 FIFO wraps per frame.  W8-R19 therefore requests
+ * the ring UNCONDITIONALLY by default.  Two escapes: -DACPS3_FIFO_UNCONDITIONAL=0
+ * at build time, or ACPS3_FIFO_CANARY=1 in the environment (both restore the
+ * old guard, for RPCS3 where the setter faults before the context exists).
+ * ACPS3_FIFO_WORDS=<words> overrides the size and forces the call in both modes.
+ * Idempotent; returns 1 when a request was made, 0 when it was skipped or on the
+ * host build.
  * See docs/renderer-integration.md §13.3. */
 int ps3video_config_default_fifo(void);
 
@@ -77,18 +81,44 @@ void *ps3video_context(void);
 /* Surface description (the real one after mode selection, not the request). */
 uint32_t ps3video_width(void);
 uint32_t ps3video_height(void);
+float    ps3video_aspect(void);   /* r94: display aspect (16:9 for the 1080-line scaled modes, else w/h) */
 uint32_t ps3video_pitch(void);       /* bytes per row of the colour buffer */
 const char *ps3video_mode_name(void);/* "720p" / "1080" / "480" / "tv" */
 
 /* Per-frame bracketing.  Both call into ps3gl: the intended order is
- * ps3video_frame_begin(), draw, ps3video_present(). */
-void ps3video_frame_begin(void);
+ * ps3video_frame_begin(), draw, ps3video_present().
+ *
+ * W8-R28: ps3video_frame_begin() returns 1 when the frame can be presented and
+ * the caller should draw it, 0 when this frame has to be dropped because no
+ * colour buffer is free (the loop never blocks on the display).  A dropped
+ * frame must not draw and must not call ps3video_present(). */
+int  ps3video_frame_begin(void);
+void ps3video_wait_flip_slot(void);   /* W10-R52: see ps3video.c */
+void ps3video_gpu_ts(int idx, const char *const *names, int count);   /* r90: RSX timestamp at a pass mark */
+void ps3video_gpu_poll(void);         /* R68: read the RSX frame-finish labels (cheap, never waits) */
+/* R67: 1 when a colour buffer is free (what ps3video_frame_begin() tests), without taking it. */
+int  ps3video_flip_slot_free(void);
+/* R67: the same bounded wait (8 ms cap) as ps3video_wait_flip_slot(), calling pump() every pump_us
+ * microseconds while it waits (the main loop passes the network receive). */
+void ps3video_wait_flip_slot_pump(void (*pump)(void), unsigned pump_us);
 void ps3video_present(void);
 
 /* Flip pacing statistics (frames waiting on the previous flip). */
 uint32_t ps3video_flip_wait_count(void);
 uint32_t ps3video_flip_wait_us(void);
 uint32_t ps3video_flip_count(void);
+/* W8-R28: frames dropped by ps3video_frame_begin() because no colour buffer was
+ * free (only ever non-zero with vsync=0).  Read by the ACPS3-WD line. */
+uint32_t ps3video_frames_skipped(void);
+
+/* W8-R25: frame pacing, present-to-present, for the current window.  min/max in
+ * microseconds, `over` counts intervals > 17 ms (> one 60 Hz slot, i.e. a frame
+ * the player sees held for two), `n` the samples.  Reading resets the window --
+ * the ACPS3-WD line is its only consumer.  This is the "hitch in movement"
+ * metric: an uneven interval moves the player in a step, whatever the average
+ * fps says. */
+void ps3video_pace_stats(uint32_t *min_us, uint32_t *max_us, uint32_t *over, uint32_t *n,
+                         uint32_t *buckets);
 
 /* Session events: the sysutil callback sets a flag, checked here. */
 int  ps3video_exit_requested(void);

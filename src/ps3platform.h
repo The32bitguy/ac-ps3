@@ -172,18 +172,41 @@ extern int acps3_dbg_wdt;       /* hardware watchdog thread */
 extern int acps3_dbg_ctrl;      /* gcmGetControlRegister() in the ACPS3-WD line */
 extern int acps3_dbg_logsync;   /* 1 = synchronous logging (the pre-R24 path) */
 extern int acps3_dbg_audio;     /* 0 = skip audiomanager::updateaudio() */
-/* W8-R26: 1 = wait for the previous flip before drawing, i.e. lock every frame
-   to one vsync (even pacing, up to one frame of latency).  Defined in
-   src/ps3video.c. */
-extern int acps3_dbg_blockflip;
-/* W8-R28: 0 = no vsync (default; the loop never waits on the display),
-   1 = R27 behaviour (one presented frame per vsync).  */
-extern int acps3_dbg_vsync;
 /* W8-R44: 1 = verbose input logging (ACPS3-IN / ACPS3-IE lines), 0 = off. */
 extern int acps3_dbg_inlog;
-/* W9: 1 = decode the music on an SPE (src/ps3audio/ps3music_spu.c), 0 = PPU.
-   `spu=0` in acps3-dbg.cfg is the A/B switch. */
-extern int acps3_dbg_spu;
+/* W9-R50: 1 = pre-R50 FIFO wrap in ps3gl (full drain per wrap), 0 = default. */
+extern int acps3_dbg_fullwrap;
+/* W10-R51: minimum on-screen water rectangle, in percent of the screen, before
+ * the water reflection pass runs (0 = always run, as before R51). */
+extern int acps3_dbg_reflmin;
+/* W10-R52: 1 = a frame that cannot be shown waits for a colour buffer instead of
+ * re-running the simulation and input for that frame (ps3video_wait_flip_slot). */
+extern int acps3_dbg_flipwait;
+/* R65: 1 (default) = renderstrips() draws each texture's runs as at most two indexed draws
+ * (one GL_TRIANGLES list holding the triangle runs and the strips unrolled, one GL_QUADS list)
+ * instead of one draw per run.  0 = the per-run multi-draw path, for an A/B on the same package. */
+extern int acps3_dbg_smerge;
+/* R67: 1 = one world update per displayed frame: the main loop waits for a free colour buffer first
+ * (pumping gets2c meanwhile), instead of updating and then dropping the frame.  Default 0 (the r66 loop);
+ * `oneupd=1` in acps3-dbg.cfg turns it on. */
+extern int acps3_dbg_oneupd;
+#ifdef __cplusplus
+extern "C"
+#endif
+unsigned acps3_logq_dropped_count(void);   /* R71: log lines dropped because the writer queue was full */
+extern int acps3_dbg_widx, acps3_dbg_wcheck, acps3_dbg_spumix, acps3_dbg_mdlmerge, acps3_dbg_gputs, acps3_dbg_vmode, acps3_dbg_spuwalk, acps3_dbg_immmerge, acps3_dbg_clrskip, acps3_dbg_rdiag, acps3_rdiag_mode, acps3_dbg_zstats, acps3_dbg_stripsend, acps3_dbg_skysel;
+/* r102: rdiag=3 cycles the four stripsend x skysel combinations per ACPS3-GPUP window (mode bit 0 = stripsend, bit 1 = skysel) */
+static inline int acps3_stripsend_on(void) { return acps3_dbg_rdiag == 3 ? (acps3_rdiag_mode & 1) : acps3_dbg_rdiag == 2 ? acps3_rdiag_mode == 8 : acps3_dbg_stripsend; }
+static inline int acps3_skysel_on(void) { return acps3_dbg_rdiag == 3 ? (acps3_rdiag_mode >> 1) & 1 : acps3_dbg_skysel; }   /* R70: see ps3platform.cpp */
+/* W9-R46: 1 = the per-frame ps3gl forensic trace.  Gates ps3gl's report_wanted()
+   (src/ps3gl/ps3gl_main.c), which is what prints the big "[ps3gl] frame N: ..."
+   lines, collects the vertex bbox in ps3gl_submit() and takes three 1x1
+   glReadPixels() samples at the end of the frame.  Those readbacks drain the RSX
+   FIFO, which cost a measured 38 ms CPU stall on every frame%60==0 (ACPS3-HITCH
+   cpu=38ms fence=0 wrap=0 drain<=1 idle=2).  0 (the default) is normal play:
+   none of it runs.  `trace=1` in acps3-dbg.cfg restores exactly the pre-R46
+   behaviour.  The ACPS3-WD line is acps3_dbg_wf's, not this one, and stays on. */
+extern int acps3_dbg_trace;
 /* W8-R26: per-pass split of the frame that was just closed, printed next to the
    video layer's own measurement as ACPS3-HITF.  Defined in src/rendergl.cpp. */
 extern void acps3_hitch_dump(unsigned cpu_ms);
@@ -207,6 +230,7 @@ extern const char *acps3_platform_name(void);
 /* The directory every relative engine path is rooted at, with a trailing "/".
    Never NULL; falls back to ACPS3_DEFAULT_ROOT even if nothing was found. */
 extern const char *acps3_root(void);
+extern void acps3_restart_self(void);   /* r103 */
 
 /* Override the root (used by the boot sequence, tests, and any future launcher
    argument).  A trailing "/" is added if missing.  Returns the stored value. */

@@ -1,6 +1,10 @@
 // menus.cpp: ingame menu system (also used for scores and serverlist)
 
 #include "cube.h"
+#ifdef PS3
+#include "ps3input.h"
+extern "C" void ps3gl_texture_mapchange_log(const char *map);   /* W10-R57: ps3gl is C */
+#endif
 
 hashtable<const char *, gmenu> menus;
 gmenu *curmenu = NULL, *lastmenu = NULL;
@@ -366,7 +370,16 @@ struct mitemmapload : mitemmanual
                 if(!hidebigmenuimages) image = textureload(p2p, 3);
                 if(!image || image == notexture) image = textureload("packages/misc/nopreview.jpg", 3);
                 silent_texture_load = false;
+#ifdef PS3
+                /* W10-R57: texture state for every map-menu thumbnail; a thumbnail that
+                 * comes back as notexture or with no GL name is the black case. */
+                ps3gl_texture_mapchange_log(p2p);
+                if(image && image != notexture && !image->id) ps3gl_texture_mapchange_log("thumb-no-glname");
+#endif
             }
+#ifdef PS3
+            if(image && image != notexture && !image->id) { extern void ps3_thumb_request(Texture *t); ps3_thumb_request(image); }   /* R63 */
+#endif
             w += FONTH;
             int xs = (2 * VIRTW - w - x) / 2, xp = x + w + xs / 2, ym = VIRTH - FONTH/2;
             if(image && !hidebigmenuimages && image->ys > FONTH)
@@ -470,7 +483,7 @@ struct mitemtextinput : mitemtext
         modified = false;
     }
 
-    virtual int select()
+    int commitselect()
     {
         int result = 0;
         if(parent->menusel == parent->items.length() - 1)
@@ -483,6 +496,29 @@ struct mitemtextinput : mitemtext
         }
         return result;
     }
+
+#ifdef PS3
+    /* r110: X (the pad's select) on a text field opens the system keyboard with the field's text;
+       the confirmed text replaces it and is committed as RETURN would (ps3_menu_osk_poll()). */
+    virtual int select()
+    {
+        extern void ps3_menu_osk_open(gmenu *m, mitem *item, const char *prompt, const char *start);
+        if(ps3input_osk_active() || ps3input_osk_idle_ms() < 400) return -1;   // the X that closed a panel must not reopen it
+        ps3_menu_osk_open(parent, this, text, input.buf);
+        return -1;
+    }
+
+    void oskresult(const char *s)
+    {
+        copystring(input.buf, s, input.max + 1);
+        input.pos = -1;
+        modified = true;
+        if(parent->menusel == parent->items.length() - 1) { modified = false; commitselect(); }
+        else if(action) { modified = false; execaction(input.buf); }
+    }
+#else
+    virtual int select() { return commitselect(); }
+#endif
 
     void setdefaultvalue()
     {
@@ -1282,7 +1318,7 @@ void rendermenumdl()
     if(isplayermodel)
     {
         defformatstring(skin)("packages/models/%s.jpg", m.mdl);
-        tex = -(int)textureload(skin)->id;
+        tex = -(int)ps3_texid(textureload(skin));
     }
     modelattach a[2];
     if(isplayermodel)
@@ -1450,7 +1486,7 @@ void rendermenutexturepreview(char *previewtexture, int w, const char *title)
         if(ys > ysmax) ys = ysmax, xs = (ys * pt->xs) / pt->ys;
         int x = (6 * VIRTW + w - 2 * xs) / 4, y = VIRTH - ys / 2 - 2 * FONTH;
         extern int fullbrightlevel;
-        framedquadtexture(pt->id, x, y, xs, ys, FONTH / 2, fullbrightlevel);
+        framedquadtexture(ps3_texid(pt), x, y, xs, ys, FONTH / 2, fullbrightlevel);
         defformatstring(res)("%dx%d", pt->xs, pt->ys);
         draw_text(title ? title : res, x, y + ys + 2 * FONTH);
     }
@@ -1535,7 +1571,7 @@ void gmenu::renderbg(int x1, int y1, int x2, int y2, bool border)
     static Texture *tex = NULL;
     if(!tex) tex = textureload("packages/misc/menu.jpg");
     static color transparent(1, 1, 1, 0.75f);
-    blendbox(x1, y1, x2, y2, border, tex->id, allowinput ? NULL : &transparent);
+    blendbox(x1, y1, x2, y2, border, ps3_texid(tex), allowinput ? NULL : &transparent);
 }
 
 // apply changes menu
@@ -1576,3 +1612,39 @@ void refreshapplymenu(void *menu, bool init)
     m->items.add(new mitemtext(m, newstring("No"), newstring("echo [..restart AssaultCube to apply the new settings]"), NULL, NULL));
     if(init) m->menusel = m->items.length()-2; // select OK
 }
+
+#ifdef PS3
+/* r110: the menu text field a keyboard panel was opened for.  It is checked again before the result is
+   written: menus can be closed or rebuilt while the panel is up. */
+static gmenu *ps3osk_menu = NULL;
+static mitem *ps3osk_item = NULL;
+static int ps3osk_index = -1;
+
+void ps3_menu_osk_open(gmenu *m, mitem *item, const char *prompt, const char *start)
+{
+    ps3osk_menu = NULL; ps3osk_item = NULL; ps3osk_index = -1;
+    string p; int n = 0;
+    for(const char *c = prompt && *prompt ? prompt : "Enter text"; *c && n < MAXSTRLEN - 1; c++)
+    {
+        if(*c == '\f') { if(c[1]) c++; continue; }   // drop AC colour codes
+        p[n++] = *c;
+    }
+    p[n] = '\0';
+    if(!n) copystring(p, "Enter text");
+    if(ps3input_osk_edit(p, start) != 0) { conoutf("\f3the PS3 keyboard could not be opened"); return; }
+    ps3osk_menu = m; ps3osk_item = item; ps3osk_index = m->items.find(item);
+}
+
+void ps3_menu_osk_poll()
+{
+    const char *res = ps3input_osk_take_edit();
+    if(!res || !ps3osk_item) return;
+    gmenu *m = ps3osk_menu;
+    mitem *it = ps3osk_item;
+    int idx = ps3osk_index;
+    ps3osk_menu = NULL; ps3osk_item = NULL; ps3osk_index = -1;
+    if(m != curmenu || !m->items.inrange(idx) || m->items[idx] != it || it->mitemtype != mitem::TYPE_TEXTINPUT) return;
+    ((mitemtextinput *)it)->oskresult(res);
+}
+#endif
+

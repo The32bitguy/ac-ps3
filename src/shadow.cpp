@@ -2,7 +2,17 @@
 
 #include "cube.h"
 
+#ifdef PS3
+#include "ps3platform.h"   /* W8-R20f: acps3_bootlogf shadow traces */
+#endif
+
+#ifdef PS3
+/* r103: stencil shadows do not render correctly on the RSX yet: off, and not settable
+   (removed from the video menu at the owner's request) */
+VARP(stencilshadow, 0, 0, 0);
+#else
 VARP(stencilshadow, 0, 40, 100);
+#endif
 
 int stenciling = 0;
 
@@ -294,7 +304,36 @@ static void rendershadowtiles()
             do { mask >>= 1; x++; } while(mask&1);
             uint strip = (SHADOWCOLUMNMASK>>(SHADOWCOLUMNS - x)) & (SHADOWCOLUMNMASK<<xstart);
             int yend = y;
+#ifdef PS3
+            /* W8-R20f: this do/while has no bound on yend.  With strip == 0 the
+             * test is vacuously true for every row, so it walks off the end of
+             * shadowtiles[] and never returns -- the freeze measured on hardware
+             * (last trace: df pre-stencil, FIFO put == get, no emissions). */
+            if(!strip)
+            {
+                static int warned0 = 0;
+                if(!warned0) { warned0 = 1;
+                    acps3_bootlogf("ACPS3-TR sh RUNAWAY strip=0 y=%d xstart=%d x=%d mask=%x\n",
+                                   y, xstart, x, mask); }
+                break;
+            }
+            {
+                int guard = 0;
+                do {
+                    shadowtiles[yend] &= ~strip; yend++;
+                    if(++guard > SHADOWROWS + 2) {
+                        static int warned2 = 0;
+                        if(!warned2) { warned2 = 1;
+                            acps3_bootlogf("ACPS3-TR sh RUNAWAY yend y=%d strip=%x guard=%d\n",
+                                           y, strip, guard); }
+                        yend = y + 1;
+                        break;
+                    }
+                } while(yend <= SHADOWROWS && (shadowtiles[yend] & strip) == strip);
+            }
+#else
             do { shadowtiles[yend] &= ~strip; yend++; } while((shadowtiles[yend] & strip) == strip);
+#endif
             float vx = xstart*tw,
                   vy = y*th,
                   vw = (x-xstart)*tw,
@@ -315,6 +354,10 @@ static void rendershadowtiles()
 
 void drawstencilshadows()
 {
+#ifdef PS3
+    acps3_bootlogf("ACPS3-TR sh enter casters=%d st2=%d sts=%d stw=%d tile=%d\n",
+                   shadowcasters, hasST2, hasSTS, hasSTW, shadowtile);
+#endif
     glDisable(GL_FOG);
     glEnable(GL_STENCIL_TEST);
     glDisable(GL_TEXTURE_2D);
@@ -358,6 +401,9 @@ void drawstencilshadows()
         renderclients();
         renderbounceents();
         endmodelbatches();
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh models-done twoside casters=%d\n", shadowcasters);
+#endif
 
         if(hasST2) glDisable(GL_STENCIL_TEST_TWO_SIDE_EXT);
         glEnable(GL_CULL_FACE);
@@ -368,12 +414,33 @@ void drawstencilshadows()
         glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
 
         startmodelbatches();
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh b1 batches-started\n");
+#endif
         rendermapmodels();
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh b2 mapmodels\n");
+#endif
         renderentities();
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh b3 entities\n");
+#endif
         renderclients();
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh b4 clients\n");
+#endif
         renderbounceents();
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh b5 bounceents\n");
+#endif
         endmodelbatches(false);
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh b6 endbatches\n");
+#endif
 
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh models-done separate casters=%d\n", shadowcasters);
+#endif
         if(shadowcasters)
         {
             stenciling = 2;
@@ -415,7 +482,15 @@ void drawstencilshadows()
         glPushMatrix();
         glLoadIdentity();
 
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh tiles-pre casters=%d x=[%d,%d] y=[%d,%d]\n",
+                       shadowcasters, (int)(shadowx1*100), (int)(shadowx2*100),
+                       (int)(shadowy1*100), (int)(shadowy2*100));
+#endif
         rendershadowtiles();
+#ifdef PS3
+        acps3_bootlogf("ACPS3-TR sh tiles-done\n");
+#endif
 
         glDisable(GL_BLEND);
 
@@ -436,5 +511,8 @@ void drawstencilshadows()
     glDisable(GL_STENCIL_TEST);
     glEnable(GL_TEXTURE_2D);
     glEnable(GL_FOG);
+#ifdef PS3
+    acps3_bootlogf("ACPS3-TR sh exit casters=%d\n", shadowcasters);
+#endif
 }
 

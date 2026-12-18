@@ -653,6 +653,22 @@ void acps3_fatal(const char *msg)
 #endif
 }
 
+/* r103: relaunch this EBOOT (the video menu's resolution takes effect at start-up).  Same
+   shutdown as acps3_exit(), then lv2's exit-and-spawn; returns only if the spawn failed. */
+int acps3_restart_req = 0;
+void acps3_restart_self(void)
+{
+    char path[ACPS3_MAXPATH + 16];
+    snprintf(path, sizeof(path), "%sEBOOT.BIN", acps3_root());
+    acps3_bootlogf("ACPS3-BOOT: restart requested -> %s\n", path);
+#ifdef PS3
+    acps3_log_shutdown();
+    acps3_platform_shutdown();
+    sysProcessExitSpawn2(path, NULL, NULL, NULL, 0, 1001, SYS_PROCESS_SPAWN_STACK_SIZE_1M);
+    sysProcessExit(EXIT_SUCCESS);   /* spawn failed: still leave cleanly */
+#endif
+}
+
 void acps3_exit(int code)
 {
     acps3_log("ACPS3: exiting with code %d", code);
@@ -1102,11 +1118,20 @@ static void acps3_logq_push(const char *msg, size_t len)
     unsigned h, slot;
 
     if(len >= ACPS3_LOGQ_LINE) len = ACPS3_LOGQ_LINE - 1;
-    h = __sync_fetch_and_add(&acps3_logq_head, 1u);
-    if(h - acps3_logq_tail >= ACPS3_LOGQ_SLOTS)
+    /* R71: claim a slot only when there is room.  The old code did the fetch-and-add FIRST and dropped a line
+     * when the queue was full, which left a claimed slot that was never marked ready: the writer stops at the first
+     * slot that is not ready, so ONE overflow (the boot burst of texture lines before the writer thread's first
+     * wake-up) wedged the log for the rest of the session while the game ran on.  That is what the r70 logs showed:
+     * lines up to 'first frame presented', then only the urgent direct writes (quit). */
+    for(;;)
     {
-        acps3_logq_dropped++;   /* queue full: drop, never block the caller */
-        return;
+        h = acps3_logq_head;
+        if(h - *(volatile unsigned *)&acps3_logq_tail >= ACPS3_LOGQ_SLOTS)
+        {
+            acps3_logq_dropped++;   /* queue full: drop, never block the caller, never leave a hole */
+            return;
+        }
+        if(__sync_bool_compare_and_swap(&acps3_logq_head, h, h + 1u)) break;
     }
     slot = h % ACPS3_LOGQ_SLOTS;
     memcpy(acps3_logq[slot], msg, len);
@@ -1170,6 +1195,11 @@ static void *acps3_logq_thread(void *arg)
     return NULL;
 }
 
+unsigned acps3_logq_dropped_count(void)
+{
+    return acps3_logq_dropped;
+}
+
 static void acps3_bootlog_start(void)
 {
     if(acps3_logq_run) return;
@@ -1207,9 +1237,11 @@ static void acps3_bootlog_stop(void)
  *   ctrl=1      read the RSX control register (gcmGetControlRegister) in that line
  *   log=0       1 = write log lines synchronously from the caller (the R23 path)
  *   audio=1     0 = skip audiomanager::updateaudio() for this session
- *   spu=1       1 = decode the music on an SPE (src/ps3audio/ps3music_spu.c);
- *               0 = the PPU path (libvorbis on the frame thread, the pre-W9
- *               behaviour).  Use it for the A/B the README describes.
+ *   trace=0     1 = the per-frame ps3gl forensic trace (the "[ps3gl] frame N"
+ *               lines, the bbox scan and three 1x1 glReadPixels readbacks).
+ *               0 = normal play: none of it runs.  The readbacks drain the RSX
+ *               FIFO and cost a measured 38 ms CPU stall on each frame the
+ *               report printed (once a second).
  *
  * A missing file, a missing key or an unreadable value all mean "use the
  * default", i.e. the shipped behaviour.  The values in force are written to the
@@ -1219,31 +1251,67 @@ int acps3_dbg_wdt     = 1;
 int acps3_dbg_ctrl    = 1;
 int acps3_dbg_logsync = 0;
 int acps3_dbg_audio   = 1;
-/* W8-R27: on by default.  R26's log compared the two directly on hardware and
-   the histogram settled it -- `blockflip=0` reads `pace 9/31/10 of 60 [2 47 9 2]`
-   (two-frame rhythm), `blockflip=1` reads `[0 58 1 1]` (one bucket).  `blockflip=0`
-   in acps3-dbg.cfg brings the old behaviour back for a comparison. */
-int acps3_dbg_blockflip = 1;
-/* W8-R28: presentation model.  0 (the default as of this round) is "no vsync":
-   the main loop never blocks on the display -- a frame is drawn only when a
-   colour buffer is actually free, and it is simply skipped otherwise (see
-   ps3video_frame_begin()).  That is what makes the loop's own frame time the
-   work it costs (~10 ms) instead of the display's 16.7 ms quantum, which is
-   what the player felt as hitching in movement.  1 restores exactly R27: wait
-   for the previous flip before drawing, then gcmSetWaitFlip + flip, i.e. one
-   presented frame per vsync. */
-int acps3_dbg_vsync = 0;
 /* W8-R44: `inlog=1` in acps3-dbg.cfg turns on verbose input logging: one
    ACPS3-IN line per poll with the per-stage microsecond split (kb/mouse/pad/
    osk+repeat) and the event counters, one ACPS3-IE line per emitted event
    (capped), and poll/checkinput as separate ACPS3-PASS buckets ("inp"/"inc").
    Off by default: the format calls are not free in a 16.7 ms frame. */
 int acps3_dbg_inlog = 0;
-/* W9: music decode on an SPE.  1 (the default) hands the music stream to
-   src/ps3audio/ps3music_spu.c; 0 keeps the whole decode on the PPU.
-   The SPE path falls back to the PPU by itself when it cannot run or fails,
-   so this switch is for the A/B on hardware, not a safety net. */
-int acps3_dbg_spu = 1;
+/* W9-R46: the ps3gl forensic trace (report_wanted() in src/ps3gl/ps3gl_main.c:
+ * the big per-frame lines, the vertex bbox scan and the three 1x1 glReadPixels
+ * samples).  Off by default: the readbacks drain the RSX FIFO and the hardware
+ * measured a 38 ms CPU stall on every frame the report printed (the once-a-
+ * second ACPS3-HITCH cpu=38ms fence=0 wrap=0 drain<=1 idle=2).  `trace=1`
+ * brings the whole pre-R46 trace back. */
+int acps3_dbg_trace   = 0;
+/* W9-R50: `fullwrap=1` restores the pre-R50 FIFO wrap in ps3gl (full RSX drain
+ * plus a wait for the JUMP on every wrap of the 28 KiB SDK FIFO).  Off by
+ * default: that drain was 5-7 ms of CPU idle per heavy frame on the console
+ * (ACPS3-HITCH drain=, r49 log).  Kept as the fallback should the
+ * non-draining wrap misbehave on hardware. */
+int acps3_dbg_fullwrap = 0;
+/* W10-R51: `reflmin=N` skips the water reflection pass (a full second scene
+ * draw) while the on-screen water rectangle is smaller than N percent of the
+ * screen.  ac_africa has no water and still paid ~11 ms a frame for the mirror
+ * pass, because one floor below the map's water level is enough to set the
+ * water rectangle.  0 = always run (upstream). */
+int acps3_dbg_reflmin = 1;   /* W10-R53d: area gate in % of the screen; r92 default 1: with 0 the mirror pass ran every frame
+                              * on ac_africa with 0% water on screen (2.5-7 ms of the frames that missed vblank; off = 56.4 -> 59.5 fps) */
+/* W10-R52: `flipwait=1` (default) makes the loop sleep until a colour buffer is
+ * free when a frame must be dropped, instead of spinning the update and input
+ * for every dropped frame (~17 updates per shown frame in the r50 log).
+ * `flipwait=0` restores the r51 spin. */
+int acps3_dbg_flipwait = 1;
+/* R65: `smerge=1` (default) = one or two indexed draws per world texture instead of one per run
+ * (rendercubes.cpp, ps3_renderstrips_merged); `smerge=0` = the per-run path. */
+int acps3_dbg_smerge = 1;
+/* R67: `oneupd=1` = wait for a free colour buffer at the top of the loop (one update per displayed frame);
+ * 0 (default) = the r66 loop, which updates every iteration and drops the frame when no buffer is free. */
+int acps3_dbg_oneupd = 0;
+/* R70: `widx=1` = the world strips draw through one converted vertex set and 16-bit indices (rsxDrawIndexArray)
+ * instead of expanding every index to a full vertex; `wcheck=N` compares the first N such draws with the old
+ * expansion (default 600).  ps3video.c copies both into ps3gl each frame. */
+/* R77: default ON (the owner): 5 minutes on ac_africa, 600 compared draws, 0 mismatches, no hang; `widx=0` turns it off. */
+int acps3_dbg_widx = 1;
+/* R78: sound-effect mixing on an SPU (src/ps3audio/spumix_shared.h).  1 (default) = SPU, with a self
+ * test at start and a fall back to the PPU mixer on any failure; 0 = the PPU mixer as before; 2 = the SPU's
+ * jobs rendered on the PPU (diagnosis).  Music decoding stays on the PPU in every mode. */
+int acps3_dbg_spumix = 1;
+/* R85: 1 (default) = each model mesh is one merged triangle strip (src/stripmerge.h); 0 = AC's strips. */
+int acps3_dbg_mdlmerge = 1;
+/* R86: 1 (default) = the occlusion ray table on an SPU (src/ps3ray.c); 0 = on the PPU as before. */
+int acps3_dbg_spuray = 1;
+int acps3_dbg_spuwalk = 1;     /* r95: world-walk occlusion tests on an SPU (0 = PPU isoccluded per cube) */
+int acps3_dbg_immmerge = 1;    /* r96: merge consecutive same-state GL_QUADS immediate blocks (HUD text) into one draw */
+int acps3_dbg_clrskip = 1;     /* r98: skip the colour clear while the camera is inside the map (upstream behaviour) */
+int acps3_dbg_rdiag = 0;       /* r101 diagnostic: 1 = cycle the world-strip experiments per ACPS3-GPUP window (needs gputs=1) */
+int acps3_rdiag_mode = 0;      /* r101: the experiment running now (rendercubes.cpp) */
+int acps3_dbg_stripsend = 1;   /* r102: publish the FIFO after each world strip texture batch */
+int acps3_dbg_skysel = 1;     /* r102: scissor the sky box to the sky strips' rectangle, skip it without them */
+int acps3_dbg_zstats = 0;      /* r101 diagnostic: Z-pass counts + ZCull stats around the world pass -> ACPS3-ZSTATS */
+int acps3_dbg_vmode = 0;   /* r93: 0 = 720p first (default); 1 = try 1080p first (falls back to 720p if the TV lacks it) */
+int acps3_dbg_gputs = 0;   /* r97: per-pass RSX time by backend labels + poll thread -> ACPS3-GPUP (debug only, cfg gputs=1). r90/r91 used rsxSetTimeStamp, which hangs this RSX setup */
+int acps3_dbg_wcheck = 600;
 static char acps3_dbg_src[ACPS3_MAXPATH + 16] = "absent (defaults)";
 
 static void acps3_dbg_kv(char *key, int value)
@@ -1257,10 +1325,27 @@ static void acps3_dbg_kv(char *key, int value)
     else if(!strcmp(p, "ctrl"))  acps3_dbg_ctrl = value;
     else if(!strcmp(p, "log"))   acps3_dbg_logsync = value;
     else if(!strcmp(p, "audio")) acps3_dbg_audio = value;
-    else if(!strcmp(p, "blockflip")) acps3_dbg_blockflip = value;
-    else if(!strcmp(p, "vsync")) acps3_dbg_vsync = value;
     else if(!strcmp(p, "inlog")) acps3_dbg_inlog = value;
-    else if(!strcmp(p, "spu"))   acps3_dbg_spu = value ? 1 : 0;
+    else if(!strcmp(p, "trace")) acps3_dbg_trace = value;
+    else if(!strcmp(p, "fullwrap")) acps3_dbg_fullwrap = value;
+    else if(!strcmp(p, "reflmin")) acps3_dbg_reflmin = value;
+    else if(!strcmp(p, "flipwait")) acps3_dbg_flipwait = value;
+    else if(!strcmp(p, "smerge")) acps3_dbg_smerge = value;
+    else if(!strcmp(p, "oneupd")) acps3_dbg_oneupd = value;
+    else if(!strcmp(p, "widx")) acps3_dbg_widx = value;
+    else if(!strcmp(p, "spumix")) acps3_dbg_spumix = value;
+    else if(!strcmp(p, "mdlmerge")) acps3_dbg_mdlmerge = value;
+    else if(!strcmp(p, "spuray")) acps3_dbg_spuray = value;
+    else if(!strcmp(p, "spuwalk")) acps3_dbg_spuwalk = value;
+    else if(!strcmp(p, "immmerge")) acps3_dbg_immmerge = value;
+    else if(!strcmp(p, "clrskip")) acps3_dbg_clrskip = value;
+    else if(!strcmp(p, "rdiag")) acps3_dbg_rdiag = value;
+    else if(!strcmp(p, "zstats")) acps3_dbg_zstats = value;
+    else if(!strcmp(p, "stripsend")) acps3_dbg_stripsend = value;
+    else if(!strcmp(p, "skysel")) acps3_dbg_skysel = value;
+    else if(!strcmp(p, "gputs")) acps3_dbg_gputs = value;
+    else if(!strcmp(p, "vmode")) acps3_dbg_vmode = value;
+    else if(!strcmp(p, "wcheck")) acps3_dbg_wcheck = value;
 }
 
 void acps3_dbg_load(void)
@@ -1299,10 +1384,11 @@ void acps3_dbg_load(void)
     }
 
     acps3_bootlogf("ACPS3-BOOT: dbg cfg %s: wf=%d wdt=%d ctrl=%d log=%d audio=%d "
-                   "blockflip=%d vsync=%d inlog=%d spu=%d\n",
+                   "inlog=%d trace=%d fullwrap=%d reflmin=%d flipwait=%d smerge=%d oneupd=%d widx=%d wcheck=%d spumix=%d mdlmerge=%d spuray=%d gputs=%d vmode=%d spuwalk=%d immmerge=%d clrskip=%d rdiag=%d zstats=%d stripsend=%d skysel=%d\n",
                    acps3_dbg_src, acps3_dbg_wf, acps3_dbg_wdt, acps3_dbg_ctrl,
-                   acps3_dbg_logsync, acps3_dbg_audio, acps3_dbg_blockflip,
-                   acps3_dbg_vsync, acps3_dbg_inlog, acps3_dbg_spu);
+                   acps3_dbg_logsync, acps3_dbg_audio,
+                   acps3_dbg_inlog, acps3_dbg_trace, acps3_dbg_fullwrap,
+                   acps3_dbg_reflmin, acps3_dbg_flipwait, acps3_dbg_smerge, acps3_dbg_oneupd, acps3_dbg_widx, acps3_dbg_wcheck, acps3_dbg_spumix, acps3_dbg_mdlmerge, acps3_dbg_spuray, acps3_dbg_gputs, acps3_dbg_vmode, acps3_dbg_spuwalk, acps3_dbg_immmerge, acps3_dbg_clrskip, acps3_dbg_rdiag, acps3_dbg_zstats, acps3_dbg_stripsend, acps3_dbg_skysel);
 }
 
 void acps3_bootlog(const char *msg)

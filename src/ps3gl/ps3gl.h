@@ -78,7 +78,7 @@
 #define PS3GL_VRING_SIZE        (32 * 1024 * 1024)
 #define PS3GL_VRING_SEGMENTS    2
 #define PS3GL_MAX_PROGRAMS      16      /* texenv -> fragment program slots */
-#define PS3GL_PROGRAM_COUNT     13      /* semantic keys: see ps3gl_shaders.c */
+#define PS3GL_PROGRAM_COUNT     16      /* semantic keys: see ps3gl_shaders.c */
 #define PS3GL_MAX_LISTS         512
 #define PS3GL_MAX_LIST_CMDS     8192
 
@@ -206,6 +206,7 @@ typedef struct {
     uint8_t  bpp;           /* bytes per texel in `data` (4) */
     uint8_t  num_levels;    /* levels uploaded so far */
     uint8_t  has_alpha;
+    uint8_t  aniso;         /* r103: GL_TEXTURE_MAX_ANISOTROPY_EXT (0/1 = off, up to 16) */
     uint8_t  wrap_s, wrap_t, min_filter, mag_filter;
     int      dirty;
     int      content_dirty;
@@ -524,6 +525,10 @@ extern ps3gl_state_t *ps3gl_ptr;
 extern "C" {
 #endif
 
+extern int ps3gl_prog_override;
+extern int ps3gl_prog_force;   /* r104: >= 0 runs this slot for every draw (the FXAA pass) */
+int ps3gl_fxaa_grab(GLuint tex);  /* r104: GPU copy of the current colour buffer into tex */   /* r101 diagnostic, ps3gl_shaders.c */
+
 /* ---------------------------------------------------------------- */
 /* Module init / frame                                              */
 /* ---------------------------------------------------------------- */
@@ -544,6 +549,8 @@ void ps3gl_lists_init(void);
 
 void ps3gl_states_shutdown(void);
 void ps3gl_textures_shutdown(void);
+void ps3gl_texture_mapchange_log(const char *map);   /* W10-TEX */
+void ps3gl_texture_footprint_tick(void);   /* R62: once per frame; logs the settled texture footprint of a map */
 void ps3gl_vring_shutdown(void);
 void ps3gl_shaders_shutdown(void);
 void ps3gl_lists_shutdown(void);
@@ -580,7 +587,16 @@ uint32_t        ps3gl_gl_to_gcm_prim(GLenum mode);
  * ps3gl_fifo_trace()  -- record an emitter tag for the freeze lineage
  */
 uint32_t ps3gl_fifo_capacity(void);
+/* W9-R50: 1 when `trace=1` (forensic per-batch work is on), 0 by default. */
+int      ps3gl_trace_on(void);
 uint32_t ps3gl_fifo_used(void);
+/* W8-R22 hitch accounting: microseconds the frame spent waiting on the GPU,
+ * split by cause (segment fence / JUMP wrap / full drain).  Read + reset once
+ * per frame by ps3video.c, which logs a line when the frame overruns. */
+void     ps3gl_wait_stats(uint32_t *fence_us, uint32_t *wrap_us, uint32_t *drain_us);
+void     ps3gl_note_idle_us(uint32_t us);
+uint32_t ps3gl_idle_us(void);
+void     ps3gl_wait_stats_reset(void);
 void     ps3gl_fifo_guard(const char *emitter);
 void     ps3gl_fifo_flush(const char *emitter);
 int      ps3gl_fifo_drain(void);
@@ -588,13 +604,39 @@ void     ps3gl_fifo_wrap(void);
 void     ps3gl_fifo_report(void);
 void     ps3gl_fifo_trace(const char *emitter);
 
+#ifdef PS3
+/* W8-R19 hardware watchdog: one boot-log line (file + UDP) every
+ * PS3GL_HWDEBUG_FRAMES frames, carrying the state the last line before a hard
+ * fault has to explain -- frame index, fps, vertex-ring head/peak/drops, FIFO
+ * used/capacity/wraps, the RSX's put/get, the flip counters and the emitter tag
+ * of the pass that was running.  src/rendergl.cpp:gl_drawframe() calls it; see
+ * the comment on ps3gl_hwdebug_watchdog() in ps3gl_main.c for the field map. */
+#define PS3GL_HWDEBUG_FRAMES 60  /* W8-R21: one watchdog line a second in the shipped build */
+void ps3gl_hwdebug_watchdog(void);
+#endif
+
 /* Draw paths */
 void ps3gl_draw_vertices(const ps3gl_vertex_t *verts, int count, GLenum prim);
 void ps3gl_flush_imm(void);
+/* r96: immediate-mode GL_QUADS merge (ps3gl_draw.c) */
+extern int ps3gl_imm_merge;
+extern uint32_t ps3gl_merge_appends, ps3gl_merge_batches, ps3gl_merge_quads;
+void ps3gl_imm_defer(void);
+int  ps3gl_imm_can_append(void);
+int  ps3gl_imm_pending(void);
+void ps3gl_imm_pending_flush(void);
 int  ps3gl_expand_client_arrays(GLenum mode, GLsizei count, GLenum type,
                                 const void *indices, GLint first,
                                 ps3gl_vertex_t *out, int max_out);
 void ps3gl_submit(const ps3gl_vertex_t *verts, uint32_t offset, int count, GLenum prim);
+/* R69: vertex-expansion timing line (ACPS3-VTX). */
+int  ps3gl_vtx_report(char *buf, size_t bufsize, unsigned frames);
+/* R70: indexed world draws from one converted vertex set (config `widx`, `wcheck`; see ps3gl_draw.c). */
+void ps3gl_submit_indexed(uint32_t voffset, uint32_t ioffset, int count, GLenum prim);
+int  ps3gl_idxset_begin(int nverts);
+void ps3gl_idxset_end(void);
+void ps3gl_idxset_stats(unsigned *draws, unsigned *chk, unsigned *bad, unsigned *fallbacks);
+extern int ps3gl_widx, ps3gl_wcheck;
 void ps3gl_record_draw(GLenum mode, GLsizei count, GLenum type,
                        const void *indices, GLint first);
 

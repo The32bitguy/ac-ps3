@@ -2,6 +2,7 @@
 
 #include "cube.h"
 #include "bot/bot.h"
+#include "ps3prof.h"
 
 int nextmode = 0;   // nextmode becomes gamemode after next map load
 VAR(gamemode, 1, 0, 0);
@@ -684,6 +685,7 @@ void updateworld(int curtime, int lastmillis)        // main game update loop
 #endif
 
     // process command sleeps
+    { PROF(PF_UPD_SLEEPS);
     sleepssemaphore->wait();
     loopv(sleeps)
     {
@@ -699,21 +701,22 @@ void updateworld(int curtime, int lastmillis)        // main game update loop
         }
     }
     sleepssemaphore->post();
+    }
 
-    syncentchanges();
-    physicsframe();
-    checkweaponstate();
-    if(getclientnum()>=0) shoot(player1, worldpos);     // only shoot when connected to server
-    movebounceents();
-    moveotherplayers();
-    gets2c();
+    { PROF(PF_UPD_SYNCENT); syncentchanges(); }
+    { PROF(PF_UPD_PHYSFRAME); physicsframe(); }
+    { PROF(PF_UPD_WEAPONSTATE); checkweaponstate(); }
+    { PROF(PF_UPD_SHOOT); if(getclientnum()>=0) shoot(player1, worldpos); }     // only shoot when connected to server
+    { PROF(PF_UPD_BOUNCE); movebounceents(); }
+    { PROF(PF_UPD_OTHERS); moveotherplayers(); }
+    { PROF(PF_UPD_GETS2C); gets2c(); }
     showrespawntimer();
 
     // Added by Rick: let bots think
-    if(m_botmode) BotManager.Think();
+    if(m_botmode) { PROF(PF_UPD_BOTS); BotManager.Think(); }
 
-    movelocalplayer();
-    c2sinfo(player1);   // do this last, to reduce the effective frame lag
+    { PROF(PF_UPD_LOCAL); movelocalplayer(); }
+    { PROF(PF_UPD_C2S); c2sinfo(player1); }   // do this last, to reduce the effective frame lag
 }
 
 #define SECURESPAWNDIST 15
@@ -1174,12 +1177,18 @@ int suicided = -1;
 
 VARP(showmodedescriptions, 0, 1, 1);
 
+#ifdef PS3
+extern "C" void ps3gl_texture_mapchange_log(const char *map);   /* W10-TEX: ps3gl is C */
+#endif
 void startmap(const char *name, bool reset, bool norespawn)   // called just after a map load
 {
     player1->type = ENT_PLAYER; // intermission VP requires ENT_CAMERA
     extern bool canceldownloads;
     canceldownloads = false;
     copystring(clientmap, name);
+#ifdef PS3
+    ps3gl_texture_mapchange_log(name);   /* W10-TEX/R57: every real map start: boot, loadmap, newmap */
+#endif
 
     if(norespawn) return;
 

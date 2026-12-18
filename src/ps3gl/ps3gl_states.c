@@ -154,6 +154,7 @@ static uint16_t gcm_blend_factor(GLenum f)
     }
 }
 
+
 static uint16_t gcm_cmp_func(GLenum f)
 {
     switch (f) {
@@ -213,6 +214,7 @@ int ps3gl_shaders_water_ready(void);
  */
 static char ps3gl_extension_string[256] =
     "GL_ARB_multitexture "
+    "GL_EXT_texture_filter_anisotropic "   /* r103: RSX sampler anisotropy, up to 16x */
     "GL_ARB_texture_env_combine "
     "GL_EXT_texture_env_combine "
     "GL_EXT_multi_draw_arrays "
@@ -968,6 +970,7 @@ void glGetIntegerv(GLenum pname, GLint *params)
 
     switch (pname) {
     case GL_MAX_TEXTURE_SIZE:       params[0] = 4096; break;
+    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: params[0] = 16; break;   /* r103 */
     case GL_MAX_TEXTURE_UNITS_ARB:  params[0] = PS3GL_MAX_TMUS; break;
     case GL_MAX_LIGHTS:             params[0] = 0; break;
     case GL_DEPTH_BITS:             params[0] = 24; break;

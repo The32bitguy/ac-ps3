@@ -64,6 +64,26 @@ $(OBJ_DIR)/ps3audio_%.o: $(SRC_DIR)/ps3audio/%.c
 	@mkdir -p $(OBJ_DIR)
 	$(PPU_GCC) $(CFLAGS) $(DEFINES) $(PLATFORM_COMPAT) $(DEPFLAGS) $(INCLUDES) -c -o $@ $<
 
+# R78: the SPU mixer image (scripts/spu/build-spu-mixer.sh builds it and fails
+# the build if its static Local Store image grows past the limit or a heap is
+# linked in), embedded as spu_mixer_elf[] by bin2s -a 64.
+$(SPUMIX_ELF): $(SRC_DIR)/ps3audio/spu/spu_mixer.c $(SRC_DIR)/ps3audio/spumix_shared.h $(REPO_DIR)/scripts/spu/build-spu-mixer.sh
+	@mkdir -p $(dir $@)
+	SPU_OUT=$(OUT_DIR)/spu bash $(REPO_DIR)/scripts/spu/build-spu-mixer.sh
+
+$(SPUMIX_OBJ): $(SPUMIX_ELF)
+	@mkdir -p $(OBJ_DIR)
+	cd $(dir $<) && $(BIN2S) -a 64 spu_mixer.elf | $(PPU_AS) -o $(abspath $@)
+
+# R86: the SPU ray-table image, built and embedded like the mixer above.
+$(SPURAY_ELF): $(SRC_DIR)/spu/spu_raytable.c $(SRC_DIR)/ps3ray_shared.h $(SRC_DIR)/raytable_kernel.h $(SRC_DIR)/walk_kernel.h $(REPO_DIR)/scripts/spu/build-spu-raytable.sh
+	@mkdir -p $(dir $@)
+	SPU_OUT=$(OUT_DIR)/spu bash $(REPO_DIR)/scripts/spu/build-spu-raytable.sh
+
+$(SPURAY_OBJ): $(SPURAY_ELF)
+	@mkdir -p $(OBJ_DIR)
+	cd $(dir $<) && $(BIN2S) -a 64 spu_raytable.elf | $(PPU_AS) -o $(abspath $@)
+
 # The platform layer needs a PSL1GHT prototype its source does not include yet
 # (build/ps3compat/acps3_platform_force.h explains which and why).
 $(OBJ_DIR)/plat_%.o: $(SRC_DIR)/%.cpp

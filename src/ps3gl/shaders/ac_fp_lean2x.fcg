@@ -1,0 +1,18 @@
+/*
+ * ac_fp_lean2x.fcg -- r101 diagnostic: ac_fp_overbright2x without the W8-S3 fog
+ * probe readouts (ps3glfogprobe).  Same picture in every normal frame (the probes
+ * are no-ops there), 7 instructions instead of 19.  SLOT: PS3GL_PROG_LEAN2X.
+ */
+void main(
+    float4 color : COLOR0,
+    float4 tc0   : TEXCOORD0,   /* .xy texcoord, .z fog factor, .w fog rgb.r */
+    float4 tc1   : TEXCOORD1,   /* .xy texcoord, .z fog rgb.g, .w fog rgb.b */
+    uniform sampler2D tex0,
+    out float4 oColor : COLOR
+)
+{
+    float4 t = tex2D(tex0, tc0.xy);
+    float4 c = float4(color.rgb * t.rgb * 2.0f, color.a * t.a);
+    float3 fogc = float3(tc0.w, tc1.z, tc1.w);
+    oColor = float4(lerp(c.rgb, fogc, tc0.z), c.a);
+}

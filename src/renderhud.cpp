@@ -1,6 +1,12 @@
 // renderhud.cpp: HUD rendering
 
 #include "cube.h"
+#ifdef PS3
+extern void acps3_hud_mark(const char *s);   /* rendergl.cpp: phase timing */
+#define ACPS3_HUDMARK(s) acps3_hud_mark(s)
+#else
+#define ACPS3_HUDMARK(s) ((void)0)
+#endif
 
 /* Why the HUD's 2D overlay sheets are loaded without a mip chain (PS3)
  * --------------------------------------------------------------------
@@ -34,9 +40,22 @@ static Texture *hudtexture(const char *name, int clamp)
 #endif
 }
 
+#ifdef PS3
+/* R83: HUD images that AC loads the first time they are needed: damage.png on the first hit taken
+ * (70.7 ms in r82), the ctf/htf/ktf icons on the first death or scoreboard (115 ms together).
+ * Loaded at map start instead; packages/misc/ survives map changes, so this costs once. */
+void ps3_preload_hudtextures()
+{
+    static const char *names[] = { "packages/misc/damage.png", "packages/misc/ctficons.png", "packages/misc/htficons.png",
+                                   "packages/misc/ktficons.png", "packages/misc/teamicons.png", "packages/misc/items.png",
+                                   "packages/misc/radaricons.png" };
+    loopi(sizeof(names)/sizeof(names[0])) hudtexture(names[i], 3);
+}
+#endif
+
 void drawicon(Texture *tex, float x, float y, float s, int col, int row, float ts)
 {
-    if(tex && tex->xs == tex->ys) quad(tex->id, x, y, s, ts*col, ts*row, ts);
+    if(tex && tex->xs == tex->ys) quad(ps3_texid(tex), x, y, s, ts*col, ts*row, ts);
 }
 
 inline void turn_on_transparency(int alpha = 255)
@@ -131,7 +150,7 @@ void drawscope(bool preload)
     if(!scopetex) scopetex = hudtexture("packages/misc/scope.png", 3);
     if(preload) return;
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glBindTexture(GL_TEXTURE_2D, scopetex->id);
+    glBindTexture(GL_TEXTURE_2D, ps3_texid(scopetex));
     glColor3ub(255, 255, 255);
 
     // figure out the bounds of the scope given the desired aspect ratio
@@ -253,7 +272,7 @@ void drawcrosshair(playerent *p, int n, color *c, float size)
 
     if(crosshair->bpp==32) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     else glBlendFunc(GL_ONE, GL_ONE);
-    glBindTexture(GL_TEXTURE_2D, crosshair->id);
+    glBindTexture(GL_TEXTURE_2D, ps3_texid(crosshair));
     glColor3ub(255,255,255);
     if(c) glColor3f(c->r, c->g, c->b);
     else if(crosshairfx==1 || crosshairfx==2 || n==CROSSHAIR_TEAMMATE)
@@ -709,7 +728,7 @@ void drawradar_vicinity(playerent *p, int w, int h)
     glColor3f(1, 1, 1);
     static Texture *bordertex = NULL;
     if(!bordertex) bordertex = hudtexture("packages/misc/compass-base.png", 3);
-    quad(bordertex->id, centerpos.x-halfviewsize-16, centerpos.y-halfviewsize-16, radarviewsize+32, 0, 0, 1, 1);
+    quad(ps3_texid(bordertex), centerpos.x-halfviewsize-16, centerpos.y-halfviewsize-16, radarviewsize+32, 0, 0, 1, 1);
     if(!hidecompass)
     {
         static Texture *compasstex = NULL;
@@ -717,7 +736,7 @@ void drawradar_vicinity(playerent *p, int w, int h)
         glPushMatrix();
         glTranslatef(centerpos.x, centerpos.y, 0);
         glRotatef(-camera1->yaw, 0, 0, 1);
-        quad(compasstex->id, -halfviewsize-8, -halfviewsize-8, radarviewsize+16, 0, 0, 1, 1);
+        quad(ps3_texid(compasstex), -halfviewsize-8, -halfviewsize-8, radarviewsize+16, 0, 0, 1, 1);
         glPopMatrix();
     }
 }
@@ -734,7 +753,7 @@ void drawteamicons(int w, int h, bool spect)
     glColor3f(1, 1, 1);
     static Texture *icons = NULL;
     if(!icons) icons = hudtexture("packages/misc/teamicons.png", 3);
-    if(player1->team < TEAM_SPECT || spect) quad(icons->id, VIRTW-VIRTH/12-10, 10, VIRTH/12, team_base(spect ? players[player1->followplayercn]->team : player1->team) ? 0.5f : 0, 0, 0.49f, 1.0f);
+    if(player1->team < TEAM_SPECT || spect) quad(ps3_texid(icons), VIRTW-VIRTH/12-10, 10, VIRTH/12, team_base(spect ? players[player1->followplayercn]->team : player1->team) ? 0.5f : 0, 0, 0.49f, 1.0f);
 }
 
 int damageblendmillis = 0;
@@ -818,7 +837,7 @@ void gl_drawhud(int w, int h, int curfps, int nquads, int curvert, bool underwat
 
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, damagetex->id);
+        glBindTexture(GL_TEXTURE_2D, ps3_texid(damagetex));
         float fade = damagescreenalpha/100.0f;
         if(damageblendmillis - lastmillis < damagescreenfade)
             fade *= float(damageblendmillis - lastmillis)/damagescreenfade;
@@ -1004,7 +1023,15 @@ void gl_drawhud(int w, int h, int curfps, int nquads, int curvert, bool underwat
     }
     //else draw_textf("%c%d here F1/F2 will be praised during a vote", 20*2, VIRTH+560, '\f', 0); // see position (left/top) setting in block above
 
-    if(menu) rendermenu();
+#ifdef PS3
+    ACPS3_HUDMARK("hudpre");
+#endif
+    if(menu) {
+        rendermenu();
+#ifdef PS3
+        ACPS3_HUDMARK("menu");
+#endif
+    }
     else if(command)
 	{
 		int offsetx = 40 + ((editmode && (showeditingsettings >= 2 || keepshowingeditingsettingstill)) ? ((showeditingsettings == 2 && keepshowingeditingsettingstill == 0) ? 2*VIRTW/32 : VIRTW/4) : 0);
@@ -1232,7 +1259,7 @@ void loadingscreen(const char *fmt, ...)
     loopi(fmt ? 1 : 2)
     {
         glClear(GL_COLOR_BUFFER_BIT);
-        quad(startscreen->id, (VIRTW-VIRTH)/2, 0, VIRTH, 0, 0, 1);
+        quad(ps3_texid(startscreen), (VIRTW-VIRTH)/2, 0, VIRTH, 0, 0, 1);
         if(fmt)
         {
             glEnable(GL_BLEND);

@@ -189,7 +189,7 @@ void render_igraphs()
             int &x = igraphbatch[i].val1, &y = igraphbatch[i].val2, fpos = ((totalmillis + x * x + VIRTW * y) % ig->frames.last() + ig->frames.last()) % ig->frames.last(), frame = 0;
             float fw = min(1.0f, float(ig->tex->ys) / ig->tex->xs);
             if(igraphanimate) loopvj(ig->frames) if(ig->frames[j] < fpos) frame++;
-            quad(ig->tex->id, x + offs[ishc], y + offs[ishc], w[ishc], (frame % max(1, ig->tex->xs / ig->tex->ys)) * fw, 0, fw, 1);
+            quad(ps3_texid(ig->tex), x + offs[ishc], y + offs[ishc], w[ishc], (frame % max(1, ig->tex->xs / ig->tex->ys)) * fw, 0, fw, 1);
         }
     }
 }
@@ -437,7 +437,7 @@ void draw_text(const char *str, int left, int top, int r, int g, int b, int a, i
     colorstack[0] = 'c'; //indicate user color
     igraphbatch.setsize(0);
     glBlendFunc(GL_SRC_ALPHA, curfont->tex->bpp==32 ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
-    glBindTexture(GL_TEXTURE_2D, curfont->tex->id);
+    glBindTexture(GL_TEXTURE_2D, ps3_texid(curfont->tex));
     glBegin(GL_QUADS);
     glColor4ub(color.x, color.y, color.z, a);
     TEXTSKELETON
@@ -460,6 +460,15 @@ void draw_text(const char *str, int left, int top, int r, int g, int b, int a, i
 #undef TEXTWORD
 }
 
+#ifdef PS3
+/* R59: fonts keep Texture* pointers that only reloadfonts() refreshes, so the map-change
+ * eviction must leave their textures alone. */
+bool ps3_font_texture(Texture *t)
+{
+    enumerate(fonts, font, f, if(f.tex==t) return true);
+    return false;
+}
+#endif
 void reloadfonts()
 {
     enumerate(fonts, font, f,

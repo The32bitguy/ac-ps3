@@ -786,7 +786,7 @@ void renderhudtexturepreview(int slot, int pos, bool highlight)
         else ys = bs, xs = (ys * pt->xs) / pt->ys;
         int xt = x + (bs - xs) / 2, yt = y + (bs - ys) / 2;
         extern int fullbrightlevel;
-        framedquadtexture(pt->id, xt, yt, xs, ys, 1, fullbrightlevel);
+        framedquadtexture(ps3_texid(pt), xt, yt, xs, ys, 1, fullbrightlevel);
     }
     else
     { // sky slot: just show blue instead of the texture

@@ -1,4 +1,8 @@
 #include "cube.h"
+#include "ps3prof.h"
+#ifdef PS3
+#include "ps3gl/ps3gl.h"
+#endif
 
 VARP(animationinterpolationtime, 0, 150, 1000);
 
@@ -620,8 +624,100 @@ batchedmodel &addbatchedmodel(model *m)
     return b->batched.add();
 }
 
+#ifdef PS3
+// R66/R68: per-model render time, keyed by (model pointer, draw phase).  R66's 64-entry table filled with map
+// scenery and never reached the player and weapon models; R68 holds 256 entries, tags each with the phase
+// (0 map, 1 edit, 2 clients, 3 entities, 4 hudgun, 5 reflection, 6 other), and counts the vertices and draw
+// submits each model costs through ps3gl_stats().
+int acps3_prof_phase = 6;
+#define PROF_MAXMODELS 256
+struct profmodel { model *m; const char *name; unsigned us, calls, verts, subs; int phase; };
+static profmodel prof_models[PROF_MAXMODELS];
+static int prof_nmodels = 0, prof_dropped = 0;
+static unsigned prof_ph_us[8], prof_ph_calls[8], prof_ph_verts[8], prof_ph_subs[8];
+static void prof_model_add(model *m, unsigned us, unsigned verts, unsigned subs)
+{
+    int i, ph = acps3_prof_phase;
+    if(ph < 0 || ph > 7) ph = 6;
+    for(i = 0; i < prof_nmodels; i++) if(prof_models[i].m == m && prof_models[i].phase == ph) break;
+    if(i == prof_nmodels)
+    {
+        if(prof_nmodels >= PROF_MAXMODELS) { prof_dropped++; return; }
+        prof_models[i].m = m; prof_models[i].name = m->name(); prof_models[i].phase = ph;
+        prof_models[i].us = prof_models[i].calls = prof_models[i].verts = prof_models[i].subs = 0;
+        prof_nmodels++;
+    }
+    prof_models[i].us += us; prof_models[i].calls++; prof_models[i].verts += verts; prof_models[i].subs += subs;
+    prof_ph_us[ph] += us; prof_ph_calls[ph]++; prof_ph_verts[ph] += verts; prof_ph_subs[ph] += subs;
+}
+struct ProfModelScope
+{
+    model *m; unsigned long long t0; unsigned v0, s0;
+    ProfModelScope(model *mm) : m(mm), t0(acps3_microseconds())
+    {
+        const ps3gl_stats_t *st = ps3gl_stats();
+        v0 = st ? st->verts : 0; s0 = st ? st->flushes : 0;
+    }
+    ~ProfModelScope()
+    {
+        const ps3gl_stats_t *st = ps3gl_stats();
+        prof_model_add(m, (unsigned)(acps3_microseconds() - t0), st ? st->verts - v0 : 0, st ? st->flushes - s0 : 0);
+    }
+};
+void acps3_prof_model_report(unsigned frames)
+{
+    static const char *const phn[8] = { "map", "edit", "clients", "ents", "hudgun", "refl", "other", "x" };
+    char line[480];
+    int n, i, j, shown = 0, lines = 0;
+    bool used[PROF_MAXMODELS];
+    if(!frames) return;
+    for(i = 0; i < PROF_MAXMODELS; i++) used[i] = false;
+    // per-phase totals: ms per frame | calls per frame | vertices per call | submits per call
+    n = snprintf(line, sizeof(line), "ACPS3-PROFP n=%u", frames);
+    for(i = 0; i < 7; i++)
+    {
+        if(!prof_ph_calls[i]) continue;
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%.2f|%.1f|%.0f|%.1f", phn[i],
+                      (double)prof_ph_us[i] / (1000.0 * (double)frames),
+                      (double)prof_ph_calls[i] / (double)frames,
+                      (double)prof_ph_verts[i] / (double)prof_ph_calls[i],
+                      (double)prof_ph_subs[i] / (double)prof_ph_calls[i]);
+    }
+    acps3_bootlogf("%s\n", line);
+    // top 24 entries by time, 8 per line: phase:name=ms/frame|calls/frame|vertices/call|submits/call
+    while(shown < 24)
+    {
+        n = snprintf(line, sizeof(line), "ACPS3-PROFM n=%u models=%d lost=%d p=%d", frames, prof_nmodels, prof_dropped, ++lines);
+        for(int k = 0; k < 8 && shown < 24; k++)
+        {
+            int best = -1;
+            for(j = 0; j < prof_nmodels; j++) if(!used[j] && prof_models[j].calls && (best < 0 || prof_models[j].us > prof_models[best].us)) best = j;
+            if(best < 0 || n > (int)sizeof(line) - 90) { shown = 24; break; }
+            used[best] = true; shown++;
+            const char *nm = prof_models[best].name ? prof_models[best].name : "?";
+            size_t len = strlen(nm);
+            if(len > 26) nm += len - 26;
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " %d:%s=%.2f|%.1f|%.0f|%.1f", prof_models[best].phase, nm,
+                          (double)prof_models[best].us / (1000.0 * (double)frames),
+                          (double)prof_models[best].calls / (double)frames,
+                          (double)prof_models[best].verts / (double)prof_models[best].calls,
+                          (double)prof_models[best].subs / (double)prof_models[best].calls);
+        }
+        acps3_bootlogf("%s\n", line);
+    }
+    for(i = 0; i < prof_nmodels; i++) prof_models[i].us = prof_models[i].calls = prof_models[i].verts = prof_models[i].subs = 0;
+    for(i = 0; i < 8; i++) prof_ph_us[i] = prof_ph_calls[i] = prof_ph_verts[i] = prof_ph_subs[i] = 0;
+    prof_dropped = 0;
+}
+#define PROF_MODEL(m) ProfModelScope prof_model_scope(m)
+#else
+#define PROF_MODEL(m) ((void)0)
+#endif
+
 void renderbatchedmodel(model *m, batchedmodel &b)
 {
+    PROF(PF_BM_RENDER);
+    PROF_MODEL(m);
     modelattach *a = NULL;
     if(b.attached>=0) a = &modelattached[b.attached];
 
@@ -667,6 +763,7 @@ void renderbatchedmodel(model *m, batchedmodel &b)
 
 void renderbatchedmodelshadow(model *m, batchedmodel &b)
 {
+    PROF(PF_BM_SHADOW);
     int x = (int)b.o.x, y = (int)b.o.y;
     if(OUTBORD(x, y)) return;
     sqr *s = S(x, y);
@@ -774,7 +871,9 @@ void rendermodel(const char *mdl, int anim, int tex, float rad, const vec &o, fl
         int acv = anim&ANIM_INDEX;
         if( acv == ANIM_DECAY || acv == ANIM_LYING_DEAD || acv == ANIM_CROUCH_DEATH || acv == ANIM_DEATH ) return;
     }
-    model *m = loadmodel(mdl);
+    PROF(PF_RM_CALL);
+    model *m;
+    { PROF(PF_RM_LOAD); m = loadmodel(mdl); }
     if(!m || (stenciling && (m->shadowdist <= 0 || anim&ANIM_TRANSLUCENT))) return;
 
     if(rad >= 0)
@@ -785,7 +884,9 @@ void rendermodel(const char *mdl, int anim, int tex, float rad, const vec &o, fl
             if(roll != 0 || pitch != 0) rad = max(m->radius, m->zradius);  // FIXME: this assumes worst-case even for small angles and should be eased up (especially for lamp posts)
             rad *= scale;
         }
-        if(isoccluded(camera1->o.x, camera1->o.y, o.x-rad, o.y-rad, rad*2)) return;
+        bool prof_occ;
+        { PROF(PF_RM_OCC); prof_occ = isoccluded(camera1->o.x, camera1->o.y, o.x-rad, o.y-rad, rad*2); }
+        if(prof_occ) { PROFN(PF_C_OCCLUDED, 1); return; }
     }
 
     if(stenciling && d && !raycubelos(camera1->o, o, d->radius))
@@ -836,6 +937,7 @@ void rendermodel(const char *mdl, int anim, int tex, float rad, const vec &o, fl
         return;
     }
 
+    PROF_MODEL(m);
     m->startrender();
 
     int x = (int)o.x, y = (int)o.y;
@@ -922,9 +1024,38 @@ void loadskin(const char *dir, const char *altdir, Texture *&skin) // model skin
     silent_texture_load = old_silent_texture_load;
 }
 
+#ifdef PS3
+/* R83: the team skin a player model is drawn with is loaded the first time renderclientp() draws
+ * that skin, which in r82 was on the player's own death (06_bluevest.jpg, 75 ms).  Load every
+ * stock skin the current mode can pick (CLA 4, RVSF 6, see playerent::setskin) at map start, using
+ * the same names renderclientp() builds.  packages/models/ skins stay resident across maps (R79). */
+static void ps3_preload_playerskins()
+{
+    static const int maxskin[2] = { 4, 6 };
+    extern int teamdisplaymode;
+    loopj(2)
+    {
+        const char *teamname = team_basestring(j);
+        loopi(maxskin[j])
+        {
+            string skin;
+            if(!m_teammode || !teamdisplaymode) formatstring(skin)("%s/%s/%02d.jpg", "packages/models/playermodels", teamname, i + 1);
+            else if(teamdisplaymode == 1) formatstring(skin)("%s/%s/%02d_%svest.jpg", "packages/models/playermodels", teamname, i + 1, j ? "blue" : "red");
+            else { if(i) break; formatstring(skin)("%s/%s/%s.jpg", "packages/models/playermodels", teamname, j ? "blue" : "red"); }
+            textureload(skin);
+        }
+    }
+    extern void ps3_preload_hudtextures();
+    ps3_preload_hudtextures();
+}
+#endif
+
 void preload_playermodels()
 {
     model *playermdl = loadmodel("playermodels");
+#ifdef PS3
+    ps3_preload_playerskins();
+#endif
     if(dynshadow && playermdl) playermdl->genshadows(8.0f, 4.0f);
     loopi(NUMGUNS)
     {
@@ -1098,7 +1229,7 @@ void renderclientp(playerent *d)
     string vwep;
     if(d->weaponsel && !(d->weaponsel->type == GUN_GRENADE && !d->mag[GUN_GRENADE])) formatstring(vwep)("weapons/%s/world", d->weaponsel->info.modelname);
     else vwep[0] = 0;
-    renderclient(d, "playermodels", vwep[0] ? vwep : NULL, -(int)textureload(skin)->id);
+    renderclient(d, "playermodels", vwep[0] ? vwep : NULL, -(int)ps3_texid(textureload(skin)));
 }
 
 void renderclients()

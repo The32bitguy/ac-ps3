@@ -474,7 +474,16 @@ Texture *textureload(const char *name, int clamp, bool mipmap, bool canreduce, f
     Texture *t = textures.access(pname);
     if(t) return t;
     int xs, ys, bpp;
+#ifdef PS3
+    unsigned long long tl0 = acps3_microseconds();
+#endif
     GLuint id = loadsurface(pname + TEXSCALEPREFIXSIZE, xs, ys, bpp, clamp, mipmap, canreduce, scale, trydl);
+#ifdef PS3
+    /* R82: name every first load and its cost: first-use loads in a match (decals,
+     * death/hud images) are what froze picture and sound together in r81 */
+    acps3_bootlogf("[ps3gl] TEXLOAD name=%s ok=%d ms=%.1f\n", pname + TEXSCALEPREFIXSIZE, id ? 1 : 0,
+                   (double)(acps3_microseconds() - tl0) / 1000.0);
+#endif
     if(!id) return notexture;
     char *key = newstring(pname);
     t = &textures[key];
@@ -592,6 +601,145 @@ Texture *lookuptexture(int tex, Texture *failtex, bool trydl)
     return t;
 }
 
+#ifdef PS3
+bool ps3_font_texture(Texture *t);
+/* R59: a map change frees the GL names of map-scoped textures (cached in the table since
+ * boot, never freed before -- the r58 log grew 0 to 285 textures / 187 MB across 7 maps).
+ * Table records stay, id goes to 0, and textureload() and the menus reload them on use.
+ * R61: only map-menu thumbnails (packages/maps/...) are evicted. r59 also freed models and
+ * textures and crashed on hardware: packages/models skins are held by pointer and a menu
+ * caches a raw GL name (menus.cpp, tex = -id), which goes stale when a name is reloaded. */
+/* R82: texture names can carry loader modifiers in front of the path, such as
+ * "<decal>packages/misc/bullethole.png".  The prefix tests below look at the path:
+ * r81 evicted the bullet-hole decal at every map change and reloaded it on the first
+ * shot (43.6 ms on the frame the first gunshot sound played). */
+static const char *ps3_texbase(const char *name)
+{
+    while(name[0] == '<')
+    {
+        const char *e = strchr(name, '>');
+        if(!e) break;
+        name = e + 1;
+    }
+    return name;
+}
+
+static int ps3_loaded_texreduce = 0, ps3_loaded_maxtexsize = 0;   /* r103: what the map textures were loaded with */
+void ps3_evict_map_textures()
+{
+    extern Texture *startscreen;
+    ps3_loaded_texreduce = texreduce; ps3_loaded_maxtexsize = maxtexsize;
+    int freed = 0, kept = 0;
+    enumerate(textures, Texture, t,
+        if(t.id && &t!=notexture && &t!=startscreen && strncmp(ps3_texbase(t.name), "packages/misc/", 14) && strncmp(ps3_texbase(t.name), "packages/crosshairs/", 20) && !ps3_font_texture(&t))
+        {
+            /* R79: model skins other than map models (weapons, hud guns, players, pickups,
+             * gibs) are used on every map.  Evicting them made the first draw of each one
+             * after a map change reload it on the main thread: 228-429 ms for a 512x512
+             * weapon skin, seen as a freeze the first time a weapon was used (r78 log). */
+            if(!strncmp(ps3_texbase(t.name), "packages/models/", 16) && strncmp(ps3_texbase(t.name), "packages/models/mapmodels/", 26)) { kept++; continue; }
+            glDeleteTextures(1, &t.id); t.id = 0; freed++;
+        }
+    );
+    acps3_bootlogf("[ps3gl] R64 evict map textures: freed %d kept %d model skins\n", freed, kept);
+}
+
+/* r103: the PS3's "Apply" for the video menu (resetgl).  The desktop resetgl tears GL down and
+ * brings the screen up again; on the console that would re-initialise the RSX, so instead:
+ *  - texture filtering (bilinear, trilinear, aniso) is set again on every loaded texture, which
+ *    takes effect on the next frame;
+ *  - a changed texture quality (texreduce, maxtexsize) evicts the map textures exactly like a map
+ *    change does (the path every map load already runs), and they reload at the new size as
+ *    they are drawn.  Weapon, player and pickup skins keep their size until the game restarts
+ *    (R61/R79: those are held by pointer and are not evicted). */
+void ps3_apply_texsettings()
+{
+    int n = 0;
+    enumerate(textures, Texture, t,
+        if(t.id)
+        {
+            glBindTexture(GL_TEXTURE_2D, t.id);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, hasAF && t.mipmap && aniso > 0 ? min(aniso, hwmaxaniso) : 1);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, bilinear ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                t.mipmap ?
+                    (trilinear ?
+                        (bilinear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR) :
+                        (bilinear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)) :
+                    (bilinear ? GL_LINEAR : GL_NEAREST));
+            n++;
+        }
+    );
+    glBindTexture(GL_TEXTURE_2D, 0);
+    bool reduce = texreduce != ps3_loaded_texreduce || maxtexsize != ps3_loaded_maxtexsize;
+    acps3_bootlogf("ACPS3-VIDEO apply: filters bilinear=%d trilinear=%d aniso=%d on %d textures; texreduce=%d maxtexsize=%d%s\n",
+                   bilinear, trilinear, aniso, n, texreduce, maxtexsize, reduce ? " -> map textures reload" : "");
+    if(reduce) ps3_evict_map_textures();
+}
+#endif
+
+#ifdef PS3
+/* R64: a GL name read from a Texture record is only valid while the texture is loaded.
+ * Map-scoped textures are evicted at a map change (ps3_evict_map_textures). Any holder
+ * that reads the name goes through ps3_texid(): if the texture is out, the holder draws
+ * the placeholder for this frame and the texture is queued. ps3_thumb_reload_tick()
+ * reloads the queue once per frame, before any drawing starts. A texture whose reload
+ * fails is not retried for 300 frames. Every reload and every failure is logged. */
+static Texture *s_req[1024];
+static int s_nreq = 0;
+static unsigned s_tick = 0;
+static struct { Texture *t; unsigned until; } s_cool[64];
+
+static bool ps3_cooling(Texture *t)
+{
+    for(int i = 0; i < 64; i++) if(s_cool[i].t == t && s_tick < s_cool[i].until) return true;
+    return false;
+}
+
+static void ps3_cool(Texture *t)
+{
+    int slot = -1;
+    for(int i = 0; i < 64; i++) { if(s_cool[i].t == t) { slot = i; break; } if(slot < 0 && !s_cool[i].t) slot = i; }
+    if(slot < 0) slot = 0;
+    s_cool[slot].t = t;
+    s_cool[slot].until = s_tick + 300;
+}
+
+void ps3_thumb_request(Texture *t)
+{
+    if(!t || t->id || t == notexture || ps3_cooling(t)) return;
+    for(int i = 0; i < s_nreq; i++) if(s_req[i] == t) return;
+    if(s_nreq < 1024) s_req[s_nreq++] = t;
+    else acps3_bootlogf("[ps3gl] R64 reload queue full, dropped request for %s\n", t->name);
+}
+
+GLuint ps3_texid(Texture *t)
+{
+    if(!t) return 0;
+    if(t->id) return t->id;
+    ps3_thumb_request(t);
+    return notexture->id;
+}
+
+void ps3_thumb_reload_tick(void)
+{
+    s_tick++;
+    for(int i = 0; i < s_nreq; i++)
+    {
+        Texture *t = s_req[i];
+        if(t->id) continue;
+        unsigned long long t0 = acps3_microseconds();
+        bool ok = reloadtexture(*t);
+        acps3_bootlogf("[ps3gl] R64 reload name=%s ok=%d ms=%.1f\n", t->name, int(ok),
+                       double(acps3_microseconds() - t0) / 1000.0);
+        if(!ok) ps3_cool(t);
+    }
+    s_nreq = 0;
+}
+#else
+GLuint ps3_texid(Texture *t) { return t ? t->id : 0; }
+#endif
+
 void cleanuptextures()
 {
     enumerate(textures, Texture, t,
@@ -677,7 +825,7 @@ void draw_envbox_face(float s0, float t0, float x0, float y0, float z0,
                       float s3, float t3, float x3, float y3, float z3,
                       Texture *tex)
 {
-    glBindTexture(GL_TEXTURE_2D, tex->id);
+    glBindTexture(GL_TEXTURE_2D, ps3_texid(tex));
     glBegin(GL_TRIANGLE_STRIP);
     glTexCoord2f(s3, t3); glVertex3f(x3, y3, z3);
     glTexCoord2f(s2, t2); glVertex3f(x2, y2, z2);

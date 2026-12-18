@@ -80,8 +80,8 @@ PS3GL_SRCS  := ps3gl_draw ps3gl_glapi ps3gl_list ps3gl_main ps3gl_matrices \
 # ps3video is the RSX/display layer; ps3shot is the in-guest frame dump
 # (src/ps3shot.c) the client polls every frame.  Both are plain C at src/*.c
 # and share the ps3video_%.o rule in build/Makefile.ps3client.
-PS3VIDEO_SRCS := ps3video ps3shot
-PS3AUDIO_SRCS := ps3audio ps3audio_device
+PS3VIDEO_SRCS := ps3video ps3shot ps3ray
+PS3AUDIO_SRCS := ps3audio ps3audio_device ps3audio_spu
 PS3PLATFORM_SRCS := ps3platform
 
 ENET_SRCS := callbacks compress host list packet peer protocol unix win32
@@ -103,6 +103,19 @@ ALL_OBJS := $(CLIENT_OBJS) $(BOT_OBJS) $(PS3GL_OBJS) $(PS3VIDEO_OBJS) \
             $(PS3AUDIO_OBJS) $(PS3PLAT_OBJS) $(ENET_OBJS) $(ENET_BACKEND_OBJ)
 
 ENET_LIB := $(OUT_DIR)/libenet.a
+
+# R78: the SPU sound-effect mixer (src/ps3audio/spu/spu_mixer.c), built by
+# scripts/spu/build-spu-mixer.sh (which also checks its Local Store size) and
+# embedded with bin2s.  ALL_OBJS is a `:=` assignment above, so append here.
+SPUMIX_ELF := $(OUT_DIR)/spu/spu_mixer.elf
+SPUMIX_OBJ := $(OBJ_DIR)/spu_mixer_elf.o
+BIN2S ?= $(PS3DEV)/bin/bin2s
+PPU_AS ?= $(PPU_BIN)/ppu-as
+ALL_OBJS += $(SPUMIX_OBJ)
+# R86: the SPU occlusion ray table (src/spu/spu_raytable.c), same build and embedding.
+SPURAY_ELF := $(OUT_DIR)/spu/spu_raytable.elf
+SPURAY_OBJ := $(OBJ_DIR)/spu_raytable_elf.o
+ALL_OBJS += $(SPURAY_OBJ)
 
 CLIENT_ELF  := $(OUT_DIR)/ac_client.elf
 CLIENT_SELF := $(OUT_DIR)/ac_client.self

@@ -2,6 +2,7 @@
 // be rendered and how (depending on neighbouring cubes), then calls functions in rendercubes.cpp
 
 #include "cube.h"
+#include "ps3prof.h"
 
 void render_wall(sqr *o, sqr *s, int x1, int y1, int x2, int y2, int mip, sqr *d1, sqr *d2, bool topleft, int dir)
 {
@@ -100,6 +101,14 @@ bool issemi(int mip, int x, int y, int x1, int y1, int x2, int y2)
 
 bool render_floor, render_ceil;
 
+#ifdef PS3
+/* r95: the occlusion bits of a walk block from the SPU's stream (worldocull.cpp), or NULL */
+extern const unsigned char *ps3walk_take(int mip, int x, int y, int xs, int ys);
+extern void ps3walk_begin(float vx, float vy);
+extern void ps3walk_end();
+extern void ps3walk_check_block(const unsigned char *bits, int mip, int x, int y, int xs, int ys, float fsize);
+#endif
+
 // the core recursive function, renders a rect of cubes at a certain mip level from a viewer perspective
 // call itself for lower mip levels, on most modern machines however this function will use the higher
 // mip levels only for perfect mips.
@@ -117,10 +126,28 @@ void render_seg_new(float vx, float vy, float vh, int mip, int x, int y, int xs,
     int ry = vyy+lodbot;
 
     float fsize = (float)(1<<mip);
+    {
+    PROF(PF_W_OCC);
+    PROFN(PF_C_WCELLS, (unsigned)((xs-x)*(ys-y)));
+#ifdef PS3
+    const unsigned char *bits = ps3walk_take(mip, x, y, xs, ys);
+    if(bits)
+    {
+        unsigned k = 0;
+        for(int oy = y; oy<ys; oy++)
+        {
+            sqr *s = SWS(w,x,oy,mfactor);
+            for(int ox = x; ox<xs; ox++, s++, k++) s->occluded = (bits[k>>3] >> (7-(k&7))) & 1;
+        }
+        ps3walk_check_block(bits, mip, x, y, xs, ys, fsize);
+    }
+    else
+#endif
     for(int oy = y; oy<ys; oy++)       // first collect occlusion information for this block
     {
         sqr *s = SWS(w,x,oy,mfactor);
         for(int ox = x; ox<xs; ox++, s++) s->occluded = isoccluded(camera1->o.x, camera1->o.y, (float)(ox<<mip), (float)(oy<<mip), fsize);
+    }
     }
 
     int pvx = (int)vx>>mip;
@@ -292,6 +319,42 @@ void distlod(int &low, int &high, int angle, float widef)
     if(high<min_lod) high = min_lod;
 }
 
+#ifdef PS3
+/* r95: the lod rectangle render_world() will compute for this camera, without touching
+   `lod`: posted with the SPU walk, and checked against the real one in render_world().
+   Same statements as render_world(), on locals. */
+static void distlod_p(int &low, int &high, int angle, float widef, int lodv, int minl)
+{
+    float f = 90.0f/lodv/widef;
+    low = (int)((90-angle)/f);
+    high = (int)(angle/f);
+    if(low<minl) low = minl;
+    if(high<minl) high = minl;
+}
+void ps3walk_predict_lod(int yaw, int pitch, float fov, float changelod, int out[4])
+{
+    int minl = minimap || (player1->isspectating() && player1->spectatemode == SM_OVERVIEW) ? MAX_LOD : MIN_LOD+iabs(pitch)/12;
+    yaw = 360-yaw;
+    float widef = fov/75.0f;
+    int cdist = iabs(yaw%90-45);
+    if(cdist<7)
+    {
+        minl = max(minl, (int)(MIN_LOD+(10-cdist)/1.0f*widef));
+        widef = 1.0f;
+    }
+    int lodv = (int)(lod*changelod);
+    if(lodv<minlod) lodv = minlod;
+    if(lodv>MAX_LOD) lodv = MAX_LOD;
+    int lt, lb, ll, lr;
+    lt = lb = ll = lr = minl;
+    if(yaw>45 && yaw<=135)       { ll = lodv; distlod_p(lt, lb, yaw-45, widef, lodv, minl); }
+    else if(yaw>135 && yaw<=225) { lb = lodv; distlod_p(ll, lr, yaw-135, widef, lodv, minl); }
+    else if(yaw>225 && yaw<=315) { lr = lodv; distlod_p(lb, lt, yaw-225, widef, lodv, minl); }
+    else                         { lt = lodv; distlod_p(lr, ll, yaw<=45 ? yaw+45 : yaw-315, widef, lodv, minl); }
+    out[0] = ll; out[1] = lr; out[2] = lt; out[3] = lb;
+}
+#endif
+
 // does some out of date view frustrum optimisation that doesn't contribute much anymore
 
 void render_world(float vx, float vy, float vh, float changelod, int yaw, int pitch, float fov, float fovy, int w, int h)
@@ -333,7 +396,13 @@ void render_world(float vx, float vy, float vh, float changelod, int yaw, int pi
     render_floor = pitch<0.5f*fovy;
     render_ceil  = -pitch<0.5f*fovy;
 
+#ifdef PS3
+    ps3walk_begin(vx, vy);
+#endif
     render_seg_new(vx, vy, vh, MAX_MIP, 0, 0, ssize>>MAX_MIP, ssize>>MAX_MIP);
+#ifdef PS3
+    ps3walk_end();
+#endif
     mipstats(stats);
 }
 

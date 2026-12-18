@@ -115,12 +115,25 @@ struct modelcache
             entry *nextused = curalloc ? curalloc->nextalloc : (entry *)buf;
             for(;;)
             {
+                /* W8-R20i: the two tests below used to be `size_t(nextused -
+                 * nextfree) >= reqsize`.  A pointer difference is signed; when
+                 * `nextused` sits *before* `nextfree` (the normal case once the
+                 * cache has wrapped and an older block is still in use) the
+                 * difference is negative and the cast to size_t turns it into a
+                 * huge number, so the test "succeeds" and allocate() hands back
+                 * a region that overlaps the live block.  On hardware that
+                 * produced shadow-volume pointers like 0x5021e162 (not even
+                 * entry-aligned) and the overlapping writes corrupted the cache
+                 * chain -- the freeze measured in W8-R20 (last trace:
+                 * `sve alloc=0x5021e162` then silence inside genshadowvolume).
+                 * Compare addresses first, and never treat a region past the
+                 * end of the buffer as space. */
                 if(!nextused)
                 {
-                    if(size_t(&buf[size] - nextfree) >= reqsize) goto success;
+                    if(nextfree <= &buf[size] && size_t(&buf[size] - nextfree) >= reqsize) goto success;
                     break;
                 }
-                else if(size_t((uchar *)nextused - nextfree) >= reqsize) goto success;
+                else if((uchar *)nextused >= nextfree && size_t((uchar *)nextused - nextfree) >= reqsize) goto success;
                 else if(nextused->locked) break;
                 nextused->unlink();
                 nextused = nextused->nextalloc;
@@ -132,6 +145,32 @@ struct modelcache
             continue;
 
         success:
+#ifdef PS3
+            /* W8-R20k: the allocator's own state can be corrupt (an earlier
+             * out-of-bounds write is enough), and then `nextfree` comes out
+             * misaligned or outside the buffer -- hardware showed
+             * alloc=0x5001db06 (2-aligned) and the shadow-volume writes after
+             * it wedged the frame.  Report the state once, force entry
+             * alignment, and refuse anything outside the buffer instead of
+             * handing it to the caller. */
+            {
+                extern void acps3_bootlogf(const char *, ...);
+                static int logged = 0;
+                int cur_ok = curalloc && (uchar *)curalloc >= buf && (uchar *)curalloc < &buf[size];
+                if(!logged && (((size_t)nextfree & 3) || nextfree < buf || nextfree + reqsize > &buf[size]))
+                {
+                    logged = 1;
+                    acps3_bootlogf("ACPS3-TR mc BAD alloc buf=%p size=%u nextfree=%p req=%u cur=%p cursize=%u\n",
+                                   (void *)buf, (unsigned)size, (void *)nextfree,
+                                   (unsigned)reqsize, (void *)curalloc,
+                                   (unsigned)(cur_ok ? curalloc->size : 0u));
+                }
+                if((size_t)nextfree & 3)
+                    nextfree = (uchar *)(((size_t)nextfree + 3) & ~(size_t)3);
+                if(nextfree < buf || nextfree + reqsize > &buf[size])
+                    return NULL;
+            }
+#endif
             entry *result = (entry *)nextfree;
             result->size = reqsize;
             result->locked = false;

@@ -9,6 +9,11 @@
  */
 
 #include "ps3gl.h"
+/* W8-R20: acps3_bootlogf for the idle trace.  Declared here rather than by
+ * including ps3platform.h: tools/tests/glshim_test compiles this file for the
+ * host with only ps3gl/ on the include path, and the host build provides the
+ * same symbol (no-op there), so a forward declaration keeps both builds happy. */
+extern void acps3_bootlogf(const char *fmt, ...);
 
 /* ---------------------------------------------------------------- */
 /* Ring buffer                                                      */
@@ -147,6 +152,7 @@ void ps3gl_wait_idle(gcmContextData *ctx)
     {
         static volatile uint32_t *label = NULL;
         static uint32_t value = 0;
+        static unsigned int tr_n = 0;   /* W8-R20 trace counter */
         int waited = 0;
 
         ps3gl_flush_imm();
@@ -162,22 +168,41 @@ void ps3gl_wait_idle(gcmContextData *ctx)
         value++;
         rsxSetWriteBackendLabel(ctx, PS3GL_LABEL_WAIT_IDLE, value);
         rsxFlushBuffer(ctx);
+#ifdef PS3
+        /* W8-R20: trace wait_idle (guarded: the host test build of this file
+         * has no boot-log implementation to link against) */
+        if (++tr_n <= 1000000)
+            acps3_bootlogf("ACPS3-TR idle enter n=%u v=%u f=%u\n",
+                           tr_n, (unsigned)value,
+                           (unsigned)ps3gl.stats.frame);
+#endif
         /* 2000 x 100 us = 200 ms.  A fence that has not fired by then means the
          * RSX is not consuming the FIFO at all -- spinning longer only turns a
          * bad frame into a multi-minute stall (R11 was exactly that: `init:
          * models` sat here for nine minutes because every glReadPixels entered
          * this loop and the fence never came back).  Report it once, say where
          * the stream stood, and let the caller continue. */
-        while (*label != value && waited < 2000) {
-            usleep(100);
-            waited++;
+#ifdef PS3
+        {
+            extern unsigned long long acps3_microseconds(void);
+            unsigned long long w0 = acps3_microseconds();
+            while (*label != value && waited < 2000) { usleep(100); waited++; }
+            ps3gl_note_idle_us((uint32_t)(acps3_microseconds() - w0));
         }
+#else
+        while (*label != value && waited < 2000) { usleep(100); waited++; }
+#endif
         if (*label != value)
             ps3gl_log("[ps3gl] WARNING: wait-idle fence timed out (%u/%u) after "
                       "%u words, %u batches (%s)\n",
                       (unsigned)value, (unsigned)*label,
                       (unsigned)ps3gl_fifo_used(), (unsigned)ps3gl.fifo.serial,
                       ps3gl.fifo.emitter ? ps3gl.fifo.emitter : "?");
+#ifdef PS3
+        if (tr_n <= 1000000)   /* W8-R20 */
+            acps3_bootlogf("ACPS3-TR idle exit n=%u label=%u/%u waited=%d\n",
+                           tr_n, (unsigned)*label, (unsigned)value, waited);
+#endif
     }
 #endif
 }
@@ -264,7 +289,13 @@ static void imm_emit(float x, float y, float z)
 void glBegin(GLenum mode)
 {
     if (!ps3gl_ptr) return;
-    if (ps3gl.imm.count)
+    /* r96: a GL_QUADS block that finds a pending merged block with the same
+       state keeps its vertices and appends (ps3gl_draw.c) */
+    if (mode == GL_QUADS && ps3gl_imm_can_append()) {
+        ps3gl_merge_appends++;
+        return;
+    }
+    if (ps3gl.imm.count || ps3gl_imm_pending())
         ps3gl_flush_imm();
     ps3gl.imm.prim = mode;
     ps3gl.imm.count = 0;
@@ -273,7 +304,10 @@ void glBegin(GLenum mode)
 void glEnd(void)
 {
     if (!ps3gl_ptr) return;
-    if (ps3gl.imm.count)
+    if (!ps3gl.imm.count) return;
+    if (ps3gl_imm_merge && ps3gl.imm.prim == GL_QUADS && !ps3gl.list.compiling)
+        ps3gl_imm_defer();
+    else
         ps3gl_flush_imm();
 }
 

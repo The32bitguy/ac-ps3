@@ -1,3 +1,9 @@
+#ifdef PS3
+extern void acps3_bootlogf(const char *fmt, ...);   /* W8-R20g: vertmodel traces */
+#include "stripmerge.h"
+static long acps3_mdlmerge_before = 0, acps3_mdlmerge_after = 0, acps3_mdlmerge_idx0 = 0, acps3_mdlmerge_idx1 = 0;
+#endif
+
 VARP(dynshadowsize, 4, 5, 8);
 VARP(aadynshadow, 0, 2, 3);
 VARP(saveshadows, 0, 1, 1);
@@ -171,6 +177,30 @@ struct vertmodel : model
             vector<ushort> idxs;
             vector<drawcall> draws;
             ts.buildstrips(idxs, draws);
+#ifdef PS3
+            /* R85: one draw per mesh (stripmerge.h): the GL shim's fixed cost per draw, not the vertices,
+             * was what model rendering paid for.  `mdlmerge=0` keeps AC's draw list. */
+            if(acps3_dbg_mdlmerge && draws.length() > 1)
+            {
+                ushort *m = new ushort[stripmerge_bound(idxs.length(), idxs.length())];
+                int len = 0;
+                loopv(draws)
+                {
+                    const drawcall &dc = draws[i];
+                    if(dc.type == GL_TRIANGLE_STRIP) len = stripmerge_append(m, len, &idxs[dc.start], dc.count);
+                    else for(int j = 0; j + 2 < (int)dc.count; j += 3) len = stripmerge_append(m, len, &idxs[dc.start + j], 3);
+                }
+                acps3_mdlmerge_before += draws.length(); acps3_mdlmerge_after++;
+                acps3_mdlmerge_idx0 += idxs.length(); acps3_mdlmerge_idx1 += len;
+                drawcall one(GL_TRIANGLE_STRIP, 0, len);
+                loopi(len) { one.minvert = min(one.minvert, (GLuint)m[i]); one.maxvert = max(one.maxvert, (GLuint)m[i]); }
+                idxs.setsize(0);
+                loopi(len) idxs.add(m[i]);
+                delete[] m;
+                draws.setsize(0);
+                draws.add(one);
+            }
+#endif
             dynidx = new ushort[idxs.length()];
             memcpy(dynidx, idxs.getbuf(), idxs.length()*sizeof(ushort));
             dynlen = idxs.length();
@@ -310,8 +340,22 @@ struct vertmodel : model
 
             shadowcacheentry *d = shadowcache.start();
             int cachelen = 0;
+#ifdef PS3
+            { static unsigned int svs = 0;
+              if(++svs <= 4000)
+                  acps3_bootlogf("ACPS3-TR sve n=%u scan-pre tris=%d dyn=%d\n",
+                                 svs, (int)numtris,
+                                 (owner->numframes > 1 || (as.anim & ANIM_DYNALLOC)) ? 1 : 0); }
+#endif
             for(; d != shadowcache.end(); d = d->next, cachelen++)
             {
+#ifdef PS3
+                if(cachelen > 4096)
+                {
+                    acps3_bootlogf("ACPS3-TR sve SCAN RUNAWAY cachelen=%d\n", cachelen);
+                    break;
+                }
+#endif
                 if(d->dir != shadowpos || d->cur != cur) continue;
                 if(prev)
                 {
@@ -320,7 +364,19 @@ struct vertmodel : model
                 else if(d->prev.fr1 < 0) return d;
             }
 
+#ifdef PS3
+            { static unsigned int svt = 0;
+              if(++svt <= 4000)
+                  acps3_bootlogf("ACPS3-TR sve n=%u scan-done cachelen=%d\n",
+                                 svt, cachelen); }
+#endif
             d = (owner->numframes > 1 || as.anim&ANIM_DYNALLOC ? dynalloc : statalloc).allocate<shadowcacheentry>(9*numtris*sizeof(ushort));
+#ifdef PS3
+            { static unsigned int svu = 0;
+              if(++svu <= 4000)
+                  acps3_bootlogf("ACPS3-TR sve n=%u alloc=%p reqsize=%d\n",
+                                 svu, (void *)d, (int)(9*numtris*sizeof(ushort))); }
+#endif
             if(!d) return NULL;
 
             if(cachelen >= owner->model->cachelimit) shadowcache.removelast();
@@ -341,6 +397,11 @@ struct vertmodel : model
                 side.add(vec().cross(vec(b).sub(a), vec(c).sub(a)).dot(shadowdir) <= 0 ? 1 : 0);
             }
 
+#ifdef PS3
+            { static unsigned int svv = 0;
+              if(++svv <= 4000)
+                  acps3_bootlogf("ACPS3-TR sve n=%u sides-done\n", svv); }
+#endif
             ushort *idx = d->idxs();
             loopi(numtris) if(side[i])
             {
@@ -440,8 +501,8 @@ struct vertmodel : model
         {
             if(!(as.anim&ANIM_NOSKIN))
             {
-                GLuint id = tex < 0 ? -tex : skin->id;
-                if(tex > 0) id = lookuptexture(tex)->id;
+                GLuint id = tex < 0 ? -tex : ps3_texid(skin);
+                if(tex > 0) id = ps3_texid(lookuptexture(tex));
                 if(id != lasttex)
                 {
                     glBindTexture(GL_TEXTURE_2D, id);
@@ -535,7 +596,19 @@ struct vertmodel : model
             if(stenciling)
             {
                 if(d) d->locked = true;
+#ifdef PS3
+                { static unsigned int svn = 0;
+                  if(++svn <= 4000)
+                      acps3_bootlogf("ACPS3-TR vm sv-pre n=%u tris=%d\n",
+                                     svn, (int)numtris); }
+#endif
                 shadowcacheentry *s = genshadowvolume(as, cur, isstat ? NULL : prev, ai_t, buf);
+#ifdef PS3
+                { static unsigned int svm = 0;
+                  if(++svm <= 4000)
+                      acps3_bootlogf("ACPS3-TR vm sv-post n=%u s=%p\n",
+                                     svm, (void *)s); }
+#endif
                 if(d) d->locked = false;
                 if(!s) return;
                 buf[numverts] = s->dir;
@@ -782,6 +855,10 @@ struct vertmodel : model
         void genstrips()
         {
             loopv(meshes) meshes[i]->genstrips();
+#ifdef PS3
+            acps3_bootlogf("ACPS3-MDLMERGE on=%d total draws %ld -> %ld indices %ld -> %ld\n", acps3_dbg_mdlmerge,
+                           acps3_mdlmerge_before, acps3_mdlmerge_after, acps3_mdlmerge_idx0, acps3_mdlmerge_idx1);
+#endif
         }
 
         virtual void getdefaultanim(animstate &as, int anim, int varseed)

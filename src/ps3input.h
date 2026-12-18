@@ -439,6 +439,15 @@ struct ps3input_core
     int padnextrepeat[PS3INPUT_PADKEYS];        // same, for pad-mapped AC keys
 
     int now;                                    // timestamp handed to events
+
+    // W8-R28: milliseconds since the previous ps3input_poll(), i.e. how much
+    // wall-clock time this frame is meant to cover.  The right stick's look is
+    // scaled by it (see stick_look()), so aiming speed is per second instead of
+    // per frame: with vsync off the loop's frame time varies, and an unscaled
+    // stick would make aim speed follow it.  0 (host tests, direct core calls)
+    // means "one 60 Hz frame", which is the pre-R28 behaviour.
+    int dt;                                     // ms, 0 = unscaled
+    int dtlast;                                 // ms of the previous poll, 0 = none yet
 };
 
 void ps3input_core_init(ps3input_core *core, const ps3input_config *cfg);
@@ -476,6 +485,9 @@ int  ps3input_osk_init(void);           // allocate the OSK memory container; 0 
 void ps3input_osk_shutdown(void);       // abort a panel still up, free the container
 int  ps3input_osk_open(const char *prompt, const char *starttext);  // 0 = panel opened
 void ps3input_osk_close(void);          // cancel a panel still up
+int  ps3input_osk_edit(const char *prompt, const char *starttext);  // r110: open for a menu field; 0 = opening
+const char *ps3input_osk_take_edit(void);  // r110: the confirmed text of an edit panel, once; NULL = none (yet)
+int  ps3input_osk_idle_ms(void);        // r110: ms since the last panel closed (0 while one is up)
 int  ps3input_osk_active(void);         // 1 while the panel is open (input must not double up)
 // AC's text-input state changed (textinputmask went 0 -> non-zero or back).
 // Opens/closes the panel according to cfg.osk and the attached devices.

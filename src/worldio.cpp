@@ -950,6 +950,10 @@ bool incompatiblemap = false;
 
 int load_world(char *mname)        // still supports all map formats that have existed since the earliest cube betas!
 {
+#ifdef PS3
+    extern void ps3_evict_map_textures();   /* R59: free the previous map's GL textures first */
+    ps3_evict_map_textures();
+#endif
     incompatiblemap = false;
     const int sizeof_header = sizeof(header), sizeof_baseheader = sizeof_header - sizeof(int) * 16;
     stopwatch watch;

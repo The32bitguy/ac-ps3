@@ -1,0 +1,36 @@
+/*
+ * ac_fp_fxaa.fcg -- r104: FXAA post pass (the classic 5+4 tap FXAA, "FXAA 2"/console
+ * style).  SLOT: PS3GL_PROG_FXAA.  tex0 is a copy of the finished world frame.
+ * Fragment uniforms do not arrive on this path (see ac_fp_overbright2x.fcg), so the
+ * screen size rides in the vertex colour: color.rg = (width/8, height/8) / 255.
+ */
+float lum(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
+
+void main(
+    float4 color : COLOR0,
+    float4 tc0   : TEXCOORD0,
+    uniform sampler2D tex0,
+    out float4 oColor : COLOR
+)
+{
+    float2 rcp = 1.0f / (color.rg * 2040.0f);
+    float2 p = tc0.xy;
+    float3 rgbM  = tex2D(tex0, p).rgb;
+    float lNW = lum(tex2D(tex0, p + float2(-0.5f, -0.5f) * rcp).rgb);
+    float lNE = lum(tex2D(tex0, p + float2( 0.5f, -0.5f) * rcp).rgb);
+    float lSW = lum(tex2D(tex0, p + float2(-0.5f,  0.5f) * rcp).rgb);
+    float lSE = lum(tex2D(tex0, p + float2( 0.5f,  0.5f) * rcp).rgb);
+    float lM  = lum(rgbM);
+    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+    float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    float2 dir = float2(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+    float red  = max((lNW + lNE + lSW + lSE) * (0.25f / 8.0f), 1.0f / 128.0f);
+    float rmin = 1.0f / (min(abs(dir.x), abs(dir.y)) + red);
+    dir = clamp(dir * rmin, -8.0f, 8.0f) * rcp;
+    float3 rgbA = 0.5f * (tex2D(tex0, p + dir * (1.0f/3.0f - 0.5f)).rgb +
+                          tex2D(tex0, p + dir * (2.0f/3.0f - 0.5f)).rgb);
+    float3 rgbB = rgbA * 0.5f + 0.25f * (tex2D(tex0, p - dir * 0.5f).rgb +
+                                         tex2D(tex0, p + dir * 0.5f).rgb);
+    float lB = lum(rgbB);
+    oColor = float4((lB < lMin || lB > lMax) ? rgbA : rgbB, 1.0f);
+}

@@ -1,0 +1,18 @@
+/*
+ * ac_fp_lean2x_h.fcg -- r101 diagnostic: ac_fp_lean2x in half precision (fp16
+ * registers; the RSX runs more fragments in flight with fewer full registers).
+ * SLOT: PS3GL_PROG_LEAN2X_H.
+ */
+void main(
+    half4 color : COLOR0,
+    float4 tc0  : TEXCOORD0,
+    half4 tc1   : TEXCOORD1,
+    uniform sampler2D tex0,
+    out half4 oColor : COLOR
+)
+{
+    half4 t = h4tex2D(tex0, tc0.xy);
+    half4 c = half4(color.rgb * t.rgb * 2.0h, color.a * t.a);
+    half3 fogc = half3((half)tc0.w, tc1.z, tc1.w);
+    oColor = half4(lerp(c.rgb, fogc, (half)tc0.z), c.a);
+}

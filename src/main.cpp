@@ -1,6 +1,10 @@
 // main.cpp: initialisation & main loop
 
 #include "cube.h"
+#include "ps3prof.h"
+#ifdef PS3
+static void ps3_pump_net(void) { gets2c(); }   /* R67: network receive while the loop waits for a buffer */
+#endif
 
 #ifdef PS3
 // ---------------------------------------------------------------------------
@@ -91,6 +95,12 @@ void quit()                     // normal exit
     cleanup(NULL);
     popscontext();
     DELETEP(clientlogfile);
+#ifdef PS3
+    {
+        extern int acps3_restart_req;
+        if(acps3_restart_req) acps3_restart_self();   // r103: video menu "Restart now"; returns only on failure
+    }
+#endif
     exit(EXIT_SUCCESS);
 }
 COMMAND(quit, "");
@@ -548,7 +558,11 @@ void updatescreensize()
     SDL_GetWindowSize(screen, &screenw, &screenh);
 #endif
     if(screenh < 1) screenh = 1;
+#ifdef PS3
+    VIRTW = (int)(VIRTH * ps3video_aspect());   /* r94: scaled modes are 16:9 on screen */
+#else
     VIRTW = screenw * VIRTH / screenh;
+#endif
     glViewport(0, 0, screenw, screenh);
 }
 
@@ -613,9 +627,47 @@ void getdisplayresolutions()
 }
 COMMAND(getdisplayresolutions, "");
 
+#ifdef PS3
+/* r103: the video menu's resolution.  The RSX output mode is chosen once, at start-up, before
+   config/saved.cfg runs, so the value is read straight out of saved.cfg here (a saved
+   non-default VARP is a plain "ps3res N" line) and a change takes effect after a restart
+   (`ps3restart` relaunches the game).  0 720p, 1 1280x1080, 2 1440x1080, 3 1600x1080, 4 1080p;
+   the 1080-line modes need a display that offers them, else ps3video falls back to 720p.
+   A non-zero `vmode` in acps3-dbg.cfg still wins (the test loop's switch). */
+VAR(ps3curres, 1, 0, 0);   // the mode running now, same numbering (read-only)
+VARFP(ps3res, 0, 0, 4, if(ps3res != ps3curres) conoutf("\f2resolution %s: quit and start the game again to apply", ps3res == 0 ? "720p" : ps3res == 4 ? "1080p" : ps3res == 1 ? "1280x1080" : ps3res == 2 ? "1440x1080" : "1600x1080"));
+static int ps3_saved_res()
+{
+    stream *f = openfile("config/saved.cfg", "r");
+    if(!f) return 0;
+    int res = 0;
+    char line[512];
+    while(f->getline(line, sizeof(line)))
+    {
+        if(!strncmp(line, "ps3res ", 7)) res = clamp(atoi(line + 7), 0, 4);
+    }
+    delete f;
+    return res;
+}
+void ps3restart()
+{
+    extern int acps3_restart_req;
+    acps3_restart_req = 1;
+    quit();
+}
+COMMAND(ps3restart, "");
+#endif
+
 void setupscreen(int &useddepthbits, int &usedfsaa)
 {
 #ifdef PS3
+    {
+        static const int vmodes[5] = { 0, 12, 11, 10, 1 };
+        int res = ps3_saved_res();
+        ps3res = res;
+        if(!acps3_dbg_vmode) acps3_dbg_vmode = vmodes[res];
+        acps3_bootlogf("ACPS3-BOOT: video menu resolution ps3res=%d -> vmode=%d\n", res, acps3_dbg_vmode);
+    }
     // RSX bring-up replaces SDL_GL_SetAttribute/SDL_CreateWindow/
     // SDL_GL_CreateContext: ps3video allocates the display buffers, the Z24S8
     // depth/stencil buffer and selects the TV mode (720p preferred, 1080/480
@@ -632,6 +684,7 @@ void setupscreen(int &useddepthbits, int &usedfsaa)
 
     screenw = (int)ps3video_width();
     screenh = (int)ps3video_height();
+    ps3curres = screenh < 1080 ? 0 : screenw >= 1920 ? 4 : screenw >= 1600 ? 3 : screenw >= 1440 ? 2 : 1;
     scr_w = screenw;
     scr_h = screenh;
     desktopw = screenw;
@@ -767,6 +820,14 @@ extern int hirestextures;
 void resetgl()
 {
     clearchanges(CHANGE_GFX);
+#ifdef PS3
+    /* r103: no GL teardown on the console (that would bring the RSX up a second time): the
+       settings that need "Apply" are texture ones, and texture.cpp applies them in place. */
+    extern void ps3_apply_texsettings();
+    ps3_apply_texsettings();
+    conoutf("\f2video settings applied");
+    return;
+#endif
 
     loadingscreen();
 
@@ -813,7 +874,17 @@ void resetgl()
 
 COMMAND(resetgl, "");
 
+#ifdef PS3
+/* W8-R28: uncapped by default.  Present pacing is the video layer's job now
+   (`vsync` in acps3-dbg.cfg, src/ps3video.c): a frame that has no colour buffer
+   free is dropped before it is drawn, so nothing needs to sleep here -- and a
+   software limiter on top of that would only add jitter to the frame delta that
+   input and movement are scaled by.  `maxfps 200` in AC's own config brings the
+   old behaviour back for an A/B. */
+VARFP(maxfps, 0, 0, 1000, if(maxfps && maxfps < 25) maxfps = 25);
+#else
 VARFP(maxfps, 0, 200, 1000, if(maxfps && maxfps < 25) maxfps = 25);
+#endif
 
 void limitfps(int &millis, int curmillis)
 {
@@ -974,8 +1045,17 @@ void checkinput()
     Uint32 lasttype = 0, lastbut = 0;
     int tdx=0,tdy=0;
     int focused = 0;
+    int r64_events = 0;   /* R64: a drain that never ends is the inc-stage freeze; cap it and log */
     while(events.length() || SDL_PollEvent(&event))
     {
+#ifdef PS3
+        if(++r64_events > 2000)
+        {
+            acps3_bootlogf("ACPS3-R64 checkinput: event drain capped at 2000 (last SDL type %d, queued %d)\n", (int)event.type, events.length());
+            events.setsize(0);
+            break;
+        }
+#endif
         if(events.length()) event = events.remove(0);
 
 #ifdef PS3
@@ -1209,8 +1289,9 @@ static void checkps3input()
 {
     ps3input_event e;
     bool lookok = !ps3looksuppressed();
+    int r64_n = 0;   /* R64: cap the PS3 event drain */
 
-    while(ps3input_next(&e)) switch(e.type)
+    while(ps3input_next(&e) && ++r64_n <= 2000) switch(e.type)
     {
         case PS3INPUT_EV_QUIT:
             quit();
@@ -1246,6 +1327,13 @@ static void checkps3input()
             break;
         }
     }
+    if(r64_n > 2000)
+    {
+        acps3_bootlogf("ACPS3-R64 checkps3input: event drain capped at 2000 (last type %d), queue flushed\n", (int)e.type);
+        ps3input_flush();
+    }
+    extern void ps3_menu_osk_poll();
+    ps3_menu_osk_poll();   // r110: a keyboard panel opened from a menu text field has confirmed
 }
 #endif // PS3
 
@@ -1791,6 +1879,31 @@ int main(int argc, char **argv)
     {
         static int frames = 0;
         static float fps = 10.0f;
+#ifdef PS3
+        /* W8-R29: `fps` must count PRESENTED frames, not loop iterations (the
+           estimate itself is computed further down, once `millis` exists). */
+        static int ps3_frame_presented = 0;
+#endif
+#ifdef PS3
+        {   /* W8-R20c: main-loop heartbeat, one line per iteration -- only with
+               the per-pass traces on (W8-R24).  The format call alone has no
+               business in a 16.7 ms frame budget, and nothing in normal play
+               reads this line. */
+            static unsigned int ml_hb = 0;
+            if(acps3_trace) acps3_bootlogf("ACPS3-TR ml hb=%u\n", ++ml_hb);
+        }
+#endif
+#ifdef PS3
+        /* R67 (oneupd=1): wait for a free colour buffer BEFORE the update, so the iteration that updates is
+           the one that draws (r66 log: 1.8 updates per displayed frame).  Capped at 8 ms; if no buffer frees,
+           the rest of the loop is unchanged and a dropped frame still takes the flipwait path below. */
+        if(acps3_dbg_oneupd && frames > 3 && !minimized)
+        {
+            extern void acps3_hud_mark(const char *s);
+            ps3video_wait_flip_slot_pump(ps3_pump_net, 2000);
+            acps3_hud_mark("fwait");
+        }
+#endif
         int millis = SDL_GetTicks() - clockrealbase;
         if(clockfix) millis = int(millis*(double(clockerror)/1000000));
         millis += clockvirtbase;
@@ -1825,7 +1938,25 @@ int main(int argc, char **argv)
 #ifndef PS3INPUT_WITH_SDL
         // Read the pad/USB devices once per frame and queue the AC events;
         // checkinput() below injects them (checkps3input()).
-        ps3input_poll(totalmillis);
+        //
+        // W8-R44: "inp"/"inc" split the old "in" bucket so ACPS3-PASS shows the
+        // device poll separately from checkinput()'s event drain, and with
+        // `inlog=1` one ACPS3-IC line per frame carries both in microseconds.
+        acps3_pass_mark("inp");
+        {
+            unsigned long long ic0 = acps3_dbg_inlog ? acps3_microseconds() : 0;
+            ps3input_poll(totalmillis);
+            acps3_pass_mark("inc");
+            if(acps3_dbg_inlog)
+            {
+                static unsigned ic_n = 0;
+                unsigned long long ic1 = acps3_microseconds();
+                if(ic_n < 6000)
+                    acps3_bootlogf("ACPS3-IC f=%u poll=%uus\n",
+                                   frames, (unsigned)(ic1 - ic0));
+                ic_n++;
+            }
+        }
 #else
         // PS3INPUT_WITH_SDL build: SDL_PSL1GHT's own event stream is the input
         // source, so checkinput()'s SDL cases above already do all the work and
@@ -1836,34 +1967,109 @@ int main(int argc, char **argv)
 #endif
 
         checkinput();
+#ifdef PS3
+        /* W8-R24: per-stage marks for ACPS3-PASS / ACPS3-HITP.  The frame is
+           split into the stages of this loop; whatever is left over (limitfps,
+           the console, the tail of the loop) stays in the "engine" bucket. */
+        acps3_pass_mark("in");
+#endif
 
         if(lastmillis) updateworld(curtime, lastmillis);
+#ifdef PS3
+        acps3_pass_mark("upd");
+#endif
 
         if(needsautoscreenshot) showscores(true);
 
-        serverslice(0);
+        { PROF(PF_SERVERSLICE); serverslice(0); }
+#ifdef PS3
+        acps3_pass_mark("srv");
+#endif
 
+#ifdef PS3
+        /* W8-R29: with `vsync=0` the loop is free-running: iterations whose frame
+           was dropped in ps3video_frame_begin() cost ~1-3 ms, so the old
+           `1000/elapsed` per iteration reported the LOOP rate -- the HUD read
+           "hundreds" while the TV still showed 60.  gl_drawframe() scales its
+           resolution from `fps`, and that must track what the player actually
+           sees, so on PS3 the estimate is presented frames over a 64-frame
+           window.  With `vsync=1` every iteration presents, so this is the same
+           ~60 as the old formula. */
+        if(ps3_frame_presented)
+        {
+            static int pf_idx = 0, pf_n = 0;
+            static int pf_t[64];
+            pf_t[pf_idx] = millis;
+            pf_idx = (pf_idx + 1) & 63;
+            if(pf_n < 64) pf_n++;
+            if(pf_n > 1)
+            {
+                int dt = millis - pf_t[pf_idx];   /* oldest in the ring */
+                if(dt > 0) fps = (pf_n - 1) * 1000.0f / dt;
+            }
+        }
+        ps3_frame_presented = 0;
+#else
         if(elapsed) fps = (1000.0f/elapsed+fps*10)/11; // avoid DIV-by-0
+#endif
         frames++;
 
+#ifdef PS3
+        /* W8-R25: `audio=0` in acps3-dbg.cfg skips the mixer for one session.
+           The R24 log has six frames where this call alone took 86-92 ms
+           (ACPS3-HITW f=315/2094/2450/3507/3836/4179/4535, audio=~90ms), i.e.
+           a 5-frame freeze each time; the switch makes their cost to the player
+           measurable without a rebuild. */
+        if(acps3_dbg_audio) audiomgr.updateaudio();
+        acps3_pass_mark("audio");
+#else
         audiomgr.updateaudio();
-
+#endif
+#ifdef PS3
+        { extern float acps3_next_changelod;   /* r95: the changelod gl_drawframe() is about to get */
+          acps3_next_changelod = fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f); }
+#endif
         computeraytable(camera1->o.x, camera1->o.y, dynfov());
         if(frames>3 && !minimized)
         {
 #ifdef PS3
-            // One RSX frame: wait for a free display buffer + bind the surface
-            // + ps3gl_begin_frame(), draw everything unchanged, then
-            // ps3gl_end_frame() + gcmSetFlip + flush (ps3video.c).
-            ps3video_frame_begin();
-            gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
-            ps3video_present();
+            // One RSX frame: bind the surface + ps3gl_begin_frame(), draw
+            // everything unchanged, then ps3gl_end_frame() + gcmSetFlip + flush
+            // (ps3video.c).
+            //
+            // W8-R28: ps3video_frame_begin() answers 0 when no colour buffer is
+            // free, which is the `vsync=0` default's whole point -- the frame
+            // is dropped instead of blocking the loop until the display is
+            // ready.  A dropped frame must not draw and must not present
+            // (there is no bound surface to present).
+#ifdef PS3
+            /* W10-R53: time the loop body outside the frame phases, and the flip wait. */
+            extern void acps3_hud_mark(const char *s);
+            acps3_hud_mark("loopgap");
+            ps3gl_texture_footprint_tick();   /* R62 */
+            { extern void ps3_thumb_reload_tick(void); ps3_thumb_reload_tick(); }   /* R63: before any drawing */
+#endif
+            if(ps3video_frame_begin())
+            {
+                ps3_frame_presented = 1;   /* W8-R29: feeds the fps estimate */
+                acps3_pass_mark("flip");
+                gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
+                ps3video_present();
+                acps3_pass_mark("present");
             // Frame dump trigger (src/ps3shot.c): after the present, so the
-            // colour buffer it reads is the frame just flipped -- not a
-            // half-drawn one.  It reads ps3shot.cfg once and then does nothing
-            // per frame until a map has loaded and it has written what it was
-            // asked for (docs/renderer-integration.md, frame dump section).
-            ps3shot_tick(getclientmap()[0] != 0);
+                // colour buffer it reads is the frame just flipped -- not a
+                // half-drawn one.  It reads ps3shot.cfg once and then does
+                // nothing per frame until a map has loaded and it has written
+                // what it was asked for (docs/renderer-integration.md, frame
+                // dump section).
+                ps3shot_tick(getclientmap()[0] != 0);
+                acps3_pass_mark("shot");
+            }
+            else if(acps3_dbg_flipwait)
+            {
+                ps3video_wait_flip_slot();   /* W10-R52: no spin on dropped frames */
+                acps3_hud_mark("fwait");     /* W10-R53: the wait, on its own bucket */
+            }
 #else
             gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
             if(frames>4) SDL_GL_SwapWindow(screen);
@@ -1880,10 +2086,16 @@ int main(int argc, char **argv)
 #ifdef PS3
                 // Same bracket as above: the screenshot is read back through
                 // ps3gl's glReadPixels -> PS3_RSX_GetColorBuffer, which answers
-                // with the buffer being drawn into while a frame is open.
-                ps3video_frame_begin();
-                gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
-                ps3video_present();
+                // with the buffer being drawn into while a frame is open.  A
+                // second pass is only drawn when a buffer is free (W8-R28); the
+                // screenshot then shows the frame that is still on screen,
+                // which is the same picture.
+                if(ps3video_frame_begin())
+                {
+                    ps3_frame_presented = 1;   /* W8-R29: feeds the fps estimate */
+                    gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
+                    ps3video_present();
+                }
 #else
                 gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
 #endif
