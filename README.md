@@ -7,30 +7,46 @@ Large sightlines/maps get CPU bottlenecked, but this port mostly runs a locked 6
 
 ## Game data and licence
 
-- **Engine code** is under AssaultCube's zlib-style licence (see
-  `vendor/AC/README.md` once the upstream source is fetched, and
-  <https://assault.cubers.net/docs/license.html>). It may be modified and
+- **Engine code** is under AssaultCube's zlib-style licence
+  (<https://assault.cubers.net/docs/license.html>). It may be modified and
   redistributed, but not relicensed; keep the original licence text with any
   release.
-- **Game media** (maps, textures, sounds, models) is **not** covered by that
-  licence and is **not** in this repository. Get AssaultCube 1.3.0.2 from
-  <https://assault.cubers.net/download.html> and copy its `config/`,
-  `packages/` and (optionally) `demos/` folders into the game's `USRDIR/` on
-  the console. `data-ps3/` holds only the PS3-specific menu changes.
-- `scripts/package-release.sh` refuses to assemble a release that contains
-  game media.
+- **Game media** (maps, textures, sounds, models) is under its own licences
+  and is **not** in this repository. It may be redistributed only as an
+  unmodified copy, which is how the package build below uses it.
+  `data-ps3/` holds only the PS3-specific menu changes.
+
+## Build an installable package
+
+1. **Get the AssaultCube data**: download the AssaultCube repository from
+   <https://github.com/assaultcube/AC> (Code, then Download ZIP) and unpack it
+   anywhere outside this repo. Use the same version the port is built from
+   (1.3.0.2 / the commit in `vendor/AC`).
+2. **Build the client ELF** (see the table below).
+3. **Make the package**, inside the PSL1GHT environment:
+
+   ```sh
+   bash scripts/wsl.sh -c 'bash scripts/make-pkg.sh --elf build/out/ps3client/ac_client.elf --ac-data /path/to/AC-master'
+   ```
+
+   If you leave out `--ac-data`, the script uses `AC_DATA_DIR` from
+   `local.env`, or asks for the folder. A Windows path works too. The output
+   is `build/out/ACPS30001.pkg`.
+
+The all-in-one package (about 86 MB) contains `EBOOT.BIN`, `PARAM.SFO`, an
+icon, and in `USRDIR/` an unmodified copy of the AssaultCube folder with
+`data-ps3/` laid over it, so the game works straight after install.
+`--engine-only` builds a small package with just `EBOOT.BIN`, for consoles
+that already have the data. PSL1GHT's `pkg` tool stops at 1024 files, so for
+the full data the script builds a copy of the same tool from the SDK source
+with a larger limit (set `PSL1GHT_SRC` if the source is elsewhere).
 
 ## Install on a PS3
 
-1. Install the `ACPS30001` package (Package Manager on the XMB), or copy the
-   title folder to `/dev_hdd0/game/ACPS30001/` over FTP.
-2. Copy your own AssaultCube 1.3.0.2 `config/` and `packages/` folders into
-   `/dev_hdd0/game/ACPS30001/USRDIR/`, then copy
-   `data-ps3/config/menus_settings.cfg` into its `config/` folder (it adds the
-   PS3 video settings).
-3. Start it from the game column.
-
-Details, signing for CFW and HEN, and PARAM.SFO notes:
+Copy the `.pkg` to `/dev_hdd0/packages/` (USB stick or FTP), then on the XMB
+open Game, Package Manager, Install Package Files, Standard. Start
+AssaultCube from the game column. Settings live in `USRDIR/profile/` and
+survive reinstalling. Signing for CFW and HEN, and PARAM.SFO notes:
 [docs/packaging.md](docs/packaging.md).
 
 ## Build
@@ -42,6 +58,7 @@ The toolchain is the PSL1GHT SDK inside a WSL2 (or Linux) environment;
 |---|---|
 | PS3 client | `bash scripts/wsl.sh -c 'make -f build/Makefile.ps3client all'` |
 | PS3 dedicated server | `bash scripts/wsl.sh -c 'make -f build/Makefile.ps3 self'` |
+| installable package | `scripts/make-pkg.sh` (above) |
 | SPU mixer and ray table | `scripts/spu/build-spu-mixer.sh`, `scripts/spu/build-spu-raytable.sh` |
 | host server (Windows) | `make -f build/Makefile.host` |
 | host client (Linux/WSL2) | `scripts/host-client-build.sh` |
