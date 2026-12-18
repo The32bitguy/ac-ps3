@@ -109,6 +109,9 @@ void clientlogf(const char *s, ...)
     { // break into single lines first
         if((p = strchr(l, '\n'))) *p = '\0';
         printf("%s%s\n", ts, l);
+#ifdef PS3
+        acps3_bootlogf("ACPS3-CON %s\n", l);   // r111: console lines in the boot log (multiplayer diagnosis)
+#endif
         if(clientlogfile)
         {
             clientlogfile->printf("%s%s\n", ts, l);

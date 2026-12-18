@@ -66,6 +66,9 @@ extern float waterlevel;
 
 // uncomment this line for production release
 //#define PRODUCTION
+#if defined(PS3) && !defined(PRODUCTION)
+#define PRODUCTION   // r112: the console build is a release: retail version 1302 and the public master port 28760
+#endif
 
 #ifdef PRODUCTION
 	#define AC_VERSION 1302

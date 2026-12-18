@@ -3,6 +3,10 @@
 #include "cube.h"
 
 #include "SDL_thread.h"
+#ifdef PS3
+#include <net/net.h>
+#include <sys/socket.h>
+#endif
 
 extern bool isdedicated;
 
@@ -351,6 +355,14 @@ void pingservers(bool issearch, serverinfo *onlyconnected)
         }
         enet_socket_set_option(pingsock, ENET_SOCKOPT_NONBLOCK, 1);
         enet_socket_set_option(pingsock, ENET_SOCKOPT_BROADCAST, 1);
+#ifdef PS3
+        {   // r115: lv2 never binds a UDP socket implicitly, so an unbound
+            // ping socket can send but never receives the servers' replies
+            ENetAddress any = { ENET_HOST_ANY, ENET_PORT_ANY };
+            int br = enet_socket_bind(pingsock, &any);
+            acps3_bootlogf("ACPS3-NET pingsock=%d bind=%d\n", (int)pingsock, br);
+        }
+#endif
     }
     ENetBuffer buf;
     static uchar ping[MAXTRANS];
@@ -452,9 +464,20 @@ void checkpings()
     static char text[MAXTRANS];
     buf.data = ping;
     buf.dataLength = sizeof(ping);
+#ifdef PS3
+    // r115: enet_socket_wait() never reports readiness on the console (r114);
+    // the socket is non-blocking, so just receive until it returns nothing
+    (void)events;
+    static int pinglog = 0;
+    for(;;)
+#else
     while(enet_socket_wait(pingsock, &events, 0) >= 0 && events)
+#endif
     {
         int len = enet_socket_receive(pingsock, &addr, &buf, 1);
+#ifdef PS3
+        if(len > 0 && pinglog < 5) { pinglog++; acps3_bootlogf("ACPS3-NET pong from %08x:%d len=%d\n", (unsigned)addr.host, (int)addr.port, len); }
+#endif
         if(len <= 0) return;
         serverinfo *si = NULL;
         loopv(servers) if(addr.host == servers[i]->address.host && addr.port == servers[i]->address.port)
@@ -1358,6 +1381,42 @@ void retrieveservers(vector<char> &data)
         defformatstring(request)("list %s %d %d\n", player1->name, AC_VERSION, getbuildtype());
         const char *req = request;
         int reqlen = strlen(req);
+#ifdef PS3
+        // r114: ENet's select()-gated send/receive never fired for this TCP
+        // socket on the console (no send was ever attempted).  Plain
+        // non-blocking send()/recv() polled every 20 ms does the same job.
+        {
+            int sentall = 0, got = 0, lasterr = 0, sends = 0;
+            while(reqlen > 0)
+            {
+                int n = send(sock, req, reqlen, 0);
+                sends++;
+                if(n > 0) { req += n; reqlen -= n; sentall += n; continue; }
+                lasterr = net_errno;
+                if(n < 0 && net_errno != NET_EAGAIN && net_errno != NET_EWOULDBLOCK) break;
+                SDL_Delay(20);
+                timeout = SDL_GetTicks() - starttime;
+                if(interceptkey(SDLK_ESCAPE) || timeout > RETRIEVELIMIT) break;
+            }
+            if(reqlen <= 0) for(;;)
+            {
+                if(data.length() >= data.capacity()) data.reserve(4096);
+                int n = recv(sock, data.getbuf() + data.length(), data.capacity() - data.length(), 0);
+                if(n > 0) { data.advance(n); got += n; continue; }
+                if(n == 0) break;   // master closes the connection after the list
+                lasterr = net_errno;
+                if(net_errno != NET_EAGAIN && net_errno != NET_EWOULDBLOCK) break;
+                SDL_Delay(20);
+                timeout = SDL_GetTicks() - starttime;
+                show_out_of_renderloop_progress(min(float(timeout)/RETRIEVELIMIT, 1.0f), text);
+                if(interceptkey(SDLK_ESCAPE) || timeout > RETRIEVELIMIT) break;
+            }
+            acps3_bootlogf("ACPS3-NET master list sent=%d/%d sends=%d got=%d lasterr=%d ms=%d\n", sentall, (int)strlen(request), sends, got, lasterr, (int)(SDL_GetTicks() - starttime));
+            if(data.length()) data.add('\0');
+            enet_socket_destroy(sock);
+            return;
+        }
+#endif
         ENetBuffer buf;
         while(reqlen > 0)
         {

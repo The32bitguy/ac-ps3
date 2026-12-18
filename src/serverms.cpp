@@ -1,6 +1,9 @@
 // all server side masterserver and pinging functionality
 
 #include "cube.h"
+#ifdef PS3
+#include <net/net.h>
+#endif
 
 #ifdef STANDALONE
 bool resolverwait(const char *name, ENetAddress *address)
@@ -51,7 +54,11 @@ ENetSocket connectmaster()
     {
         xlog(ACLOG_INFO, "looking up %s:%d...", mastername, masterport);
         masteraddress.port = masterport;
-        if(!resolverwait(mastername, &masteraddress)) return ENET_SOCKET_NULL;
+        bool ok = resolverwait(mastername, &masteraddress);
+#ifdef PS3
+        acps3_bootlogf("ACPS3-NET master resolve %s -> %d host=%08x port=%d\n", mastername, ok ? 1 : 0, (unsigned)masteraddress.host, masterport);
+#endif
+        if(!ok) { masteraddress.host = ENET_HOST_ANY; return ENET_SOCKET_NULL; }
     }
     ENetSocket sock = enet_socket_create(ENET_SOCKET_TYPE_STREAM);
     if(sock != ENET_SOCKET_NULL && serveraddress.host != ENET_HOST_ANY && enet_socket_bind(sock, &serveraddress) < 0)
@@ -59,7 +66,11 @@ ENetSocket connectmaster()
         enet_socket_destroy(sock);
         sock = ENET_SOCKET_NULL;
     }
-    if(sock == ENET_SOCKET_NULL || connectwithtimeout(sock, mastername, masteraddress) < 0)
+    int cres = sock == ENET_SOCKET_NULL ? -2 : connectwithtimeout(sock, mastername, masteraddress);
+#ifdef PS3
+    acps3_bootlogf("ACPS3-NET master connect sock=%d result=%d net_errno=%d\n", (int)sock, cres, (int)net_errno);
+#endif
+    if(cres < 0)
     {
         xlog(ACLOG_WARNING, sock==ENET_SOCKET_NULL ? "could not open socket" : "could not connect");
         return ENET_SOCKET_NULL;

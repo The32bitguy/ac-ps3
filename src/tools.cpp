@@ -1252,15 +1252,40 @@ extern "C" ssize_t acps3_sendmsg(int fd, const struct msghdr *msg, int flags)
         to = (struct sockaddr *)msg->msg_name;
         tolen = (socklen_t)msg->msg_namelen;
     }
-    if(msg->msg_iovlen == 1)
-    {   // every ENet packet is one iovec: use the libc API, which handles the
-        // SOCKET_FD_MASK tagging and the lv2 ABI itself
-        result = sendto(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len, flags, to, tolen);
-        if(result < 0) acps3_errno_from_net_errno();
-        return result;
+    // r112: ENet hands a datagram over as several iovecs (header + commands);
+    // gather them and send one buffer through sendto(), the call that works on
+    // real lv2 (netSendMsg() with several iovecs only ever ran on RPCS3).
+    const void *data;
+    size_t len;
+    static unsigned char gather[4096];
+    (void)nm;
+    if(msg->msg_iovlen == 1) { data = msg->msg_iov[0].iov_base; len = msg->msg_iov[0].iov_len; }
+    else
+    {
+        len = 0;
+        for(int i = 0; i < (int)msg->msg_iovlen; i++)
+        {
+            size_t n = msg->msg_iov[i].iov_len;
+            if(len + n > sizeof(gather)) { errno = EMSGSIZE; return -1; }
+            memcpy(gather + len, msg->msg_iov[i].iov_base, n);
+            len += n;
+        }
+        data = gather;
     }
-    acps3_net_msghdr(nm, msg);
-    result = netSendMsg(fd & ~SOCKET_FD_MASK, &nm, flags);
+    result = sendto(fd, data, len, flags, to, tolen);
+    int e1 = result < 0 ? net_errno : 0;
+    if(result < 0 && to)
+    {   // a connect()ed lv2 socket may refuse an explicit destination (BSD EISCONN)
+        result = sendto(fd, data, len, flags, NULL, 0);
+    }
+    static int sendlog = 0;
+    if((result < 0 || sendlog < 4) && sendlog < 24)
+    {
+        sendlog++;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)to;
+        acps3_bootlogf("ACPS3-NET sendto fd=%d len=%d to=%08x:%d first_errno=%d retry=%d errno=%d\n", fd, (int)len,
+                       sin ? (unsigned)sin->sin_addr.s_addr : 0u, sin ? (int)ntohs(sin->sin_port) : 0, e1, (int)result, result < 0 ? net_errno : 0);
+    }
     if(result < 0) acps3_errno_from_net_errno();
     return result;
 }
@@ -1277,7 +1302,12 @@ extern "C" ssize_t acps3_recvmsg(int fd, struct msghdr *msg, int flags)
         socklen_t fromlen = (socklen_t)msg->msg_namelen;
         result = recvfrom(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len, flags,
                           (struct sockaddr *)msg->msg_name, msg->msg_name ? &fromlen : NULL);
-        if(result < 0) { acps3_errno_from_net_errno(); return result; }
+        if(result < 0)
+        {
+            static int recvlog = 0;
+            if(net_errno != NET_EAGAIN && recvlog < 20) { recvlog++; acps3_bootlogf("ACPS3-NET recvfrom fd=%d errno=%d\n", fd, net_errno); }
+            acps3_errno_from_net_errno(); return result;
+        }
         if(msg->msg_name) msg->msg_namelen = fromlen;
         msg->msg_flags = 0;
         return result;
