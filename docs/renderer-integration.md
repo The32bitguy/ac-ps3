@@ -198,7 +198,7 @@ main()                                        (src/main.cpp)
  ├─ loop:
  │     ps3video_frame_begin()                  src/ps3video.c:395
  │         sysUtilCheckCallback()
- │         ps3video_wait_for_free_buffer()     (flip fence, 2 buffers)
+ │         (no CPU flip wait: free-run, drop the frame if no buffer is free)
  │         ps3video_set_render_target(cur)     rsxSetSurface(A8R8G8B8 + Z24S8)
  │         ps3gl_begin_frame()                 ring segment flip + fence wait
  │         │
@@ -214,14 +214,24 @@ main()                                        (src/main.cpp)
  │         └──────────────────────────────────────────────────┘
  │         ps3video_present()                 src/ps3video.c:411
  │             ps3gl_end_frame()              flush batch, write ring fence label
- │             gcmSetWaitFlip; gcmSetFlip(cur); rsxFlushBuffer
- │             cur = (cur + 1) % 2
+ │             gcmSetFlip(cur); rsxFlushBuffer    (never gcmSetWaitFlip)
+ │             cur = (cur + 1) % PS3VIDEO_FB_COUNT (3)
  │
  └─ quit() -> ps3gl_shutdown(); ps3video_shutdown(); acps3_platform_shutdown()
 ```
 
 `ps3video_present()` is the `SDL_GL_SwapWindow` replacement, and
-`ps3video_frame_begin()` is where `SDL_GL_MakeCurrent` used to be. Splitting the
+`ps3video_frame_begin()` is where `SDL_GL_MakeCurrent` used to be.
+
+**Flip model (W9-R49).** There is one model, free-run with drop. The loop
+never waits on the display: `ps3video_frame_begin()` returns 0 and the frame
+is skipped when more than `PS3VIDEO_FB_COUNT - 2` flips are still queued, so
+with three buffers the CPU runs at most one flip ahead. `ps3video_present()`
+never calls `gcmSetWaitFlip`; `gcmSetFlipMode(GCM_FLIP_VSYNC)` still lands each
+flip on vblank without tearing. The `vsync` and `blockflip` cfg switches were
+removed in r49; an old `vsync=` line in acps3-dbg.cfg is ignored. The 60-to-30
+snap came from a `gcmSetWaitFlip` on every frame, which a frame over 16.7 ms
+turned into a lost vblank. Splitting the
 `ps3gl_begin_frame`/`end_frame` pair into the video layer (instead of calling
 them from AC's draw code) is deliberate: the ring fence and the flip fence must
 be taken in the same order every frame, and that ordering belongs to the layer

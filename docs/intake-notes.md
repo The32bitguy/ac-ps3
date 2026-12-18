@@ -31,7 +31,7 @@ that is byte-identical to upstream (§A.1), so the quoted line numbers are
 stable.
 
 Directory note: the session's working directory is
-`%USERPROFILE%\.vibe\scratch\be34ce10-…`; the project is the `ac-ps3`
+`<repo>`; the project is the `ac-ps3`
 subfolder, so every command below starts with `cd ac-ps3` (or `cd
 ac-ps3/src`). Bash paths are Git Bash style.
 

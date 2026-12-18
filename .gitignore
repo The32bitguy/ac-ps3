@@ -34,3 +34,8 @@ private/
 *.key
 *.pem
 *.snk
+
+# --- machine-specific settings (console IP/MAC, paths) ---------------------
+local.env
+profile/
+HANDOFF.md

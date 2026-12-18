@@ -218,16 +218,16 @@ pad**.
 | CROSS | `1<<14` | `SDLK_SPACE` 32 | `jump` |
 | CIRCLE | `1<<13` | `MOUSE3` `-2` | `key_knifeattack` |
 | SQUARE | `1<<15` | `SDLK_r` 114 | `reload` |
-| TRIANGLE | `1<<12` | `SDLK_q` 113 | `key_prevweapon` |
+| TRIANGLE | `1<<12` | `SDLK_1` 49 | `primary` (rifle) — R56, was `secondary` (pistol, key 2) |
 | L1 | `1<<10` | `SDLK_LSHIFT` 1073742049 | `crouch` |
 | R1 | `1<<11` | `MOUSE1` `-1` | `attack` |
 | L2 | `1<<8` | `MOUSE2` `-3` | `altaction` |
-| R2 | `1<<9` | `MOUSE1` `-1` | `attack` (second trigger for comfort) |
+| R2 | `1<<9` | `MOUSE1` `-1` + `SDLK_2` 50 | `attack` (second trigger for comfort) and `secondary` (pistol) — R56: selects the pistol and fires when it is already out |
 | L3 | `1<<1` | `SDLK_b` 98 | `key_showmenuweapons` |
-| R3 | `1<<2` | `SDLK_g` 103 | `quicknadethrow` |
+| R3 | `1<<2` | `SDLK_LALT` 1073742050 | `key_showmap` (full minimap) — R56, was `quicknadethrow` (`g`) |
 | START | `1<<3` | `SDLK_ESCAPE` 27 | `key_escape` |
 | SELECT | `1<<0` | `SDLK_TAB` 9 | `key_showscores` |
-| D-pad up | `1<<4` | `SDLK_UP` 1073741906 | `forward` |
+| D-pad up | `1<<4` | `SDLK_UP` 1073741906 | `forward` — R56, was `key_showmap` (LALT) |
 | D-pad down | `1<<6` | `SDLK_DOWN` 1073741905 | `backward` |
 | D-pad left | `1<<7` | `SDLK_LEFT` 1073741904 | `left` |
 | D-pad right | `1<<5` | `SDLK_RIGHT` 1073741903 | `right` |
