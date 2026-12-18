@@ -82,7 +82,6 @@ PS3GL_SRCS  := ps3gl_draw ps3gl_glapi ps3gl_list ps3gl_main ps3gl_matrices \
 # and share the ps3video_%.o rule in build/Makefile.ps3client.
 PS3VIDEO_SRCS := ps3video ps3shot
 PS3AUDIO_SRCS := ps3audio ps3audio_device
-PS3AUDIO_SRCS += music_pump music_ogg ps3music_spu
 PS3PLATFORM_SRCS := ps3platform
 
 ENET_SRCS := callbacks compress host list packet peer protocol unix win32
@@ -104,56 +103,6 @@ ALL_OBJS := $(CLIENT_OBJS) $(BOT_OBJS) $(PS3GL_OBJS) $(PS3VIDEO_OBJS) \
             $(PS3AUDIO_OBJS) $(PS3PLAT_OBJS) $(ENET_OBJS) $(ENET_BACKEND_OBJ)
 
 ENET_LIB := $(OUT_DIR)/libenet.a
-
-# ---------------------------------------------------------------------------
-# W9: the SPE music decoder (src/ps3audio/spu/, third_party/tremor)
-# ---------------------------------------------------------------------------
-# The PPU half of the SPE music path is PPU code like any other; the Tremor
-# decoder is compiled *for the PPU* as well, because that is the fallback when
-# the SPE cannot run or has been latched off -- and using the same decoder on
-# both sides is what makes "tremor vs tremor is bit-exact" true (see
-# tools/tests/spu_music_test.sh).
-#
-# The vendored libogg/tremor headers are NOT in the global INCLUDES on purpose:
-# they are a different ABI from portlibs' libvorbisfile, which src/openal.cpp
-# links against.  Only the objects below see them, and none of those objects
-# calls libvorbisfile.
-
-MUSIC_INC := -I$(REPO_DIR)/third_party/tremor -I$(REPO_DIR)/third_party/ogg/include \
-             -I$(SRC_DIR)/ps3audio/spu -include $(SRC_DIR)/ps3audio/spu/md_endian.h
-# Tremor is linked into the same ELF as portlibs' libvorbis (src/openal.cpp uses
-# libvorbisfile), and the two share ~90 global names -- vorbis_synthesis_init,
-# oggpack_read, _ilog, mdct_backward, ... -- so a plain link fails with
-# "multiple definition".  tremor_prefix.h #defines them all to ac_* and is
-# force-included here, on exactly the objects that contain Tremor code (and on
-# the SPE image, see scripts/spu/build-spu-music.sh, so the PPE fallback and the
-# SPE run identically compiled code).  Genuinely different ABIs otherwise:
-# no other object gets these headers.
-MUSIC_INC += -include $(SRC_DIR)/ps3audio/spu/tremor_prefix.h
-# -Os: the SPE job's sibling, and the PPU fallback only ever runs on the
-# failure path; the PPU cost of a decode was never the problem (the *placement*
-# was), so smaller is better here.
-MUSIC_TREMOR_SRCS := block codebook floor0 floor1 info mapping0 mdct \
-                     registry res012 sharedbook synthesis window
-
-MUSIC_TREMOR_OBJS := $(addprefix $(OBJ_DIR)/tremor_,$(addsuffix .o,$(MUSIC_TREMOR_SRCS)))
-MUSIC_OGG_OBJS    := $(OBJ_DIR)/oggbitwise.o
-# src/ps3audio/spu/music_dec.c: the Tremor-facing decoder wrapper, compiled for
-# the PPE here and for the SPE by scripts/spu/build-spu-music.sh.
-MUSIC_DEC_OBJ     := $(OBJ_DIR)/music_dec.o
-# The SPE image itself: spu-gcc builds it, bin2s embeds it in the PPU ELF.
-MUSIC_SPU_ELF := $(OUT_DIR)/spu/spu_music.elf
-MUSIC_SPU_OBJ := $(OBJ_DIR)/spu_music_elf.o
-
-BIN2S ?= $(PS3DEV)/bin/bin2s
-PPU_AS ?= $(PPU_BIN)/ppu-as
-
-# ALL_OBJS above is a simple (`:=`) assignment, so the music objects have to be
-# appended *after* the block above defines them -- listing them in the original
-# ALL_OBJS would silently expand to nothing and the link would fail with
-# undefined md_* / spu_music_elf.
-ALL_OBJS += $(MUSIC_TREMOR_OBJS) $(MUSIC_OGG_OBJS) $(MUSIC_DEC_OBJ) $(MUSIC_SPU_OBJ)
-
 
 CLIENT_ELF  := $(OUT_DIR)/ac_client.elf
 CLIENT_SELF := $(OUT_DIR)/ac_client.self
