@@ -1,9 +1,12 @@
 # AssaultCube for PS3 (CFW/HEN)
 
 **AssaultCube 1.3.0.2** "Lockdown edition for the PlayStation 3. 
+
 Built with **PSL1GHT** and draws through **ps3gl**.
+
 It runs at 720p by default, but a RSX OC can remove the GPU bottleneck at higher resolutions.
-Large sightlines/maps get CPU bottlenecked, but this port mostly runs a locked 60FPS
+
+Large sightlines/maps get CPU bottlenecked, but this port mostly runs a locked 60FPS on smaller maps.
 
 ## Game data and licence
 
