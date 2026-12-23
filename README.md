@@ -14,6 +14,8 @@ MULTIPLAYER: It works fine, but by some mechanism, PS3 clients(yes really) are f
 
 I encourage you to exit via the in-game menu, exiting via XMB will cause the console to soft reboot (no harm). Might fix later.
 
+I only tested on CFW but it should work on HEN. If any HEN players can confirm compatibility it would be appreciated.
+
 ## Game data and licence
 
 - **Engine code** is under AssaultCube's zlib-style licence
