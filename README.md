@@ -4,9 +4,13 @@
 
 Built with **PSL1GHT** and draws through **ps3gl**.
 
-It runs at 720p by default, but a RSX OC can remove the GPU bottleneck at higher resolutions.
+It runs at 720p by default, but with the headroom of an GPU/RSX overclock there is a variety of resolution options for you to choose. Up to 1080p/FXAA, but 1600x1080 is the practical limit.
 
-Large sightlines/maps get CPU bottlenecked, but this port mostly runs a locked 60FPS on smaller maps.
+Practically always runs at 60FPS below 8v8 bot counts. You can play the largest maps with 16v16 at mostly 60FPS but there may be some stuttering late match.
+
+Has basic options for customizing controller inputs. I will add some more later.
+
+MULTIPLAYER: It works fine, but by some mechanism, PS3 clients(yes really) are flagged for cheating by the AssaultCube server. I recently added a mitigation for this but I would keep in mind that there is a chance you will get banned by the server masterlist if you play online.
 
 ## Game data and licence
 
@@ -102,11 +106,11 @@ each.
 |---|---|---|---|
 | left stick | move | right stick | look |
 | CROSS | jump, and select in menus | CIRCLE | knife |
-| SQUARE | reload | TRIANGLE | previous weapon |
-| R1 / R2 | fire | L1 | crouch |
-| L2 | alt fire (iron sight) | L3 | weapon menu |
-| R3 | grenade | START | menu |
-| SELECT | scores | D-pad | move |
+| SQUARE | reload | TRIANGLE | Primary Weapon |
+| R1 | fire | R2 | swap-to-pistol+fire-pistol |
+| L2 | Scope-in/Throw Grenade | L3 | weapon menu |
+| R3 | Display map | START | menu |
+| SELECT | scores | D-pad | WASD movement |
 
 A USB keyboard and mouse use the normal AssaultCube binds. Full mapping:
 [docs/input.md](docs/input.md).
