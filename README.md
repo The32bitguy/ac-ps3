@@ -1,6 +1,6 @@
 # AssaultCube for PS3 (CFW/HEN)
 
-**AssaultCube 1.3.0.2** "Lockdown edition for the PlayStation 3. 
+**AssaultCube 1.3.0.2** "Lockdown edition" for the PlayStation 3. 
 
 Built with **PSL1GHT** and draws through **ps3gl**.
 
@@ -11,6 +11,8 @@ Practically always runs at 60FPS below 8v8 bot counts. You can play the largest 
 Has basic options for customizing controller inputs. I will add some more later.
 
 MULTIPLAYER: It works fine, but by some mechanism, PS3 clients(yes really) are flagged for cheating by the AssaultCube server. I recently added a mitigation for this but I would keep in mind that there is a chance you will get banned by the server masterlist if you play online.
+
+I encourage you to exit via the in-game menu, exiting via XMB will cause the console to soft reboot (no harm). Might fix later.
 
 ## Game data and licence
 
@@ -133,3 +135,4 @@ AssaultCube is by Rabid Viper Productions and the AssaultCube team
 (<https://assault.cubers.net>), built on the Cube engine by Wouter van
 Oortmerssen. This port is by The32bitguy. It uses PSL1GHT, the PS3 portlibs
 (SDL2, zlib, libpng, libjpeg, libvorbis, libogg) and ENet.
+The PS3 ports of https://github.com/Mayo1970 were used as references.
